@@ -35,12 +35,14 @@ CLIENT_INFO = {'name': 'kultura-bot', 'version': '2'}
 
 
 class SiteError(Exception):
-    """Сайт не ответил как надо. kind: offline | auth | http | protocol; text — для человека."""
+    """Сайт не ответил как надо. kind: offline | auth | http | protocol; у общей истории ещё denied (403:
+    доступа у человека нет) и rejected (400: сайт отверг просьбу, text — его причина); text — для человека."""
 
-    def __init__(self, kind: str, text: str):
+    def __init__(self, kind: str, text: str, status: int = 0):
         super().__init__(text)
         self.kind = kind
         self.text = text
+        self.status = status
 
 
 class Site:
@@ -66,6 +68,8 @@ class Site:
                                            timeout=(CONNECT_TIMEOUT_S, timeout))
         except requests.RequestException as exc:
             raise SiteError('offline', f'Сайт {self.base_url} не отвечает ({type(exc).__name__}).') from None
+        if resp.status_code == 403 and path.startswith('/api/bot/history/'):
+            raise SiteError('denied', 'Нет доступа к этому действию в общей истории Research.', 403)
         if resp.status_code in (401, 403):
             raise SiteError('auth', 'Сайт не принял ключ сервера бота: на странице «Доступ агентов» выпустите '
                                     'новую команду установки и выполните её на сервере.')
@@ -75,7 +79,13 @@ class Site:
             data = None
         if resp.status_code >= 400 or not isinstance(data, dict):
             detail = data.get('error') if isinstance(data, dict) else ''
-            raise SiteError('http', f'Сайт ответил {resp.status_code} на {path}: {detail or "ответ не JSON"}')
+            if path.startswith('/api/bot/history/'):
+                if resp.ok:
+                    raise SiteError('offline', 'Сайт не подтвердил операцию истории.', resp.status_code)
+                if resp.status_code in (400, 413):
+                    raise SiteError('http', str(detail or 'Не удалось сохранить запрос в истории.'), resp.status_code)
+            raise SiteError('http', f'Сайт ответил {resp.status_code} на {path}: {detail or "ответ не JSON"}',
+                            resp.status_code)
         return data
 
     # ---------------------------------------------------------------- API бота
@@ -147,9 +157,14 @@ class Site:
 
     # ---------------------------------------------------------------- вопросы со страницы сайта
 
-    def web_next(self) -> Optional[Dict[str, Any]]:
-        """Следующий вопрос со страницы /research (kultura_bot/web.py) или None."""
-        job = self._request('GET', '/api/bot/web/next').get('job')
+    def history(self, action: str, data: Dict[str, Any]) -> Dict[str, Any]:
+        if action not in ('ask', 'list', 'thread', 'question', 'select', 'new', 'file', 'stop'):
+            raise ValueError('Неизвестное действие Research')
+        return self._request('POST', '/api/bot/history/' + action, body=data)
+
+    def web_next(self, shared: bool = False) -> Optional[Dict[str, Any]]:
+        """Claim a turn. An older site or worker keeps using the web-only queue."""
+        job = self._request('GET', '/api/bot/web/next' + ('?shared=1' if shared else '')).get('job')
         return job if isinstance(job, dict) and job.get('id') else None
 
     def web_beat(self, qid: str, progress: str) -> Dict[str, Any]:

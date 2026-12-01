@@ -426,6 +426,58 @@ class WebOut:
         self.svc.web_finish(self.web_question, body)
 
 
+class SharedTelegramOut(WebOut):
+    """Keep the canonical answer and deliver Telegram output to the originating physical chat."""
+    def __init__(self, svc, job):
+        super().__init__(svc, job)
+        self.native = TelegramOut(svc, job['delivery']['chat_id'], job)
+        self.author = job['actor']
+        self.ctx = None
+
+    def allowed(self):
+        try:
+            current = self.svc.actor(self.author['tg_user_id'], fresh=True)
+        except SiteError:
+            return False
+        return bool(current and person_key(current) == person_key(self.author))
+
+    def reporter(self, tracker, **options):
+        self.archive_progress = super().reporter(tracker, **options)
+        self.telegram_progress = self.native.reporter(tracker, **options)
+        return self
+
+    def stop(self):
+        try:
+            self.telegram_progress.stop()
+        finally:
+            self.archive_progress.stop()
+
+    def say(self, text):
+        super().say(text)
+        if self.allowed():
+            self.native.say(text)
+
+    def stopped(self, stop_notice):
+        super().stopped(stop_notice)
+        if self.allowed():
+            self.native.stopped(stop_notice)
+
+    def deliver(self, answer, *, ctx, spend, notice='', rich_view=False):
+        super().deliver(answer, ctx=ctx, spend=spend, notice=notice)
+        ctx.delivered = {}
+        if self.allowed():
+            self.native.deliver(answer, ctx=ctx, spend=spend, notice=notice, rich_view=rich_view)
+
+    def done(self, status, error, shown, spend=None):
+        if self.ctx:
+            self.payload.update(telegram_cards=self.ctx.cards, message_ids=self.ctx.delivered.get('message_ids', []))
+        super().done(status, error, shown, spend)
+
+
+class RetryIntake(Exception):
+    """Keep this Telegram update unacknowledged until the site confirms its event ID."""
+
+
 class Service:
     def __init__(self, site, store, io_factory=TelegramIO, client_factory=None, check_key=None):
         self.site = site
@@ -780,9 +832,13 @@ class Service:
         """Вопросы со страницы сайта /research (2026-11-09, kultura_bot/web.py): раз в WEB_POLL_S спросить
         сайт, есть ли новый, — когда есть свободное место (MAX_PARALLEL_DIALOGS, общее с Telegram). Взятый
         вопрос встаёт в очередь своей беседы и идёт тем же путём, что сообщение Telegram (answer)."""
+        retry_results_at = 0.0
         while not self.stopping.is_set():
             took = False
             try:
+                if self.config is not None and time.monotonic() >= retry_results_at:
+                    retry_results_at = time.monotonic() + 30
+                    self.flush_research_results()
                 if self.web_ready():
                     took = self.take_web_job()
             except SiteError as exc:
@@ -799,12 +855,12 @@ class Service:
         with self.lock:
             if len(self.busy) >= max(1, settings.MAX_PARALLEL_DIALOGS):
                 return False
-        found = self.site.web_next()
+        found = self.site.web_next(shared=True) if (self.config or {}).get('shared_history') else self.site.web_next()
         if not found:
             return False
         job = self.web_job(found)
         if job is None:
-            log.warning('[BOT] вопрос с сайта не разобран: %s', str(found)[:200])
+            log.warning('[BOT] не разобрано задание Research %s', found.get('id'))
             if isinstance(found.get('id'), str) and WEB_QUESTION_RE.fullmatch(found['id']):
                 self.web_finish(found['id'], {'status': 'error', 'error': 'bad job', 'shown': 'Вопрос не разобран.'})
             return True
@@ -816,36 +872,64 @@ class Service:
         """Вопрос с сайта -> задание очереди, как сообщение Telegram (kind='web')."""
         qid, chat_id = found.get('id'), found.get('chat_id')
         actor = found.get('actor') if isinstance(found.get('actor'), dict) else None
+        native = found.get('origin') == 'telegram'
         if not (isinstance(qid, str) and WEB_QUESTION_RE.fullmatch(qid) and isinstance(chat_id, str)
-                and WEB_CHAT_RE.fullmatch(chat_id) and actor and actor.get('user_id') not in (None, '')
+                and WEB_CHAT_RE.fullmatch(chat_id) and actor and (native or actor.get('user_id') not in (None, ''))
                 and isinstance(found.get('question'), str)):
             return None
         files = [{'n': int(f['n']), 'name': str(f.get('name') or 'файл')[:120], 'kind': f.get('kind'),
                   'mime': str(f.get('mime') or ''), 'size': int(f.get('size') or 0)}
                  for f in found.get('files') or []
                  if isinstance(f, dict) and isinstance(f.get('n'), int) and f.get('kind') in WEB_FILE_KINDS]
-        return {
+        job = {
             'kind': 'web', 'web_id': qid, 'chat_id': chat_id, 'message': {}, 'chat_type': 'web', 'source': 'web',
             'text': found['question'], 'model': found.get('model') or '', 'mode': 'report' if found.get('mode') == 'report' else 'answer',
             'fast': bool(found.get('fast')), 'history': found.get('history') or [], 'files': files,
             'asked_ts': float(found.get('asked_ts') or time.time()),
-            'actor': {'tg_user_id': '', 'user_id': actor['user_id'], 'login': str(actor.get('login') or ''),
+            'actor': {'tg_user_id': '', 'user_id': actor.get('user_id'), 'login': str(actor.get('login') or ''),
                       'display_name': str(actor.get('display_name') or actor.get('login') or '')},
         }
+        if native:
+            dest = found.get('delivery') or {}
+            tg, chat = str(actor.get('tg_user_id') or ''), str(dest.get('chat_id') or '')
+            if not (tg.isdecimal() and (chat == tg or re.fullmatch(r'-[1-9]\d*', chat))
+                    and isinstance(dest.get('message_id'), int) and dest['message_id'] > 0):
+                return None
+            private = chat == tg
+            source = dest.get('source_kind') or 'message'
+            job.update(delivery=dest, chat_type='private' if private else 'group', source=source,
+                       message={'message_id': dest['message_id'], 'from': {'id': int(tg)}},
+                       reply_to=dest['message_id'] if source == 'button' or not private else None)
+            job['actor'] = dict(actor)
+        return job
 
     def web_finish(self, qid: str, body: Dict[str, Any]) -> bool:
         """Итог вопроса — на сайт; сайт не ответил — ещё попытки (ответ уже стоил денег)."""
+        self.store.save_research_result(qid, body)
         for delay in (0, 2, 5, 15):
             if delay:
                 time.sleep(delay)
             try:
                 self.site.web_finish(qid, body)
+                self.store.drop_research_result(qid)
                 return True
             except SiteError as exc:
                 log.warning('[BOT] итог вопроса с сайта %s не принят: %s', qid, exc.text)
-                if exc.kind == 'http' and ' 400 ' in f' {exc.text} ':
+                if exc.status == 400:
+                    self.store.drop_research_result(qid)
                     return False                       # сайт отверг итог — повтор не поможет
         return False
+
+    def flush_research_results(self):
+        """Publish saved answers after an outage or restart without re-running the model or Telegram delivery."""
+        for qid, body in self.store.pending_research_results(time.time() - 30):
+            try:
+                self.site.web_finish(qid, body)
+            except SiteError as exc:
+                if exc.status != 400:
+                    break
+                log.warning('[BOT] сайт отклонил сохранённый итог %s: %s', qid, exc.text)
+            self.store.drop_research_result(qid)
 
     def poll_once(self) -> None:
         data = self.tg.get_updates(self.offset)
@@ -872,11 +956,14 @@ class Service:
             return
         self.set_status('running', 'бот слушает Telegram')
         for update in data.get('result') or []:
-            self.offset = update['update_id'] + 1
             try:
                 self.handle_update(update)
+            except RetryIntake:
+                self.stopping.wait(3)
+                break
             except Exception:  # noqa: BLE001 — одно кривое сообщение не останавливает бота
                 log.exception('[BOT] сообщение %s не обработано', update.get('update_id'))
+            self.offset = update['update_id'] + 1
 
     # ---------------------------------------------------------------- кто пишет
 
@@ -1017,8 +1104,10 @@ class Service:
             return
         tg_user_id = str(author['id'])
         text = (message.get('text') or message.get('caption') or '').strip()
+        shared = bool((self.config or {}).get('shared_history'))
         if chat_type in ('group', 'supergroup'):
-            if not settings.ANSWER_IN_GROUPS or not self._addressed(message, text):
+            history_command = shared and text.split(maxsplit=1)[:1] == ['/history']
+            if not settings.ANSWER_IN_GROUPS or not (history_command or self._addressed(message, text)):
                 return
             text = self._strip_mention(text)
         elif chat_type != 'private':
@@ -1027,7 +1116,7 @@ class Service:
         tg_name = tg_name_of(author)
 
         try:
-            if command == 'start' and rest and chat_type == 'private':
+            if command == 'start' and rest and rest != 'history' and chat_type == 'private':
                 answer = self.site.link(rest, tg_user_id, tg_name)
                 self.actor_cache.pop(tg_user_id, None)
                 self.tg.send_plain(chat_id, str(answer.get('text') or ''))
@@ -1035,8 +1124,12 @@ class Service:
             actor = self.actor(tg_user_id, author=author)
         except SiteError as exc:
             log.warning('[BOT] сайт не ответил на вопрос о доступе: %s', exc.text)
+            if shared and exc.kind == 'offline':
+                raise RetryIntake from exc
             self.tg.send_plain(chat_id, SITE_DOWN_TEXT)
             return
+        if command == 'start' and rest == 'history':
+            command, rest = 'history', ''
         if command == 'start':
             if actor:
                 self.tg.send_plain(chat_id, HELP_TEXT)
@@ -1047,10 +1140,22 @@ class Service:
             if chat_type == 'private' and self.refusal_due(tg_user_id):
                 self.tg.send_plain(chat_id, refusal_text())
             return
+        if command == 'history':
+            if shared:
+                from kultura_bot.engine import history
+                history.command(self, chat_id, tg_user_id, chat_type == 'private', rest)
+            else:
+                self.tg.send_plain(chat_id, 'Общая история станет доступна после обновления сайта.')
+            return
         if command == 'model':
             self.model_menu(chat_id, tg_user_id)
             return
         if command == 'new':
+            if shared:
+                body = {'chat_id': chat_id, 'tg_user_id': tg_user_id, 'event_id': f'm:{message["message_id"]}'}
+                if self._register('new', body):
+                    self.tg.send_plain(chat_id, NEW_DIALOG_TEXT)
+                return
             # Через очередь чата: ответ, который ещё пишется, иначе сохранил бы старый диалог обратно.
             self.enqueue(chat_id, {'kind': 'new', 'message': message, 'actor': actor, 'text': '',
                                    'chat_type': chat_type})
@@ -1067,7 +1172,8 @@ class Service:
             self.enqueue(chat_id, {'kind': 'rich', 'message': message, 'actor': actor, 'text': '',
                                    'chat_type': chat_type})
             return
-        has_file = bool(message.get('photo') or (message.get('document') or {}).get('mime_type') in DOCUMENT_MIMES)
+        document = message.get('document') or {}
+        has_file = bool(message.get('photo') or document.get('mime_type') in DOCUMENT_MIMES or (shared and document))
         section = menu_section(command)
         if section and not rest and not has_file:
             # Меню раздела: готовые вопросы кнопками, без запроса к модели.
@@ -1100,8 +1206,61 @@ class Service:
         if not text and not has_file:
             self.tg.send_plain(chat_id, UNSUPPORTED_TEXT)
             return
-        self.enqueue(chat_id, {'message': message, 'actor': actor, 'text': text, 'chat_type': chat_type,
-                               'mode': mode, 'fast': fast})
+        self.submit_question(chat_id, {'message': message, 'actor': actor, 'text': text, 'chat_type': chat_type,
+                                      'mode': mode, 'fast': fast}, f'm:{message.get("message_id")}')
+
+    def _register(self, action, body):
+        registration = json.dumps([body['chat_id'], body.get('event_id')]) if action == 'ask' else ''
+        if registration:
+            self.store.set_meta('research:unconfirmed', registration)
+        try:
+            result = self.site.history(action, body)
+            if registration and not WEB_QUESTION_RE.fullmatch(str((result.get('question') or {}).get('id') or '')):
+                raise RetryIntake
+        except SiteError as exc:
+            if exc.kind in ('offline', 'auth') or exc.status >= 500 or exc.status == 429:
+                log.warning('[BOT] сайт не подтвердил регистрацию Telegram, повтор по тому же номеру')
+                raise RetryIntake from exc
+            self.tg.send_plain(body['chat_id'], 'Доступ к Research отозван.' if exc.kind == 'denied' else exc.text)
+            result = None
+        if registration:
+            self.store.set_meta('research:unconfirmed', '')
+        return result
+
+    def submit_question(self, chat_id, job, event_id):
+        if (not (self.config or {}).get('shared_history') and
+                self.store.get_meta('research:unconfirmed') != json.dumps([chat_id, event_id])):
+            self.enqueue(chat_id, job)
+            return
+        from kultura_bot.engine import gateway
+        tg = str(job['actor']['tg_user_id'])
+        message = job['message']
+        reply = message.get('reply_to_message') or {}
+        body = {'tg_user_id': tg, 'chat_id': chat_id, 'event_id': event_id, 'message_id': message['message_id'],
+                'source_kind': job.get('source') or 'message', 'mode': job['mode'], 'fast': bool(job.get('fast')),
+                'question': job['text'] or 'Разбери приложенный файл.',
+                'reply_to_message_id': reply.get('message_id') or 0}
+        if reply and self._from_bot(reply):
+            body['reply_hint'] = self.reply_block(chat_id, message)
+        chosen = self.store.get_meta('model:' + tg)
+        if chosen in gateway.MODELS:
+            body['model'] = chosen
+        uploads = []
+        if message.get('photo'):
+            uploads.append((max(message['photo'], key=lambda p: p.get('file_size') or 0), 'photo.jpg'))
+        if message.get('document'):
+            doc = message['document']
+            uploads.append((doc, str(doc.get('file_name') or ('file.pdf' if doc.get('mime_type') == 'application/pdf'
+                                                              else 'file'))))
+        if uploads:
+            body['files'] = []
+            for item, name in uploads:
+                data = self.tg.download(item['file_id'], settings.WEB_FILE_MAX_BYTES)
+                if not data:
+                    self.tg.send_plain(chat_id, 'Файл не удалось сохранить. Приложите его ещё раз.')
+                    return
+                body['files'].append({'name': name, 'data': base64.b64encode(data).decode('ascii')})
+        self._register('ask', body)
 
     # ---------------------------------------------------------------- очередь
 
@@ -1256,6 +1415,10 @@ class Service:
         if actor is None:
             self.tg.answer_callback(callback_id, 'Это закрытый бот сети «Культура»')
             return
+        if data.startswith('hist:') and (self.config or {}).get('shared_history'):
+            from kultura_bot.engine import history
+            history.callback(self, query, chat_id, tg_user_id, chat.get('type') == 'private')
+            return
         if data.startswith('model:'):
             from kultura_bot.engine import gateway
             chosen = data[len('model:'):]
@@ -1280,23 +1443,24 @@ class Service:
         else:
             self.tg.answer_callback(callback_id)
             return
-        key = (chat_id, message.get('message_id'), data)
+        key = (chat_id, tg_user_id, message.get('message_id'), data)
         now = time.time()
         if not question or now - self.pressed.get(key, 0.0) < PRESS_DEDUP_S:
             self.tg.answer_callback(callback_id)
             return
         if len(self.pressed) > 5000:
             self.pressed.clear()
-        self.pressed[key] = now
         self.tg.answer_callback(callback_id, f'Спрашиваю: «{question}»')
-        asked = {'chat': chat, 'from': author, 'text': question}
+        asked = {'chat': chat, 'from': author, 'text': question, 'message_id': message.get('message_id')}
         if continues:
             # Как будто человек ответил (Reply) на это сообщение текстом кнопки: продолжение той работы.
             asked['reply_to_message'] = message
         # Меню — как будто вопрос написали: в личке ответ отдельным сообщением, в группе — ответом на меню.
         reply_to = message.get('message_id') if continues or chat.get('type') != 'private' else None
-        self.enqueue(chat_id, {'message': asked, 'actor': actor, 'text': question, 'chat_type': chat.get('type'),
-                               'mode': 'answer', 'reply_to': reply_to, 'source': 'button' if continues else 'menu'})
+        self.submit_question(chat_id, {'message': asked, 'actor': actor, 'text': question, 'chat_type': chat.get('type'),
+                                       'mode': 'answer', 'reply_to': reply_to, 'source': 'button' if continues else 'menu'},
+                             'c:' + callback_id)
+        self.pressed[key] = now
 
     def handle_stop(self, update: Dict[str, Any]) -> None:
         """Нажали «Остановить» у черновика: остановить работу этого чата (если черновик — её)."""
@@ -1304,8 +1468,16 @@ class Service:
         draft_id = update.get('draft_id')
         with self.lock:
             running = self.running.get(chat_id)
+            if running is None:
+                running = next((r for r in self.running.values() if r[0] == draft_id
+                                and r[2].get('telegram_author') == chat_id), None)
         if running is None or running[0] != draft_id or running[1].is_set():
             return
+        if running[2].get('research_qid'):
+            sender = str((update.get('from') or {}).get('id') or chat_id)
+            if sender != chat_id or not self._register('stop', {'tg_user_id': sender, 'chat_id': chat_id,
+                                                                'qid': running[2]['research_qid']}):
+                return
         log.info('[BOT] чат %s: нажали «Остановить»', chat_id)
         running[1].set()
         # Сразу видно, что нажатие дошло: идущий шаг модели может длиться до минуты. Потом это
@@ -1648,18 +1820,30 @@ class Service:
         selected = providers.selection(config_snapshot) if config_snapshot else self.model_selection
         key = providers.api_key(config_snapshot, selected) if config_snapshot else self.key
         question_secrets = self._secrets() + (key,)
-        web = job.get('kind') == 'web'
-        out = WebOut(self, job) if web else TelegramOut(self, chat_id, job)
+        archived = job.get('kind') == 'web'
+        native = archived and bool(job.get('delivery'))
+        web = archived and not native
+        destination = job['delivery']['chat_id'] if native else chat_id
+        if native:
+            out = SharedTelegramOut(self, job)
+        elif web:
+            out = WebOut(self, job)
+        else:
+            out = TelegramOut(self, chat_id, job)
         message = job.get('message') or {}
         job_id = job.get('job_id') or self.store.start_job(chat_id, job['actor'].get('tg_user_id') or '')
         self.store.run_job(job_id)
-        entry = journal.start(job, chat_id, job_id)
+        entry = journal.start(job, destination, job_id)
+        if archived:
+            entry['research_qid'] = job['web_id']
         entry.update(provider=selected.provider, model=selected.model)
         started_ts = time.time()
         try:
             # Права — ещё раз: пока вопрос ждал очереди, привязку могли снять, а админство — отозвать
             # (вопрос с сайта сайт проверил, когда отдавал его серверу).
             actor = job['actor'] if web else self.actor(job['actor']['tg_user_id'], fresh=True)
+            if native and person_key(actor) != person_key(job['actor']):
+                actor = None
             catalog = self.get_catalog()
         except SiteError as exc:
             log.warning('[BOT] сайт не ответил перед ответом: %s', exc.text)
@@ -1681,13 +1865,17 @@ class Service:
         asker = person_key(actor) or person_key(job['actor'])
         limit = self.question_limit(report_mode, asker)
         spend = agent.Spend(limit=limit)
-        rich_view = False if web else self.chat_rich(chat_id)
+        rich_view = False if web else self.chat_rich(destination)
         stop = threading.Event()                   # «Остановить»: у черновика Telegram или на странице сайта
         fast = bool(job.get('fast')) and settings.FAST_MODE and selected.provider != 'claudehub'      # «/fast …» — этот вопрос и его агенты
-        ctx = tools.ToolContext(site=self.site, chat_id=chat_id, allowed=catalog.bot.toolset.names, spend=spend,
+        ctx = tools.ToolContext(site=self.site, chat_id=destination, allowed=catalog.bot.toolset.names, spend=spend,
                                 report_mode=report_mode, stop=stop, user=asker, fast=fast,
-                                web_question=out.web_question)
+                                web_question=job['web_id'] if web else '')
         stop_notice: Dict[str, Any] = {}
+        if native:
+            out.ctx = ctx
+            ctx.allow_delivery = out.allowed
+            stop_notice.update(telegram_author=job['actor']['tg_user_id'], research_qid=job['web_id'])
         with self.lock:
             self.running[chat_id] = (job_id, stop, stop_notice)
         # Прогресс (engine/progress.py): в Telegram — «печатает…», а дольше PROGRESS_AFTER_S — сообщение
@@ -1702,10 +1890,12 @@ class Service:
         reporter = out.reporter(tracker, mode=mode, job_id=job_id, rich_view=rich_view, stop=stop)
         try:
             header = self.header(actor, mode, limit, rich_view=rich_view, web=web)
-            reply = '' if web else self.reply_block(chat_id, message)
+            reply = (job['delivery'].get('reply_hint') or '') if native else ''
+            if not archived:
+                reply = self.reply_block(chat_id, message)
             user_content = [{'type': 'text', 'text': f'{header}\n{reply}{job["text"] or "(без текста)"}'
-                                                     f'{web_files_line(job.get("files")) if web else ""}'}]
-            if web:
+                                                     f'{web_files_line(job.get("files")) if archived else ""}'}]
+            if archived:
                 user_content += self._web_files(job, out)
             else:
                 files = self._files(message)
@@ -1719,7 +1909,7 @@ class Service:
                 user_content += files
 
             persona = catalog.bot
-            if web:
+            if archived:
                 self.store.prune_dialogs('web:', settings.DIALOG_IDLE_MINUTES * 60)
             dialog = self.store.get_dialog(chat_id)
             notice = ''
@@ -1737,11 +1927,11 @@ class Service:
                 elif (selected.provider != 'openai' and not resume_checkpoint and
                       len(str(dialog['messages'])) > settings.DIALOG_MAX_CHARS):
                     notice, dialog = LONG_DIALOG_NOTICE, None
-            if web and dialog is None and job.get('history'):
+            if archived and dialog is None and job.get('history'):
                 # Беседа на сайте продолжается, а диалог начат заново (простой, новые инструкции): прошлые
                 # вопросы и ответы беседы — блоком перед вопросом, как ответ на сообщение бота в Telegram.
-                reply = web_history_block(job['history'])
-                user_content[0]['text'] = f'{header}\n{reply}{job["text"] or "(без текста)"}'
+                reply = web_history_block(job['history']) + reply
+                user_content[0]['text'] = f'{header}\n{reply}{job["text"] or "(без текста)"}{web_files_line(job.get("files"))}'
             if reply:
                 notice = ''                            # ответ на сообщение бота — та работа и так перед вопросом
             if job.get('fast') and not fast:

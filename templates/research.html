@@ -40,8 +40,15 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
             Новая беседа
         </button>
+        <div class="rx-find">
+            <label class="rx-sr" for="rsSearch">Поиск бесед</label>
+            <input id="rsSearch" type="search" placeholder="Поиск" autocomplete="off" enterkeyhint="search" spellcheck="false">
+            <button class="rx-mine" type="button" id="rsMine" aria-pressed="false">Мои</button>
+        </div>
         <nav class="rx-threads" id="rsThreads" aria-label="Список бесед"></nav>
-        <p class="rx-threads-empty" id="rsThreadsEmpty" hidden>Здесь появятся ваши беседы.</p>
+        <button class="rx-more" type="button" id="rsMore" hidden>Показать ещё</button>
+        <p class="rx-threads-status" id="rsThreadsStatus" hidden></p>
+        <p class="rx-threads-empty" id="rsThreadsEmpty" hidden>Здесь появятся беседы.</p>
         <div class="rx-side-foot">
             <button class="rx-foot-link" type="button" id="rsInfoOpen">Как работает</button>
             <a class="rx-foot-link" href="/">kultura.os</a>
@@ -210,9 +217,10 @@
            во что он обошёлся.</p>
         <p>Отвечает сервер бота в Амстердаме: сайт только принимает вопрос и хранит ответ. Беседа помнит прошлые
            вопросы; после перерыва дольше {{ idle_minutes }} минут бот перечитывает беседу кратко.</p>
-        <p><b>Ваша история — только ваша.</b> Беседы, ответы, отчёты и файлы хранятся у нас на сайте без срока.
-           Другие пользователи их не видят — ни здесь, ни в журнале бота, ни через самого бота; журнал вопросов
-           всех видит только владелец сайта. Удалить беседу со всем, что в ней, — кнопкой в её верхней строке.</p>
+        <p><b>Общий список</b> — исследовательские беседы сайта и Telegram. «Мои» оставляет только ваши.
+           Удалить беседу можно, только если она ваша. Уточнение в общей беседе уходит, даже если другой
+           вопрос ещё идёт: он остаётся на своём месте и со своим статусом. Файла нет в архиве — в ленте
+           только текст, без ссылки.</p>
     </div>
 </dialog>
 <div class="rx-toast" id="rsToast" role="status" hidden></div>

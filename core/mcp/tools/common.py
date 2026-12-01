@@ -165,6 +165,7 @@ EXCLUDED = {
     ('POST', '/api/bot/journal/feedback'): _ENGINE_REASON + ' (реакция человека под сообщением бота — оценка записи '
                                                            'журнала)',
     ('GET', '/api/bot/web/next'): _ENGINE_REASON + ' (вопросы со страницы /research: сервер бота берёт следующий)',
+    ('POST', '/api/bot/history/<action>'): _ENGINE_REASON + ' (закрытая история по подтверждённому Telegram ID)',
     ('POST', '/api/bot/web/<qid>/beat'): _ENGINE_REASON + ' (ход работы над вопросом со страницы /research)',
     ('POST', '/api/bot/web/<qid>/card'): _ENGINE_REASON + ' (график или отчёт вопроса со страницы /research; агенту — '
                                                          'common_chart_send и common_report_send)',
@@ -182,7 +183,7 @@ EXCLUDED = {
     ('POST', '/api/research/ask'): _RESEARCH_REASON,
     ('GET', '/api/research/questions/<qid>'): _RESEARCH_REASON,
     ('POST', '/api/research/questions/<qid>/stop'): _RESEARCH_REASON,
-    ('GET', '/api/research/files/<qid>/<int:n>'): _RESEARCH_REASON + ' Файл вопроса — только тому, кто его приложил.',
+    ('GET', '/api/research/files/<qid>/<int:n>'): _RESEARCH_REASON + ' Оригинал вложения доступен участникам Research.',
 }
 
 _NO_ARGS = {'type': 'object', 'properties': {}, 'additionalProperties': False}

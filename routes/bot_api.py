@@ -83,8 +83,8 @@ def _denied():
     return _error(401, 'Нужен ключ сервера бота: на странице «Доступ агентов» выпустите команду установки')
 
 
-def _body():
-    if (request.content_length or 0) > MAX_BODY_BYTES:
+def _body(limit=MAX_BODY_BYTES):
+    if (request.content_length or 0) > limit:
         raise ValueError('Слишком большое тело запроса')
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
@@ -96,7 +96,7 @@ def _body():
 def config():
     if _engine() is None:
         return _denied()
-    return _no_store(jsonify(credentials.engine_view()))
+    return _no_store(jsonify({**credentials.engine_view(), 'shared_history': True}))
 
 
 @bot_api_bp.route('/api/bot/link', methods=['POST'])
@@ -246,7 +246,22 @@ def web_next():
     if _engine() is None:
         return _denied()
     from kultura_bot import web
-    return _no_store(jsonify({'job': web.claim()}))
+    return _no_store(jsonify({'job': web.claim(shared=request.args.get('shared') == '1')}))
+
+
+@bot_api_bp.route('/api/bot/history/<action>', methods=['POST'])
+def shared_history(action):
+    """Only the verified worker can present a Telegram identity; the site checks its current access."""
+    if _engine() is None:
+        return _denied()
+    from kultura_bot import telegram_history
+    limit = (int(settings.WEB_FILES_TOTAL_MAX_BYTES) * 4 // 3 + MAX_BODY_BYTES) if action == 'ask' else MAX_BODY_BYTES
+    try:
+        return _no_store(jsonify(telegram_history.dispatch(action, _body(limit))))
+    except telegram_history.HistoryDenied as exc:
+        return _error(403, str(exc))
+    except (ValueError, TypeError) as exc:
+        return _error(400, str(exc))
 
 
 @bot_api_bp.route('/api/bot/web/<qid>/beat', methods=['POST'])

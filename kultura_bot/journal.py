@@ -229,6 +229,11 @@ def save(records: Any, now: Optional[float] = None) -> Dict[str, Any]:
             uid = raw.get('uid') if isinstance(raw, dict) else None
             rejected.append({'uid': str(uid or '')[:40], 'error': str(exc)})
     _ensure()
+    legacy_uids = [r['uid'] for r in rows if r['source'] != 'web' and not r['chat_id'].startswith('web:')
+                   and not json.loads(r['payload']).get('research_qid')]
+    if legacy_uids:
+        from kultura_bot import web, history_import
+        web._ensure()
     columns = ('uid', 'asked_at', 'asked_ts', 'chat_id', 'chat_type', 'tg_user_id', 'login', 'name', 'mode',
                'source', 'status', 'question', 'answer', 'cost_usd', 'seconds', 'steps', 'tool_calls', 'format',
                'search', 'payload')
@@ -247,6 +252,8 @@ def save(records: Any, now: Optional[float] = None) -> Dict[str, Any]:
         for uid in old:
             conn.execute('DELETE FROM bot_journal_messages WHERE uid = ?', (uid,))
         conn.execute('DELETE FROM bot_journal WHERE asked_ts < ?', (cutoff,))
+        if legacy_uids:
+            history_import.sync(conn, legacy_uids)
     return {'saved': [r['uid'] for r in rows], 'rejected': rejected}
 
 

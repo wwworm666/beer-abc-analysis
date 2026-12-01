@@ -226,6 +226,31 @@ class TelegramIO:
         return self.send_html(chat_id, html.escape(text, quote=False), fallback_text=text, reply_to=reply_to,
                               reply_markup=reply_markup)
 
+    def send_document(self, chat_id: str, data: bytes, filename: str, mime: str = '', *,
+                      caption: str = '', reply_to: Optional[int] = None) -> Optional[int]:
+        """Файл документом (sendDocument, multipart): оригинал вложения или длинный текст истории .txt.
+        message_id или None — не ушёл (сеть, отказ Telegram)."""
+        payload: Dict[str, Any] = {'chat_id': str(chat_id)}
+        if caption:
+            payload['caption'] = caption[:1024]
+        if reply_to:
+            payload['reply_parameters'] = json.dumps({'message_id': reply_to, 'allow_sending_without_reply': True})
+        upload = (filename or 'file', data, mime or 'application/octet-stream')
+        try:
+            resp = self._session().post(f'{API}/bot{self.token}/sendDocument', data=payload,
+                                        files={'document': upload}, timeout=(CONNECT_TIMEOUT_S, FILE_TIMEOUT_S))
+        except requests.RequestException as exc:
+            log.warning('[BOT] Telegram sendDocument: нет связи (%s)', type(exc).__name__)
+            return None
+        try:
+            answer = resp.json()
+        except ValueError:
+            answer = {'ok': False, 'description': f'HTTP {resp.status_code}'}
+        if isinstance(answer, dict) and answer.get('ok'):
+            return (answer.get('result') or {}).get('message_id')
+        log.warning('[BOT] файл не ушёл в чат %s: %s', chat_id, _outcome(answer if isinstance(answer, dict) else None))
+        return None
+
     # ---------------------------------------------------------------- богатые сообщения (engine/rich.py)
 
     def _call_429(self, method: str, payload: Dict[str, Any], timeout: int = 20) -> Optional[Dict[str, Any]]:

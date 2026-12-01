@@ -226,8 +226,34 @@ body.rx {
 }
 .rx-new:hover { border-color: var(--rx-line-3); box-shadow: var(--rx-shadow-md); }
 .rx-new svg { width: 16px; height: 16px; color: var(--rx-ink-3); }
+.rx-find { display: flex; align-items: center; gap: 8px; }
+.rx-find input {
+    flex: 1;
+    min-width: 0;
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--rx-line-2);
+    border-radius: 10px;
+    background: var(--rx-bg);
+    color: var(--rx-ink);
+    font: inherit;
+    font-size: 13.5px;
+}
+.rx-mine {
+    flex: none;
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--rx-line-2);
+    border-radius: 10px;
+    background: var(--rx-bg);
+    color: var(--rx-ink-2);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+}
+.rx-mine[aria-pressed="true"] { background: var(--rx-ink); border-color: var(--rx-ink); color: var(--rx-on-ink); }
 .rx-threads {
-    flex: 0 1 auto;
+    flex: 1 1 auto;
     min-height: 0;
     overflow-y: auto;
     display: flex;
@@ -279,8 +305,20 @@ body.rx {
     flex: none;
     animation: rx-pulse 1.6s ease-in-out infinite;
 }
-.rx-threads-empty { margin: 2px 8px; font-size: 13px; color: var(--rx-ink-4); }
-.rx-threads-empty[hidden] { display: none; }
+.rx-threads:empty { flex: 0 1 auto; }
+.rx-threads-empty, .rx-threads-status { margin: 2px 8px; font-size: 13px; color: var(--rx-ink-4); }
+.rx-threads-empty[hidden], .rx-threads-status[hidden], .rx-more[hidden] { display: none; }
+.rx-more {
+    margin: 0 8px;
+    padding: 6px 0;
+    border: 0;
+    background: none;
+    color: var(--rx-ink-3);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+}
+.rx-more:disabled { opacity: 0.5; cursor: default; }
 .rx-side-foot {
     display: flex;
     align-items: center;
@@ -487,6 +525,7 @@ body.rx {
     background: var(--rx-soft);
     border-radius: 16px 16px 4px 16px;
 }
+.rx-q-who { margin-bottom: 3px; font-size: 12px; line-height: 1.4; color: var(--rx-ink-3); }
 .rx-q-meta { margin-bottom: 3px; font-family: var(--rx-mono); font-size: 10.5px; letter-spacing: 0.08em; color: var(--rx-ink-3); }
 .rx-q-text { font-size: 15px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--rx-ink); }
 .rx-a { display: grid; gap: 18px; min-width: 0; }
@@ -769,6 +808,8 @@ details.rx-how[open] > summary { margin-bottom: 10px; }
 .rx-q-file.is-image { padding: 0; border: 0; background: none; }
 .rx-q-file.is-image img { display: block; max-width: 200px; max-height: 150px; border: 1px solid var(--rx-line);
     border-radius: 10px; object-fit: cover; }
+.rx-q-file.is-archived { max-width: 100%; border-style: dashed; color: var(--rx-ink-3); cursor: default; white-space: normal; overflow-wrap: anywhere; }
+.rx-turn-stop { justify-self: start; }
 
 .rx-fast-wrap { position: relative; display: inline-flex; }
 .rx-fast {
