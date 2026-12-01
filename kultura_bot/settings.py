@@ -83,6 +83,10 @@ MODEL_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 # Compaction до порога удорожания Astra (272K входа); инструкции и каталог передаются заново.
 OPENAI_COMPACT_AT_TOKENS = 200_000
 
+# Explicit temporary gateway failures share two retries across the question and its agents.
+GATEWAY_RETRY_DELAYS_S = (2, 8)
+GATEWAY_MAX_RETRY_WAIT_S = 60
+
 # Усилие: low | medium | high | xhigh | max. Чем выше, тем дольше модель думает и тем
 # тщательнее проверяет цифры (и тем дороже: на xhigh рассуждения и ответы заметно длиннее,
 # чем на medium — умолчании Opus 5.5). Решение владельца 2026-10-20: xhigh — и боту, и

@@ -9,6 +9,8 @@ import time
 from types import SimpleNamespace
 
 import requests
+from urllib3.exceptions import InvalidHeader
+from urllib3.util.retry import Retry
 
 from kultura_bot.engine import gateway, claude
 
@@ -144,7 +146,7 @@ def create_message(client, build, discovery):
             body['tool_choice'] = 'none'
         url = gateway.OPENAI_URL + '/chat/completions'
         headers = {'Authorization': 'Bearer ' + client.key}
-    # No automatic replay after a timeout: upstream may already have billed the request.
+    # A transport timeout has no HTTP response: leave it alone, since it may already be billed.
     global _last_request
     with _request_lock:
         delay = max(0, _last_request + 2.5 - time.monotonic())
@@ -153,7 +155,23 @@ def create_message(client, build, discovery):
         _last_request = time.monotonic()
     r = requests.post(url, headers=headers, json=body, timeout=600, allow_redirects=False)
     if r.status_code != 200:
-        raise GatewayError('ClaudeHub отклонил запрос: HTTP ' + str(r.status_code))
+        message = 'ClaudeHub отклонил запрос: HTTP ' + str(r.status_code)
+        if r.status_code in (502, 503, 504):
+            try:
+                error_body = r.json()
+            except ValueError:
+                # A broken JSON body or an interrupted event stream may contain model output.
+                if getattr(r, 'text', '').lstrip().startswith(('{', '[', 'event:', 'data:')):
+                    raise GatewayError(message) from None
+                error_body = None  # Proxies often return HTML for a 502.
+            if not gateway.has_model_output(error_body):
+                header = getattr(r, 'headers', {}).get('Retry-After')
+                try:
+                    retry_after = Retry().parse_retry_after(header) if header else 0
+                except InvalidHeader:
+                    raise GatewayError(message) from None
+                raise gateway.TemporaryGatewayError(message, retry_after)
+        raise GatewayError(message)
     raw = gateway.validate_response(r.json(), client.key)
     u = raw.get('usage') or {}
     required_usage = ('input_tokens', 'output_tokens') if native else ('prompt_tokens', 'completion_tokens')

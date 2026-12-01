@@ -1,5 +1,9 @@
+from types import SimpleNamespace
+
 import pytest
-from kultura_bot.engine import gateway, astra, claude
+import requests
+from kultura_bot.engine import gateway, gateway_client, astra, claude
+from kultura_bot.engine.local_search import Catalogue
 
 
 @pytest.mark.parametrize('model', list(gateway.MODELS))
@@ -46,3 +50,19 @@ def test_http_200_with_error_is_not_an_empty_success():
         gateway.validate_response({'error': {'message': 'unsupported secret-key'}}, key='secret-key')
     assert 'secret-key' not in str(err.value)
     assert gateway.validate_response({'choices': []}) == {'choices': []}
+
+
+@pytest.mark.parametrize('body', [
+    b'{"error":{"usage":{"input_tokens":10}}}',
+    b'{"content":[{"type":"text","text":"unfinished',
+    b'data: {"type":"content_block_delta"}',
+])
+def test_ambiguous_proxy_response_is_terminal(monkeypatch, body):
+    response = requests.Response()
+    response.status_code = 502
+    response._content = body
+    monkeypatch.setattr(gateway_client.requests, 'post', lambda *args, **kwargs: response)
+    monkeypatch.setattr(gateway_client, '_last_request', 0)
+    params = {'model': 'claude-opus-5-5', 'system': [], 'messages': [], 'output_config': {}}
+    with pytest.raises(gateway_client.GatewayError, match='HTTP 502'):
+        gateway_client.create_message(SimpleNamespace(key='test'), lambda: params, Catalogue([]))

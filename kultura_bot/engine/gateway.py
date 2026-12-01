@@ -20,6 +20,25 @@ MODELS = {
 }
 
 
+class TemporaryGatewayError(ValueError):
+    """The gateway returned a transient error with no visible model output or usage."""
+
+    def __init__(self, message, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def has_model_output(payload):
+    """Even a partial answer or a usage record makes replay ambiguous."""
+    if not isinstance(payload, dict):
+        return False
+    for envelope in (payload, payload.get('error')):
+        if isinstance(envelope, dict) and any(envelope.get(field) is not None
+                                              for field in ('usage', 'content', 'choices')):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class Connection:
     model: str
@@ -69,6 +88,11 @@ def validate_response(payload, key=''):
         message = str(error.get('message', 'Ошибка провайдера') if isinstance(error, dict) else error)
         if key:
             message = message.replace(key, '***')
+        # This gateway also reports an upstream timeout in an otherwise successful HTTP response.
+        if (not has_model_output(payload) and
+                message.strip().casefold().rstrip('.') in (
+                    'upstream response too slow', 'upstream response too slow. please try again later')):
+            raise TemporaryGatewayError('ClaudeHub: Upstream response too slow')
         raise ValueError('ClaudeHub: ' + message[:500])
     return payload
 
