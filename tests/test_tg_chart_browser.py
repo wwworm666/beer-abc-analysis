@@ -180,7 +180,7 @@ def test_mini_app_outside_telegram_and_for_strangers(server, browser):
     stub = TG_STUB % {'init': json.dumps(init_data(user_id=STRANGER)), 'start': json.dumps('')}
     page, errors = _page(browser, stub)
     page.goto(f'{server["base"]}/tg/chart?id={chart_id}')
-    page.wait_for_function("document.querySelector('#state b').textContent === 'Нет доступа к графику'")
+    page.get_by_text('Нет доступа к графику', exact=True).wait_for()
     assert 'участники чата' in page.inner_text('#state') and errors == []
 
 

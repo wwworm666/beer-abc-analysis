@@ -418,39 +418,22 @@ def test_shared_history_page_on_synthetic_api():
 
             live = browser.new_page(viewport={'width': 1280, 'height': 860})
             live.on('pageerror', lambda exc: errors.append(str(exc)))
+            live.emulate_media(reduced_motion='reduce')
             live.goto(base + '/research?t=' + IDLE)
             live.wait_for_function("document.querySelector('.rx-prose') && "
                                    "document.querySelector('.rx-prose').textContent.includes('Короткий ответ')")
             live.fill('#rsInput', 'черновик про кеги')
-            # Первое открытие само прокручивает к последнему ходу после шрифтов.
-            # Ждём этот кадр, потом ставим место чтения и сразу читаем его.
             live.evaluate("""async () => {
-                if (document.fonts && document.fonts.ready) await document.fonts.ready;
-                await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-            }""")
-            spot = live.evaluate("""() => {
-                document.documentElement.style.height = 'auto';
-                document.body.style.height = 'auto';
+                await document.fonts.ready;
+                await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
                 document.querySelector('.rx-feed').style.minHeight = '2200px';
-                const input = document.getElementById('rsInput');
-                const sc = document.scrollingElement;
-                input.blur();
-                sc.scrollTop = 280;
-                const afterScroll = window.scrollY;
-                input.focus({ preventScroll: true });
-                return {
-                    draft: input.value,
-                    focus: document.activeElement.id,
-                    top: window.scrollY,
-                    afterScroll,
-                    scrollTop: sc.scrollTop,
-                    clientHeight: sc.clientHeight,
-                    scrollHeight: sc.scrollHeight,
-                    overflow: getComputedStyle(document.documentElement).overflowY + '/' +
-                        getComputedStyle(document.body).overflowY
-                };
+                window.scrollTo({top: 280, behavior: 'instant'});
+                document.getElementById('rsInput').focus({preventScroll: true});
             }""")
-            assert spot['draft'] == 'черновик про кеги' and spot['focus'] == 'rsInput' and spot['top'] >= 200, spot
+            spot = live.evaluate("""() => ({
+                draft: document.getElementById('rsInput').value, focus: document.activeElement.id, top: window.scrollY
+            })""")
+            assert spot['top'] >= 200 and spot['focus'] == 'rsInput' and spot['draft'] == 'черновик про кеги'
 
             def same_place():
                 now = live.evaluate("""() => ({

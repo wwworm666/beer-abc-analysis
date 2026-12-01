@@ -261,8 +261,7 @@ def _site_report_rights(record, user):
 
 @tg_miniapp_bp.route('/tg/report/<report_id>')
 def report_page(report_id):
-    """Отчёт или записка страницей сайта: вход — обычный вход сайта (гейт core/auth_guard). Отчёт из
-    беседы kultura.research — только хозяину беседы (чужому — 404, как будто его нет)."""
+    """Страница отчёта. Материалы бесед Research доступны авторизованным участникам архива."""
     record = reports.get(report_id)
     from core.auth_guard import current_user
     if record is None:
