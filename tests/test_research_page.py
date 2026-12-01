@@ -619,6 +619,39 @@ def test_web_report_stop_and_history(bot):
     assert asked.endswith('А за неделю?')
 
 
+@pytest.mark.parametrize('followup,should_resume', [('Продолжи', True), ('Другой вопрос', False)])
+def test_web_gateway_interruption_keeps_confirmed_results(bot, monkeypatch, followup, should_resume):
+    from kultura_bot.engine import agent, gateway
+
+    bot.svc.config['claudehub_key'] = 'test-hub'
+    monkeypatch.setattr(bot_settings, 'DIALOG_MAX_CHARS', 100)
+    observed = []
+
+    def model_turn(client, *, history, user_content, **kwargs):
+        observed.append(history)
+        messages = [*history, {'role': 'user', 'content': user_content}]
+        if len(observed) == 1:
+            messages.extend([
+                {'role': 'assistant', 'content': [use('analytics_dashboard', {}, 'receipt-1')]},
+                {'role': 'user', 'content': [tools.tool_result('receipt-1', 'confirmed value 47')]},
+            ])
+            raise agent.InterruptedGatewayTurn(gateway.TemporaryGatewayError('HTTP 502'), messages)
+        return agent.TurnResult(text='Готово', messages=messages)
+
+    monkeypatch.setattr(agent, 'run_turn', model_turn)
+    site = bot.env.site
+    site.web_queue.append(web_job(model='claude-opus-5-5'))
+    assert bot.svc.take_web_job()
+    failed = site.web_finished[-1][1]
+    assert failed['status'] == 'error' and 'Продолжи' in failed['shown']
+    assert 'confirmed value 47' in str(bot.env.store.get_dialog('web:' + TID)['messages'])
+
+    site.web_queue.append(web_job(qid='q' + 'C' * 16, model='claude-opus-5-5', question=followup))
+    assert bot.svc.take_web_job()
+    assert site.web_finished[-1][1]['status'] == 'done'
+    assert ('confirmed value 47' in str(observed[-1])) is should_resume
+
+
 def test_web_jobs_wait_for_a_free_slot_and_bad_jobs_are_closed(bot, monkeypatch):
     site = bot.env.site
     monkeypatch.setattr(bot_settings, 'MAX_PARALLEL_DIALOGS', 2)
@@ -828,7 +861,7 @@ def test_page_in_browser(web_app, monkeypatch):
             page.locator('.rx-sq').nth(2).click()
             page.wait_for_selector('.rx-turn .rx-run')
             assert page.inner_text('.rx-q-text') == deep and page.input_value('#rsInput') == 'черновик'
-            assert 'БЫСТРО' not in page.inner_text('.rx-q-meta')
+            assert page.locator('.rx-q-meta').filter(has_text='БЫСТРО').count() == 0
             ready = engine.get('/api/bot/web/next', headers=ENGINE).get_json()['job']
             assert ready['question'] == deep and ready['mode'] == 'answer' and ready['fast'] is False
             engine.post(f'/api/bot/web/{ready["id"]}/finish', headers=ENGINE,

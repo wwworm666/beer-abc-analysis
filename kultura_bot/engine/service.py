@@ -202,6 +202,9 @@ NEW_DIALOG_TEXT = 'Начинаю новый диалог.'
 INTERRUPTED_TEXT = 'Ответ на прошлый вопрос прервался: сервер перезапускался. Повторите вопрос, пожалуйста.'
 RESTARTING_TEXT = 'Сервер перезапускается — повторите вопрос через минуту.'
 STOPPED_TEXT = 'Остановил. Уточните вопрос — отвечу заново.'
+GATEWAY_CHECKPOINT = {'role': 'assistant', 'content': [{'type': 'text', 'text': (
+    'Шлюз временно не дал завершить ответ. Предыдущие вызовы инструментов уже выполнены. '
+    'При продолжении используй их сохранённые результаты, не повторяй выполненные действия.')}]}
 STOPPING_TEXT = 'Останавливаю: доделаю текущий шаг и дальше не пойду.'
 RICH_OFF_TEXT = 'Новый вид ответов выключен в настройках бота (RICH_MESSAGES в kultura_bot/settings.py).'
 RICH_ON_DONE = ('Готово: ответы в этом чате — в новом виде (таблицы, «Как считается» раскрывающимся блоком, график и '
@@ -1585,6 +1588,8 @@ class Service:
                                        history=result.messages, user_content=[{'type': 'text', 'text': REPORT_NUDGE}],
                                        ctx=ctx, store=self.store, max_rounds=settings.REPORT_FINISH_ROUNDS,
                                        on_usage=self.add_usage, fast=ctx.fast)
+            except agent.Stopped:
+                raise
             except Exception as exc:  # noqa: BLE001 — и дневной предел: готовый ответ не теряем, страница — из текста
                 log.warning('[BOT] отчёт: просьба оформить страницей не удалась: %s', exc)
             else:
@@ -1719,12 +1724,18 @@ class Service:
             dialog = self.store.get_dialog(chat_id)
             notice = ''
             if dialog is not None:
+                # Only the explicit continuation of a saved gateway failure can reuse a large
+                # history that was already sent on this question. New topics keep the usual cap.
+                resume_checkpoint = (selected.provider == 'claudehub'
+                                     and (job.get('text') or '').strip().casefold() == 'продолжи'
+                                     and dialog['messages'][-1:] == [GATEWAY_CHECKPOINT])
                 idle = time.time() - dialog['last_ts'] > settings.DIALOG_IDLE_MINUTES * 60
                 if idle:
                     dialog = None                      # молча: прошлую работу продолжают ответом на неё
                 elif dialog['fingerprint'] != persona.fingerprint:
                     notice, dialog = FINGERPRINT_NOTICE, None
-                elif selected.provider != 'openai' and len(str(dialog['messages'])) > settings.DIALOG_MAX_CHARS:
+                elif (selected.provider != 'openai' and not resume_checkpoint and
+                      len(str(dialog['messages'])) > settings.DIALOG_MAX_CHARS):
                     notice, dialog = LONG_DIALOG_NOTICE, None
             if web and dialog is None and job.get('history'):
                 # Беседа на сайте продолжается, а диалог начат заново (простой, новые инструкции): прошлые
@@ -1773,6 +1784,24 @@ class Service:
             # «Остановить»: диалог не пишется — следующий вопрос продолжает разговор до этого.
             status, error, shown = 'error', 'stopped', STOPPED_TEXT
             out.stopped(stop_notice)
+        except agent.InterruptedGatewayTurn as exc:
+            status, error = 'error', f'server: {exc}'
+            shown = f'{exc}. Шлюз временно недоступен.'
+            try:
+                self.store.save_dialog(chat_id, persona.fingerprint, started_at,
+                                       [*exc.messages, GATEWAY_CHECKPOINT], turns + 1)
+            except Exception:
+                log.exception('[BOT] не удалось сохранить ход прерванного вопроса')
+            else:
+                if report_mode and web:
+                    followup = 'В режиме «Исследование» напишите «Продолжи» в этой беседе.'
+                elif report_mode:
+                    followup = 'Напишите «/research Продолжи» в этом чате.'
+                else:
+                    followup = 'Напишите «Продолжи» в этой беседе.'
+                shown += ' Выполненные шаги сохранены. ' + followup
+            log.warning('[BOT] вопрос прерван шлюзом: %s', exc)
+            out.say(shown)
         except Exception as exc:  # noqa: BLE001 — любая беда -> понятный ответ в чат
             kind, text = providers.describe_error(exc, selected, secrets=question_secrets)
             status, error = 'error', f'{kind}: {text}'

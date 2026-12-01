@@ -76,7 +76,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from kultura_bot import settings
-from kultura_bot.engine import claude, providers, tools
+from kultura_bot.engine import claude, gateway, providers, tools
 
 log = logging.getLogger('kultura-bot')
 
@@ -126,6 +126,14 @@ class Stopped(Exception):
     """Человек нажал «Остановить» у черновика (2026-11-06): дальше не считаем и не тратим."""
 
 
+class InterruptedGatewayTurn(Exception):
+    """A failed inference left completed tool results that the conversation can retain."""
+
+    def __init__(self, cause: Exception, messages: List[Dict[str, Any]]):
+        super().__init__(str(cause))
+        self.messages = messages
+
+
 def check_stop(ctx: tools.ToolContext) -> None:
     """Нажали «Остановить» (ctx.stop — общий у бота и его агентов) — Stopped. Проверка — перед каждым
     запросом к модели и перед вызовами инструментов: идущий шаг доходит до конца, следующего нет."""
@@ -141,6 +149,7 @@ class Spend:
     fast_steps: int = 0                        # из них прошли в быстром режиме (usage.speed = "fast")
     limit: Optional[float] = None              # предел на вопрос; None — settings.QUESTION_BUDGET_USD
                                                # (у отчёта — settings.REPORT_BUDGET_USD)
+    gateway_retries: int = 0                   # общее число повторов шага, включая агентов вопроса
 
     def budget(self) -> float:
         return settings.QUESTION_BUDGET_USD if self.limit is None else self.limit
@@ -362,9 +371,26 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
         if discovery is not None:
             from kultura_bot.engine import gateway_client
             sender = lambda c, build: gateway_client.create_message(c, build, discovery)
-        response = sender(client, lambda: request_params(
-            model=model, effort=effort, system_text=system_text, tool_list=tool_list, messages=messages,
-            final=final, fast=fast))
+        try:
+            response = sender(client, lambda: request_params(
+                model=model, effort=effort, system_text=system_text, tool_list=tool_list, messages=messages,
+                final=final, fast=fast))
+        except gateway.TemporaryGatewayError as exc:
+            check_stop(ctx)
+            delays = settings.GATEWAY_RETRY_DELAYS_S
+            if spend.gateway_retries >= len(delays) or exc.retry_after > settings.GATEWAY_MAX_RETRY_WAIT_S:
+                if result.rounds and not ctx.is_agent:
+                    raise InterruptedGatewayTurn(exc, messages) from exc
+                raise
+            delay = max(delays[spend.gateway_retries], exc.retry_after)
+            spend.gateway_retries += 1
+            log.warning('[BOT] %s, %s: повтор шага модели %d/%d через %g с',
+                        model, exc, spend.gateway_retries, len(delays), delay)
+            if ctx.stop is None:
+                time.sleep(delay)
+            elif ctx.stop.wait(delay):
+                raise Stopped() from exc
+            continue  # Completed tool results are already paired in messages. Only inference repeats.
         usage = _usage_dict(response.usage)
         served_by = getattr(response, 'model', None) or model
         speed = getattr(response.usage, 'speed', None)
@@ -463,9 +489,10 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
                     check_budget(store, ctx.user)
                 except BudgetExceeded:
                     exhausted = 'daily_budget'
-            if exhausted:
-                if exhausted not in result.notes:
-                    result.notes.append(exhausted)
+            if exhausted and exhausted not in result.notes:
+                result.notes.append(exhausted)
+            if exhausted or (discovery is not None and ctx.report_mode and ctx.reports_sent):
+                # The requested gateway report was delivered; its trailing text would be discarded.
                 messages.append({'role': 'user', 'content': results})
                 break
         if limit and spend.usd >= limit and not final and finish_left < 0:
