@@ -158,7 +158,7 @@ Beer ABC/XYZ Analysis (Flask + iiko + ЧЗ)
 
 **Бот @MCPkulturabot (Telegram)?** → [docs/kultura-bot.md](../docs/kultura-bot.md), памятка — [kultura_bot/README.md](../kultura_bot/README.md), графики — [docs/tg-miniapp.md](../docs/tg-miniapp.md)
 
-**Вопросы боту со страницы сайта (/research)?** → [docs/research-page.md](../docs/research-page.md)
+**Общая история вопросов, файлов и отчётов на сайте и в Telegram (/research, /history)?** → [docs/research-page.md](../docs/research-page.md), [docs/kultura-bot.md](../docs/kultura-bot.md)
 
 ---
 

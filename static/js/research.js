@@ -7,25 +7,33 @@
  * и молния быстрого режима слева (подсказка — при наведении, на телефоне — сообщением), глубина ответа справа —
  * «Ответ» или «Исследование», меню как выбор усилия у моделей. Файлы уходят вместе с вопросом (base64 в JSON),
  * их хранит сайт и показывает только тому, кто их приложил. Вопрос уходит в очередь сайта; отвечает сервер бота в Амстердаме тем же кодом,
- * что в Telegram. Пока вопрос в работе, страница раз в POLL_MS спрашивает его состояние: переливающаяся
+ * что в Telegram. Пока беседа открыта и вкладка видима, страница раз в POLL_MS читает её снова:
+ * вопрос из Telegram и готовый ответ появляются сами, черновик, прокрутка и фокус не сбрасываются.
+ * Пока вопрос в работе, тот же опрос обновляет состояние: переливающаяся
  * строка, шкала и «что делаю сейчас» (строки хода работы сервера бота), а кнопка «Спросить» становится
  * «Остановить». Готов — ответ, свёрнутое «Как считается», графики (TgChart, как «Открыть интерактивно»),
  * отчёт (TgReport) и расход. Кнопок следующего шага («[[…]]» под ответом) нет — решение владельца.
  *
  * Тексты — только textContent; HTML вставляется лишь из полей *_html, которые собрал сервер
  * (kultura_bot/engine/formatting.to_html: всё экранировано, разметка своя — b, i, code, pre, a, blockquote).
- * Беседа в адресе — ?t=<id>. */
+ * Беседа в адресе — ?t=<id>.
+ * Общий список: поиск, «Мои» и страницы по PAGE. Ответ каталога, который устарел из-за нового
+ * ввода или фильтра, отбрасывается. У общей беседы уточнение уходит, пока другой вопрос ещё идёт;
+ * удаление и остановка — по флагам. request_id один на попытку и её сетевой повтор. */
 (function () {
   'use strict';
 
   const POLL_MS = 2000;
   const LIST_EVERY_MS = 15000;
+  const PAGE = 60;                 // столько же, сколько THREADS_LIMIT у каталога
+  const SEARCH_MS = 250;
   const root = document.getElementById('rsRoot');
   if (!root) return;
   const $ = id => document.getElementById(id);
   const els = {
     side: $('rsSide'), sideClose: $('rsSideClose'), sideToggle: $('rsSideToggle'), scrim: $('rsScrim'),
-    threads: $('rsThreads'), threadsEmpty: $('rsThreadsEmpty'), newBtn: $('rsNew'), newTop: $('rsNewTop'),
+    threads: $('rsThreads'), threadsEmpty: $('rsThreadsEmpty'), threadsStatus: $('rsThreadsStatus'),
+    more: $('rsMore'), search: $('rsSearch'), mine: $('rsMine'), newBtn: $('rsNew'), newTop: $('rsNewTop'),
     main: $('rsMain'), title: $('rsTitle'), headActions: $('rsHeadActions'), del: $('rsDelete'),
     feed: $('rsFeed'), form: $('rsForm'), engine: $('rsEngine'), input: $('rsInput'),
     effortBtn: $('rsEffortBtn'), effortMenu: $('rsEffortMenu'), effortLabel: $('rsEffortLabel'),
@@ -36,13 +44,16 @@
   };
   const state = {
     threads: [], current: null, questions: [], mode: 'answer', sending: false, pollTimer: 0, listAt: 0, files: [],
-    mounted: [], fonts: null,
+    mounted: [], fonts: null, query: '', mine: false, listToken: 0, listAbort: null, hasMore: false,
+    listLoading: false, listError: '', tailIds: new Set(), paged: false, archiveShared: false, shared: false, canDelete: null,
+    threadGen: 0, localAsks: new Set(), polling: false,
   };
 
   /* ---------------- запросы ---------------- */
 
-  function request(method, url, body) {
+  function request(method, url, body, signal) {
     const opts = { method, cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' } };
+    if (signal) opts.signal = signal;
     if (body !== undefined) {
       opts.headers['Content-Type'] = 'application/json';
       opts.body = JSON.stringify(body);
@@ -50,18 +61,86 @@
     return fetch(url, opts).then(async resp => {
       const data = await resp.json().catch(() => ({}));
       if (resp.status === 401) window.location.href = '/login?next=' + encodeURIComponent(location.pathname + location.search);
-      if (!resp.ok) throw new Error(data.error || ('Ошибка сервера ' + resp.status));
+      if (!resp.ok) {
+        const err = new Error((data && data.error) || ('Ошибка сервера ' + resp.status));
+        err.status = resp.status;
+        throw err;
+      }
       return data;
     });
   }
+  function isAbort(err) { return !!(err && err.name === 'AbortError'); }
+  // Повтор — тот же body, значит тот же request_id. 401 и обычный отказ не повторяем.
+  function postQuestion(body) {
+    const retryable = err => !!(err && (err.name === 'TypeError' || (typeof err.status === 'number' && err.status >= 500)));
+    return API.ask(body).catch(err => (retryable(err) ? API.ask(body) : Promise.reject(err)));
+  }
   const API = {
-    threads: () => request('GET', '/api/research/threads'),
+    threads: (offset, limit, signal) => request('GET', catalogUrl(offset, limit), undefined, signal),
     thread: id => request('GET', '/api/research/threads/' + encodeURIComponent(id)),
     remove: id => request('DELETE', '/api/research/threads/' + encodeURIComponent(id)),
     ask: body => request('POST', '/api/research/ask', body),
     question: id => request('GET', '/api/research/questions/' + encodeURIComponent(id)),
     stop: id => request('POST', '/api/research/questions/' + encodeURIComponent(id) + '/stop', {}),
   };
+  function catalogKey() { return state.query.trim() + '\n' + (state.mine ? '1' : '0'); }
+  function catalogUrl(offset, limit) {
+    const params = new URLSearchParams();
+    params.set('offset', String(offset));
+    params.set('limit', String(limit));
+    const q = state.query.trim();
+    if (q) params.set('q', q);
+    if (state.mine) params.set('mine', '1');
+    return '/api/research/threads?' + params.toString();
+  }
+  function newRequestId() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    const bytes = new Uint8Array(16);
+    if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+    else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+  }
+  function dedupeThreads(rows) {
+    const seen = new Set();
+    const out = [];
+    for (const row of rows) {
+      if (!row || seen.has(row.id)) continue;
+      seen.add(row.id);
+      out.push(row);
+    }
+    return out;
+  }
+  // Старые серверы не присылали shared. На общем сервере уточнения доступны также автору беседы.
+  function applyThreadFlags(thread) {
+    const hasDelete = !!(thread && Object.prototype.hasOwnProperty.call(thread, 'can_delete'));
+    state.canDelete = hasDelete ? !!thread.can_delete : null;
+    const shared = state.archiveShared || !!(thread && (thread.shared === true || thread.mine === false || state.canDelete === false));
+    if (shared !== state.shared) {
+      state.shared = shared;
+      for (const q of state.questions.filter(item => item.active)) {
+        const answer = els.feed.querySelector('article[data-id="' + CSS.escape(q.id) + '"] .rx-a');
+        if (answer) fillAnswer(answer, q);
+      }
+      syncComposer();
+    }
+    syncDelete();
+  }
+  function fileOpenable(f) {
+    return !!(f && f.available !== false && typeof f.url === 'string' && f.url !== '');
+  }
+  function whoLine(q) {
+    if (!q || (q.name == null && q.origin == null)) return '';
+    if (!q.name && !q.origin) return '';
+    const parts = [];
+    if (q.name) parts.push(String(q.name));
+    if (q.origin === 'web') parts.push('Сайт');
+    else if (q.origin === 'telegram') parts.push('Telegram');
+    else if (q.origin) parts.push(String(q.origin));
+    return parts.join(' · ');
+  }
 
   /* ---------------- мелочи ---------------- */
 
@@ -138,6 +217,26 @@
 
   /* ---------------- беседы ---------------- */
 
+  function listEmptyText() {
+    if (state.query.trim()) return 'Ничего не найдено.';
+    if (state.mine) return 'Здесь появятся ваши беседы.';
+    return 'Здесь появятся беседы.';
+  }
+  function renderListStatus() {
+    if (els.threadsEmpty) {
+      els.threadsEmpty.textContent = listEmptyText();
+      els.threadsEmpty.hidden = !!(state.listLoading || state.threads.length);
+    }
+    if (els.threadsStatus) {
+      const text = state.listError || (state.listLoading && !state.threads.length ? 'Загружаю…' : '');
+      els.threadsStatus.textContent = text;
+      els.threadsStatus.hidden = !text;
+    }
+    if (els.more) {
+      els.more.hidden = state.hasMore !== true;
+      els.more.disabled = !!state.listLoading;
+    }
+  }
   function renderThreads() {
     els.threads.textContent = '';
     let last = '';
@@ -146,14 +245,17 @@
       if (g !== last) { els.threads.append(el('div', 'rx-group', g)); last = g; }
       const b = el('button', 'rx-thread');
       b.type = 'button';
-      b.title = t.title || '';
+      b.dataset.id = t.id || '';
+      const title = t.title || 'Без вопроса';
+      const count = typeof t.questions === 'number' ? t.questions : null;
+      b.title = count === null ? title : (title + ' · ' + count + ' ' + plural(count, ['вопрос', 'вопроса', 'вопросов']));
       b.setAttribute('aria-current', t.id === state.current ? 'true' : 'false');
-      b.append(el('span', 'rx-thread-title', t.title || 'Без вопроса'));
+      b.append(el('span', 'rx-thread-title', title));
       if (t.active) b.append(el('span', 'rx-thread-live'));
       b.addEventListener('click', () => { closeSide(); if (t.id !== state.current) openThread(t.id, true); });
       els.threads.append(b);
     }
-    els.threadsEmpty.hidden = state.threads.length > 0;
+    renderListStatus();
   }
   function sideOpen() { return root.classList.contains('is-side-open'); }
   function openSide() {
@@ -176,14 +278,72 @@
     els.engine.textContent = text || '';
     els.engine.hidden = !text;
   }
-  function loadThreads() {
+  function loadThreads(opts) {
+    const append = !!(opts && opts.append);
+    const refresh = !!(opts && opts.refresh);
+    const key = catalogKey();
+    const offset = append ? state.threads.length : 0;
+    let token = state.listToken;
+    let signal = null;
+    if (!refresh) {
+      // Новый поиск, фильтр или страница отменяют прошлый запрос. Фоновое обновление — нет:
+      // иначе оно сотрёт то, что пользователь только что набрал.
+      token = ++state.listToken;
+      if (state.listAbort) state.listAbort.abort();
+      state.listAbort = typeof AbortController === 'function' ? new AbortController() : null;
+      signal = state.listAbort ? state.listAbort.signal : null;
+      state.listLoading = true;
+      state.listError = '';
+      if (!append) {
+        state.threads = [];
+        state.tailIds = new Set();
+        state.paged = false;
+        state.hasMore = false;
+      }
+      renderThreads();
+    }
     state.listAt = Date.now();
-    return API.threads().then(data => {
-      state.threads = data.threads || [];
+    return API.threads(offset, PAGE, signal).then(data => {
+      if (token !== state.listToken || key !== catalogKey()) return data;
+      if (data.shared === true) state.archiveShared = true;
+      const rows = dedupeThreads(data.threads || []);
+      if (append) {
+        for (const row of rows) {
+          if (state.threads.some(t => t.id === row.id)) continue;
+          state.threads.push(row);
+          state.tailIds.add(row.id);
+        }
+        state.paged = state.tailIds.size > 0;
+        state.hasMore = data.has_more === true;
+      } else if (refresh) {
+        const headIds = new Set(rows.map(t => t.id));
+        const tail = state.threads.filter(t => state.tailIds.has(t.id) && !headIds.has(t.id));
+        state.threads = rows.concat(tail);
+        if (!state.paged) state.hasMore = data.has_more === true;
+      } else {
+        state.tailIds = new Set();
+        state.paged = false;
+        state.threads = rows;
+        state.hasMore = data.has_more === true;
+      }
+      const listedError = state.listError;
+      state.listError = '';
       renderThreads();
       renderEngine(data.engine);
+      if (listedError && els.error.textContent === listedError) showError('');
       return data;
-    }).catch(err => showError(err.message));
+    }).catch(err => {
+      if (isAbort(err) || token !== state.listToken || key !== catalogKey()) return;
+      if (refresh) return;
+      state.listError = (err && err.message) || 'Список не загрузился';
+      showError(state.listError);
+      renderListStatus();
+    }).finally(() => {
+      if (!refresh && token === state.listToken && key === catalogKey()) {
+        state.listLoading = false;
+        renderListStatus();
+      }
+    });
   }
 
   /* ---------------- беседа ---------------- */
@@ -196,7 +356,7 @@
   function setEmpty(empty) {
     const was = els.main.classList.contains('is-empty');
     els.main.classList.toggle('is-empty', empty);
-    els.del.hidden = empty || !state.current;
+    els.del.hidden = empty || !state.current || state.canDelete === false;
     if (els.newTop) els.newTop.hidden = empty;
     // Беседа снова пустая — логотип набирается заново (при открытии страницы его начал static/logo.js).
     if (empty && !was && window.KulturaLogo && els.logo) window.KulturaLogo.play(els.logo);
@@ -209,8 +369,11 @@
 
   function newThread(push, focus) {
     clearTimeout(state.pollTimer);
+    state.threadGen += 1;                    // поздний ответ открытой беседы уже не подменяет пустую
     state.current = null;
     state.questions = [];
+    state.shared = state.archiveShared;
+    state.canDelete = null;
     clearFeed();
     resetDelete();
     setTitle();
@@ -223,49 +386,69 @@
 
   function openThread(id, push) {
     showError('');
+    const gen = ++state.threadGen;
     return API.thread(id).then(data => {
-      state.current = id;
-      state.questions = data.thread.questions || [];
-      setUrl(id, push);
+      if (gen !== state.threadGen) return;
+      const thread = (data && data.thread) || {};
+      state.current = thread.id || id;
+      state.questions = thread.questions || [];
+      applyThreadFlags(thread);
+      setUrl(state.current, push);
       renderThread();
       renderThreads();
       schedulePoll();
     }).catch(err => {
+      if (gen !== state.threadGen || isAbort(err)) return;
       showError(err.message);
       newThread(false);
     });
   }
 
-  function renderThread() {
+  function renderThread(keepPlace) {
+    const top = keepPlace ? window.scrollY : 0;
+    const focused = keepPlace ? document.activeElement : null;
     clearFeed();
     resetDelete();
     setTitle();
     setEmpty(state.questions.length === 0);
     for (const q of state.questions) els.feed.append(renderTurn(q));
     syncComposer();
+    if (keepPlace) {
+      window.scrollTo(0, top);
+      if (focused && focused !== document.body && document.contains(focused)) {
+        try { focused.focus({ preventScroll: true }); } catch (e) { /* фокус уже там */ }
+      }
+      return;
+    }
     // К началу последнего вопроса — когда графики уже нарисованы (они ждут те же шрифты, раньше в очереди).
     const last = els.feed.lastElementChild;
     if (last) fontsReady().then(() => requestAnimationFrame(() => last.scrollIntoView({ block: 'start' })));
   }
 
   // Файлы вопроса в ленте: картинка — миниатюрой, остальное — значком с именем; открываются в новой вкладке
-  // (сайт отдаёт файл только тому, кто его приложил).
+  // (сайт проверяет доступ участника к Research).
   function questionFiles(files) {
     const box = el('div', 'rx-q-files');
     for (const f of files) {
+      // Старый ответ без available и с url — ссылка, как раньше. Нет файла в архиве — только текст.
+      if (!fileOpenable(f)) {
+        const name = f && f.name ? String(f.name) : 'без имени';
+        box.append(el('span', 'rx-q-file is-archived', 'Файл «' + name + '» в архиве недоступен'));
+        continue;
+      }
       const a = el('a', 'rx-q-file' + (f.kind === 'image' ? ' is-image' : ''));
       a.href = f.url;
       a.target = '_blank';
       a.rel = 'noopener';
-      a.title = f.name;
+      a.title = f.name || '';
       if (f.kind === 'image') {
         const img = el('img');
         img.src = f.url;
-        img.alt = f.name;
+        img.alt = f.name || '';
         img.loading = 'lazy';
         a.append(img);
       } else {
-        a.append(el('span', 'rx-file-badge', badge(f.name)), el('span', 'rx-file-name', f.name),
+        a.append(el('span', 'rx-file-badge', badge(f.name)), el('span', 'rx-file-name', f.name || ''),
           el('span', 'rx-file-size', bytes(f.size)));
       }
       box.append(a);
@@ -277,6 +460,8 @@
     const turn = el('article', 'rx-turn');
     turn.dataset.id = q.id;
     const ask = el('div', 'rx-q');
+    const who = whoLine(q);
+    if (who) ask.append(el('div', 'rx-q-who', who));
     const modelNames = {'claude-opus-5-5': 'Opus 5.5', 'gpt-6.1-sol': 'Sol', 'claude-fable-5-1': 'Fable 5.1', 'gpt-6-astra': 'Astra'};
     const tags = [modelNames[q.model] || '', q.mode === 'report' ? 'ИССЛЕДОВАНИЕ' : '', q.fast ? 'БЫСТРО' : ''].filter(Boolean);
     if (tags.length) ask.append(el('div', 'rx-q-meta', tags.join(' · ')));
@@ -337,6 +522,14 @@
       for (const line of p.rest) box.append(el('div', 'rx-run-line' + (/^Сделано:/.test(line) ? ' is-mono' : ''), line));
     }
     if (q.stopping) box.append(el('div', 'rx-run-line', 'Останавливаю: шаг, который уже идёт, дойдёт до конца…'));
+    // У каждого вопроса своя кнопка остановки, если сервер разрешил действие участнику.
+    if (state.shared && q.can_stop === true) {
+      const stopBtn = el('button', 'rx-pill rx-turn-stop', q.stopping ? 'Останавливаю…' : 'Остановить');
+      stopBtn.type = 'button';
+      stopBtn.disabled = !!q.stopping;
+      stopBtn.addEventListener('click', () => stopQuestion(q.id));
+      box.append(stopBtn);
+    }
     return box;
   }
 
@@ -412,7 +605,7 @@
     return wrap;
   }
 
-  function updateQuestion(q) {
+  function updateQuestion(q, quiet) {
     if (!q) return;
     const i = state.questions.findIndex(x => x.id === q.id);
     if (i < 0) return;
@@ -420,43 +613,103 @@
     state.questions[i] = q;
     const turn = els.feed.querySelector('article[data-id="' + CSS.escape(q.id) + '"]');
     if (!turn) return;
-    if (before.status !== q.status || before.progress !== q.progress || before.stopping !== q.stopping) {
+    if (before.status !== q.status || before.progress !== q.progress || before.stopping !== q.stopping ||
+        before.active !== q.active || before.can_stop !== q.can_stop || before.answer_html !== q.answer_html) {
       fillAnswer(turn.querySelector('.rx-a'), q);
     }
-    if (before.active && !q.active) {
-      loadThreads();
-      turn.querySelector('.rx-a').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    // К своему ответу прокручиваем. Чужой ход, который подтянулся опросом, экран не двигает.
+    if (!quiet && before.active && !q.active && state.localAsks.has(q.id)) {
+      loadThreads({ refresh: true });
+      const answer = turn.querySelector('.rx-a');
+      if (answer) answer.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    } else if (before.active && !q.active) {
+      loadThreads({ refresh: true });
     }
     syncComposer();
+  }
+
+  // Сервер задаёт порядок. Свой вопрос, которого в ответе ещё нет, остаётся в конце и не пропадает.
+  // quiet — опрос открытой беседы: новые ходы дописываются, черновик и место на странице не трогаем.
+  function mergeThread(questions, quiet) {
+    const incoming = questions || [];
+    const incomingIds = new Set(incoming.map(q => q && q.id));
+    const pending = state.questions.filter(q => q && q.id && !incomingIds.has(q.id));
+    const apply = q => {
+      const prev = state.questions.find(item => item.id === q.id);
+      if (prev && prev.active && state.localAsks.has(q.id)) return;
+      updateQuestion(q, true);
+    };
+    const same = !pending.length && incoming.length === state.questions.length &&
+      incoming.every((q, i) => state.questions[i] && state.questions[i].id === q.id);
+    if (same) { incoming.forEach(apply); return; }
+    const known = state.questions.length;
+    const extended = !pending.length && incoming.length >= known &&
+      state.questions.every((q, i) => incoming[i] && incoming[i].id === q.id);
+    if (extended) {
+      incoming.slice(0, known).forEach(apply);
+      incoming.slice(known).forEach(q => placeQuestion(q, false));
+      syncComposer();
+      return;
+    }
+    const prefix = state.questions.slice(0, incoming.length);
+    const tail = state.questions.slice(incoming.length);
+    const prefixSame = prefix.length === incoming.length &&
+      incoming.every((q, i) => prefix[i] && prefix[i].id === q.id) &&
+      tail.every(q => pending.some(p => p.id === q.id));
+    if (prefixSame) { incoming.forEach(apply); return; }
+    state.questions = incoming.concat(pending);
+    renderThread(!!quiet);
   }
 
   /* ---------------- опрос ---------------- */
 
   function schedulePoll() {
     clearTimeout(state.pollTimer);
-    if (!active()) return;
+    if (!state.current) return;
     state.pollTimer = setTimeout(poll, POLL_MS);
   }
   function poll() {
-    const running = state.questions.filter(q => q.active);
-    if (!running.length) return;
+    clearTimeout(state.pollTimer);
+    if (!state.current) return;
     if (document.hidden) { schedulePoll(); return; }
-    Promise.all(running.map(q => API.question(q.id).then(d => updateQuestion(d.question)).catch(() => {})))
-      .then(() => {
-        if (Date.now() - state.listAt > LIST_EVERY_MS) loadThreads();
-        schedulePoll();
-      });
+    if (state.polling) return;
+    state.polling = true;
+    const gen = state.threadGen;
+    const threadId = state.current;
+    const running = state.questions.filter(q => q.active);
+    const jobs = running.map(q => API.question(q.id).then(d => {
+      if (gen !== state.threadGen || state.current !== threadId) return;
+      updateQuestion(d.question);
+    }).catch(() => {}));
+    jobs.push(API.thread(threadId).then(data => {
+      if (gen !== state.threadGen || state.current !== threadId) return;
+      const thread = (data && data.thread) || {};
+      applyThreadFlags(thread);
+      mergeThread(thread.questions || [], true);
+    }).catch(() => {}));
+    Promise.all(jobs).then(() => {
+      if (gen !== state.threadGen || state.current !== threadId) return;
+      if (Date.now() - state.listAt > LIST_EVERY_MS) loadThreads({ refresh: true });
+    }).finally(() => {
+      state.polling = false;
+      if (state.current) schedulePoll();
+    });
   }
 
   /* ---------------- вопрос ---------------- */
 
-  function syncComposer() {
+  function composerStops() {
+    if (state.shared) return false;
     const running = active();
-    const stop = !!running;
+    return !!(running && running.can_stop !== false);
+  }
+  function syncComposer() {
+    const stop = composerStops();
+    const running = active();
     els.send.classList.toggle('is-stop', stop);
     els.send.setAttribute('aria-label', stop ? 'Остановить' : 'Спросить');
     els.send.title = stop ? 'Остановить' : 'Спросить';
-    els.send.disabled = stop ? !!running.stopping : (state.sending || !els.input.value.trim());
+    els.send.disabled = stop ? !!(running && running.stopping) : (state.sending || !els.input.value.trim());
   }
 
   function grow() {
@@ -464,14 +717,32 @@
     els.input.style.height = Math.min(els.input.scrollHeight, Math.round(window.innerHeight * 0.4)) + 'px';
   }
 
+  function placeQuestion(q, scroll) {
+    const i = state.questions.findIndex(x => x.id === q.id);
+    const turn = renderTurn(q);
+    if (i >= 0) {
+      state.questions[i] = q;
+      const prev = els.feed.querySelector('article[data-id="' + CSS.escape(q.id) + '"]');
+      if (prev) prev.replaceWith(turn);
+      else els.feed.append(turn);
+      return;
+    }
+    state.questions.push(q);
+    els.feed.append(turn);
+    if (scroll) requestAnimationFrame(() => turn.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+  }
+
   // typed — вопрос из поля: после отправки поле очищается; готовый вопрос набранный текст не трогает.
   async function ask(text, typed) {
     const question = (text || '').trim();
-    if (!question || state.sending || active()) return;
+    if (!question || state.sending || (!state.shared && active())) return;
     showError('');
     state.sending = true;
     syncComposer();
-    const body = { question, model: $('rsModel') ? $('rsModel').value : '', mode: state.mode, fast: !!(els.fast && els.fast.getAttribute('aria-pressed') === 'true') };
+    const requestId = newRequestId();          // новый на каждую отправку; повтор сети ниже шлёт тот же
+    const gen = state.threadGen;
+    const body = { question, model: $('rsModel') ? $('rsModel').value : '', mode: state.mode,
+      fast: !!(els.fast && els.fast.getAttribute('aria-pressed') === 'true'), request_id: requestId };
     if (state.current) body.thread_id = state.current;
     const attached = typed ? state.files.slice() : [];         // готовый вопрос — без файлов: он о данных сети
     try {
@@ -482,27 +753,36 @@
       syncComposer();
       return;
     }
-    return API.ask(body).then(data => {
+    if (gen !== state.threadGen) {
+      state.sending = false;
+      syncComposer();
+      return;
+    }
+    return postQuestion(body).then(data => {
+      if (gen !== state.threadGen) {
+        loadThreads({ refresh: true });
+        return;
+      }
       const q = data.question;
-      if (q.thread_id !== state.current) {
+      if (q.thread_id && q.thread_id !== state.current) {
         state.current = q.thread_id;
         state.questions = [];
+        state.shared = data.shared === true || state.archiveShared;
+        state.canDelete = null;
         clearFeed();
         setUrl(q.thread_id, true);
       }
-      state.questions.push(q);
+      placeQuestion(q, true);
+      state.localAsks.add(q.id);
       setTitle();
       setEmpty(false);
-      const turn = renderTurn(q);
-      els.feed.append(turn);
-      requestAnimationFrame(() => turn.scrollIntoView({ block: 'start', behavior: 'smooth' }));
       if (typed) {
         els.input.value = '';
         grow();
         clearFiles(attached);                                   // ушедшие с вопросом; добавленные за это время — остаются
       }
       if (els.fast) els.fast.setAttribute('aria-pressed', 'false');     // быстрый режим — только для этого вопроса
-      loadThreads();
+      loadThreads({ refresh: true });
       schedulePoll();
     }).catch(err => showError(err.message)).finally(() => {
       state.sending = false;
@@ -510,11 +790,16 @@
     });
   }
 
+  function stopQuestion(id) {
+    const running = state.questions.find(q => q.id === id);
+    if (!running || running.stopping || running.can_stop === false) return;
+    API.stop(id).then(data => updateQuestion(data.question)).catch(err => { toast(err.message); syncComposer(); });
+  }
   function stop() {
     const running = active();
-    if (!running || running.stopping) return;
+    if (!running || running.stopping || running.can_stop === false) return;
     els.send.disabled = true;
-    API.stop(running.id).then(data => updateQuestion(data.question)).catch(err => { toast(err.message); syncComposer(); });
+    stopQuestion(running.id);
   }
 
   /* ---------------- удаление беседы ---------------- */
@@ -523,7 +808,11 @@
     els.headActions.textContent = '';
     els.headActions.append(els.del);
     if (els.newTop) els.headActions.append(els.newTop);
-    els.del.hidden = !state.current;
+    els.del.hidden = !state.current || state.canDelete === false;
+  }
+  function syncDelete() {
+    if (!els.headActions.contains(els.del)) return;    // на экране подтверждение — не сбрасывать его опросом
+    els.del.hidden = !state.current || state.canDelete === false;
   }
   els.del.addEventListener('click', () => {
     const id = state.current;
@@ -539,6 +828,7 @@
       yes.disabled = true;
       API.remove(id).then(() => {
         state.threads = state.threads.filter(t => t.id !== id);
+        state.tailIds.delete(id);
         newThread(true);
         toast('Беседа удалена');
       }).catch(err => { yes.disabled = false; toast(err.message); });
@@ -643,14 +933,14 @@
   }
   els.form.addEventListener('submit', e => {
     e.preventDefault();
-    if (active()) stop(); else ask(els.input.value, true);
+    if (composerStops()) stop(); else ask(els.input.value, true);
   });
   els.input.addEventListener('input', () => { grow(); syncComposer(); });
   els.input.addEventListener('keydown', e => {
     // Enter — отправить, Shift+Enter — новая строка (как в чатах моделей); во время набора иероглифов — нет.
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      if (!active()) ask(els.input.value, true);
+      if (!composerStops()) ask(els.input.value, true);
     }
   });
 
@@ -781,6 +1071,30 @@
   if (els.suggest) {
     for (const b of els.suggest.querySelectorAll('.rx-sq')) b.addEventListener('click', () => ask(b.dataset.question, false));
   }
+  let searchTimer = 0;
+  if (els.search) {
+    els.search.addEventListener('input', () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        const next = els.search.value;
+        if (next === state.query) return;
+        state.query = next;
+        loadThreads();
+      }, SEARCH_MS);
+    });
+  }
+  if (els.mine) {
+    els.mine.addEventListener('click', () => {
+      state.mine = els.mine.getAttribute('aria-pressed') !== 'true';
+      els.mine.setAttribute('aria-pressed', state.mine ? 'true' : 'false');
+      loadThreads();
+    });
+  }
+  if (els.more) {
+    els.more.addEventListener('click', () => {
+      if (state.hasMore === true && !state.listLoading) loadThreads({ append: true });
+    });
+  }
   els.newBtn.addEventListener('click', () => { closeSide(); newThread(true, true); });
   if (els.newTop) els.newTop.addEventListener('click', () => newThread(true, true));
   els.sideToggle.addEventListener('click', () => (sideOpen() ? closeSide() : openSide()));
@@ -801,7 +1115,7 @@
     const id = new URLSearchParams(location.search).get('t');
     if (id) openThread(id, false); else newThread(false);
   });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) schedulePoll(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) poll(); });
 
   /* ---------------- старт ---------------- */
 

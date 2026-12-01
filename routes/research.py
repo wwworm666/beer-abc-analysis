@@ -1,8 +1,8 @@
 """Страница kultura.research на сайте: вопросы боту из браузера (решение владельца 2026-11-09).
 
 Вопрос уходит в очередь (kultura_bot/web.py); отвечает сервер бота в Амстердаме тем же кодом, что в
-Telegram, — сайт к Claude не обращается. Только администратор сайта (@admin_required), как у бота;
-каждый видит только свои беседы.
+Telegram. Веб-страница открыта администраторам сайта. У участников Research на сайте и в боте
+одна история с авторством каждого вопроса.
 
     GET    /research                              страница (templates/research.html)
     GET    /api/research/threads                  {threads, engine, fast, suggestions} — беседы, отвечает ли
@@ -13,7 +13,7 @@ Telegram, — сайт к Claude не обращается. Только адм�
     POST   /api/research/ask                      {question, mode: answer|report, fast, thread_id?, files?} ->
                                                   {question}; files — [{name, data: base64}] (картинки, PDF,
                                                   Excel, CSV, текст — kultura_bot/web_files.py)
-    GET    /api/research/files/<qid>/<n>          файл вопроса — только тому, кто его приложил
+    GET    /api/research/files/<qid>/<n>          файл вопроса для участника Research
     GET    /api/research/questions/<qid>          {question} — страница опрашивает раз в 2 с, пока он в работе
     POST   /api/research/questions/<qid>/stop     «Остановить» -> {question}
 
@@ -119,7 +119,11 @@ def research_page():
 def research_threads():
     from kultura_bot import settings, web
     user = current_user()
-    return _no_store(jsonify({'threads': web.threads(int(user['id'])), 'engine': web.engine_state(),
+    try:
+        page = web.thread_page(int(user['id']), request.args)
+    except (ValueError, TypeError):
+        return _error(400, 'Неверные параметры страницы')
+    return _no_store(jsonify({**page, 'engine': web.engine_state(),
                               'fast': bool(settings.FAST_MODE), 'suggestions': _suggestions()}))
 
 
@@ -129,7 +133,7 @@ def research_thread(thread_id):
     from kultura_bot import web
     found = web.thread(int(current_user()['id']), thread_id)
     if found is None:
-        return _error(404, 'Беседы нет: удалена или чужая')
+        return _error(404, 'Беседа не найдена')
     return _no_store(jsonify({'thread': found}))
 
 
@@ -150,17 +154,16 @@ def research_ask():
         data = _body(_ask_max_bytes())
         question = web.ask(current_user(), data.get('question'), model=data.get('model') or '', mode=data.get('mode') or 'answer',
                            fast=bool(data.get('fast')) and settings.FAST_MODE, thread_id=data.get('thread_id'),
-                           files=data.get('files'))
+                           files=data.get('files'), request_id=data.get('request_id') or '')
     except (ValueError, web.WebError) as exc:
         return _error(400, str(exc))
-    return _no_store(jsonify({'question': question}))
+    return _no_store(jsonify({'question': question, 'shared': True}))
 
 
 @research_bp.route('/api/research/files/<qid>/<int:n>', methods=['GET'])
 @admin_required
 def research_file(qid, n):
-    """Файл вопроса — только тому, кто его приложил (чужой — 404, как будто его нет). Картинка и PDF
-    открываются в браузере, таблица и текст скачиваются; тип — тот, что сайт определил сам."""
+    """Оригинал файла для участника Research. Тип файла определяет сайт при загрузке."""
     from kultura_bot import web
     found = web.user_file(int(current_user()['id']), qid, n)
     if found is None:
@@ -168,7 +171,7 @@ def research_file(qid, n):
     resp = Response(found['data'], mimetype=found['mime'])
     disposition = 'inline' if found['kind'] in FILE_INLINE else 'attachment'
     resp.headers['Content-Disposition'] = f"{disposition}; filename*=UTF-8''{quote(found['name'])}"
-    resp.headers['Cache-Control'] = 'private, max-age=86400'      # файл вопроса не меняется
+    resp.headers['Cache-Control'] = 'private, no-store'
     resp.headers['X-Content-Type-Options'] = 'nosniff'      # тип — наш (картинка, PDF, таблица, текст), не угадывать
     return resp
 

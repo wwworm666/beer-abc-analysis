@@ -356,6 +356,7 @@ def site_env(monkeypatch):
     from routes.auth import auth_bp
     from routes.bot_api import bot_api_bp
     from routes.mcp import mcp_bp
+    from routes.research import research_bp
     for name in (cs.BOT_TOKEN_ENV, cs.ANTHROPIC_ENV):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(cs, '_getme', getme_ok())
@@ -365,7 +366,7 @@ def site_env(monkeypatch):
         env.anna = env.mgr.get_by_id(env.mgr.create_user('anna', 'Анна', 'annapass12', is_admin=True))
         app = Flask('kultura_bot_site_test', template_folder=os.path.join(ROOT, 'templates'),
                     static_folder=os.path.join(ROOT, 'static'))
-        for blueprint in (auth_bp, mcp_bp, bot_api_bp):
+        for blueprint in (auth_bp, mcp_bp, bot_api_bp, research_bp):
             app.register_blueprint(blueprint)
         app.jinja_env.globals['app_version'] = 'test'
         init_auth(app)
@@ -388,13 +389,14 @@ def test_bot_api_only_for_engine_key(site_env):
         r = call(env, 'GET', '/api/bot/config', key)
         assert r.status_code == 401 and 'команду установки' in r.get_json()['error'], key
         assert GOOD not in r.get_data(as_text=True)
-    for method, path in (('POST', '/api/bot/link'), ('GET', '/api/bot/actor/555'), ('POST', '/api/bot/report')):
+    for method, path in (('POST', '/api/bot/link'), ('GET', '/api/bot/actor/555'), ('POST', '/api/bot/report'),
+                         ('POST', '/api/bot/history/list')):
         assert call(env, method, path, other, json={}).status_code == 401, 'MCP-токен агента секреты не открывает'
     r = call(env, 'GET', '/api/bot/config', key1)
     assert r.status_code == 200 and r.headers['Cache-Control'] == 'no-store'
     assert r.get_json() == {**cs.model_config(), 'openai_key': '', 'claudehub_key': '',
                             'telegram': {'token': GOOD, 'username': 'MCPkulturabot'}, 'anthropic_key': KEY,
-                            'paused': False}
+                            'paused': False, 'shared_history': True}
 
     key2 = engine_key(site_api.issue_install(env.owner)['command'])
     assert call(env, 'GET', '/api/bot/config', key1).status_code == 401, 'новая команда — прежний ключ отозван'
@@ -553,7 +555,10 @@ def test_report_checked_summed_and_shown(site_env):
 # ------------------------------------------------------------------ сервер бота -> сайт
 
 def test_engine_works_with_site_end_to_end(site_env, tmp_path, monkeypatch):
+    import base64
     import test_kultura_bot as eng
+    from kultura_bot import web_files
+    from test_research_page import PDF
     from kultura_bot.charts import send as chart_send
     from kultura_bot.charts.fixtures import FIXTURES
     from kultura_bot.engine import service, tools
@@ -561,6 +566,7 @@ def test_engine_works_with_site_end_to_end(site_env, tmp_path, monkeypatch):
     from kultura_bot.engine.store import Store
 
     env = site_env
+    monkeypatch.setattr(web_files, '_DIR_OVERRIDE', str(tmp_path / 'files'))
     monkeypatch.setattr(bot_settings, 'SHOW_COST', False)        # строку цены проверяет test_kultura_bot.py
     cs.save(token=GOOD, anthropic_key_value=KEY)
     raw = engine_key(site_api.issue_install(env.owner)['command'])
@@ -617,6 +623,7 @@ def test_engine_works_with_site_end_to_end(site_env, tmp_path, monkeypatch):
         assert 'вы подключены как Владелец' in tg.sent[-1][1]
 
         svc.handle_update(eng.message('Покажи литры Gravity Project графиком'))
+        assert svc.take_web_job()
         assert tg.sent[-1] == ('555', 'Литры — на графике выше.', None)
         assert [(fields['chat_id'], token) for fields, token in sent] == [('555', GOOD)], \
             'график — в чат разговора, рисует и шлёт сайт токеном со страницы'
@@ -633,6 +640,45 @@ def test_engine_works_with_site_end_to_end(site_env, tmp_path, monkeypatch):
         admin = env.app.test_client()
         r = admin.post('/login', data={'login': 'anna', 'password': 'annapass12'})
         assert r.status_code in (302, 303)
+        threads = admin.get('/api/research/threads').get_json()['threads']
+        tid = threads[0]['id']
+        before = admin.get('/api/research/threads/' + tid).get_json()['thread']['questions']
+        assert len(before) == 1 and before[0]['origin'] == 'telegram' and before[0]['cards'][0]['kind'] == 'chart'
+        client.script.append(eng.resp(eng.text('Ответ на уточнение Анны.')))
+        r = admin.post('/api/research/ask', json={'thread_id': tid, 'question': 'А по неделям?',
+                       'files': [{'name': 'пример.pdf', 'data': base64.b64encode(PDF).decode('ascii')}]})
+        assert r.get_json()['question']['thread_id'] == tid and svc.take_web_job()
+        second = r.get_json()['question']['id']
+        received_documents = []
+        monkeypatch.setattr(tg, 'send_document', lambda chat, data, name, mime:
+                            received_documents.append((chat, data, name, mime)) or 1, raising=False)
+        def click(action, target):
+            buttons = [b['callback_data'] for row in tg.plain_markups[-1]['inline_keyboard'] for b in row]
+            selected = next(value for value in buttons if value.startswith('hist:' + action + ':' + target))
+            svc.handle_update(eng.callback(selected))
+        svc.handle_update(eng.message('/history', message_id=13))
+        click('open', tid)
+        click('q', second)
+        click('file', second)
+        assert received_documents == [('555', PDF, 'пример.pdf', 'application/pdf')]
+        click('sel', tid)
+        client.script.append(eng.resp(eng.text('Дополнил ответ Анны.')))
+        last = eng.message('Какой вывод из уточнения?', message_id=15)
+        original_history = site.history
+        def accepted_without_response(action, body):
+            original_history(action, body)
+            raise SiteError('offline', 'Потерян ответ после записи вопроса')
+        monkeypatch.setattr(site, 'history', accepted_without_response)
+        with pytest.raises(service.RetryIntake):
+            svc.handle_update(last)
+        monkeypatch.setattr(site, 'history', original_history)
+        svc.handle_update(last)
+        assert svc.take_web_job()
+        svc.handle_update(last)                 # повтор доставки того же Telegram update
+        assert not svc.take_web_job()
+        turns = admin.get('/api/research/threads/' + tid).get_json()['thread']['questions']
+        assert [q['origin'] for q in turns] == ['telegram', 'web', 'telegram']
+        assert turns[1]['name'] == 'Анна' and turns[2]['answer_text'] == 'Дополнил ответ Анны.'
         assert admin.post(f'/api/auth/users/{env.owner["id"]}/active', json={'active': False}).get_json() == \
             {'ok': True}
         assert tokens.get(site_api.engine_token_id())['status'] == 'revoked', 'отключение владельца отзывает ключ'

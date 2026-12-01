@@ -102,7 +102,7 @@ PDF = b'%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF\n'
 
 # ------------------------------------------------------------------ очередь на сайте
 
-def test_ask_validates_and_keeps_people_apart(site_db):
+def test_shared_threads_queue_in_order_and_keep_personal_limits(site_db):
     from kultura_bot import web
     for bad, kwargs, error in (('', {}, 'Напишите вопрос'), ('x' * 8001, {}, 'длиннее 8000'),
                                ('Вопрос', {'mode': 'long'}, 'mode'), ('Вопрос', {'thread_id': 'tNOTMINE00000000'},
@@ -112,11 +112,10 @@ def test_ask_validates_and_keeps_people_apart(site_db):
     first = web.ask(ADMIN, '  Выручка вчера по барам  ')
     assert first['status'] == 'queued' and first['active'] and first['question'] == 'Выручка вчера по барам'
     assert web.valid_id(first['id'], 'q') and web.valid_id(first['thread_id'], 't') and first['mode'] == 'answer'
-    with pytest.raises(web.WebError, match='бот ещё отвечает'):
-        web.ask(ADMIN, 'И ещё', thread_id=first['thread_id'])
-    with pytest.raises(web.WebError, match='Нет такой беседы'):
-        web.ask(ANNA, 'Чужая беседа', thread_id=first['thread_id'])
-    assert web.get(2, first['id']) is None and web.thread(2, first['thread_id']) is None and web.threads(2) == []
+    second = web.ask(ANNA, 'И ещё', thread_id=first['thread_id'])
+    assert web.get(2, first['id'])['name'] == ADMIN['display_name']
+    assert [r['id'] for r in web.thread(2, first['thread_id'])['questions']] == [first['id'], second['id']]
+    assert web.threads(2)[0]['questions'] == 2 and not web.get(2, first['id'])['can_stop']
     web.ask(ADMIN, 'Второй', mode='report')
     web.ask(ADMIN, 'Третий')
     with pytest.raises(web.WebError, match='Уже идут 3'):
@@ -201,10 +200,12 @@ def test_stop_stale_history_and_access(site_db):
         'поздний итог важнее ошибки ожидания'
     assert web.get(1, silent['id'])['answer_html'] == 'Всё же ответ'
 
-    site_db.users[1]['is_admin'] = False
     revoked = web.ask(ADMIN, 'Админство сняли')
+    site_db.users[1]['is_admin'] = False
     assert web.claim() is None
-    assert web.get(1, revoked['id'])['status'] == 'error' and web.get(1, revoked['id'])['shown'] == web.NO_ACCESS_TEXT
+    assert web.get(1, revoked['id']) is None
+    assert web.get(2, revoked['id'])['status'] == 'error' and web.get(2, revoked['id'])['shown'] == web.NO_ACCESS_TEXT
+    site_db.users[1]['is_admin'] = True
     assert web.delete_thread(1, first['thread_id']) and web.thread(1, first['thread_id']) is None
     assert not web.delete_thread(2, silent['thread_id']), 'чужую беседу не удалить'
 
@@ -278,7 +279,7 @@ def test_page_and_api_are_for_admins_and_json_only(web_app):
     assert len(shown) == 3 and all(item['hint'] in body for item in shown), 'три случайных из списка'
     assert body.count('class="rx-sq"') == 3 and 'role="tab"' not in body
     assert 'id="rsAttach"' in body and 'type="file"' in body and 'data-files-max="5"' in body, 'файлы — скрепкой'
-    assert 'Ваша история — только ваша' in body
+    assert 'Ваша история — только ваша' not in body
     assert 'title="Новая беседа" hidden>' in body, '«+» в пустой беседе не мелькает до скрипта'
     opened = c.get('/research?t=t' + 'A' * 16).get_data(as_text=True)
     assert 'class="rx-main"' in opened and 'title="Новая беседа">' in opened, \
@@ -371,9 +372,7 @@ def test_files_are_checked_by_content_and_prepared_for_the_bot(site_db, monkeypa
         web_files.prepare([{'name': 'a.pdf', 'data': _b64(PDF)}])
 
 
-def test_files_go_with_the_question_and_stay_with_its_owner(site_db):
-    """Файлы лежат у нас (диск сайта), видит их только тот, кто приложил; серверу бота — пока вопрос в работе;
-    в истории беседы — имена; удаляются вместе с беседой; несостоявшийся вопрос файлов не оставляет."""
+def test_participants_share_files_and_failed_enqueue_leaves_no_files(site_db):
     from kultura_bot import web
     files = [{'name': 'Накладная.pdf', 'data': _b64(PDF)}, {'name': 'фото.png', 'data': _b64(png_bytes())},
              {'name': 'Остатки.xlsx', 'data': _b64(xlsx_bytes())}]
@@ -382,7 +381,8 @@ def test_files_go_with_the_question_and_stay_with_its_owner(site_db):
         ('Накладная.pdf', 'pdf', f'/api/research/files/{q["id"]}/0'), ('фото.png', 'image', f'/api/research/files/{q["id"]}/1'),
         ('Остатки.xlsx', 'table', f'/api/research/files/{q["id"]}/2')]
     assert sorted(os.listdir(os.path.join(site_db.files_dir, q['id']))) == ['0.pdf', '1.png', '2.bot.txt', '2.xlsx']
-    assert web.user_file(1, q['id'], 0)['data'] == PDF and web.user_file(2, q['id'], 0) is None, 'чужому — нет'
+    assert web.user_file(1, q['id'], 0)['data'] == PDF and web.user_file(2, q['id'], 0)['data'] == PDF
+    assert web.user_file(999, q['id'], 0) is None
     assert web.engine_file(q['id'], 0) is None, 'пока вопрос в очереди, сервер бота файл не берёт'
     job = web.claim()
     assert [(f['name'], f['kind'], f['mime']) for f in job['files']] == [
@@ -396,8 +396,8 @@ def test_files_go_with_the_question_and_stay_with_its_owner(site_db):
     assert job['id'] == follow['id'] and job['files'] == []
     assert job['history'][0]['files'] == 'Накладная.pdf (PDF), фото.png (картинка), Остатки.xlsx (таблица)'
     before = set(os.listdir(site_db.files_dir))
-    with pytest.raises(web.WebError, match='ещё отвечает'):
-        web.ask(ADMIN, 'Третий', thread_id=q['thread_id'], files=files[:1])
+    with pytest.raises(web.WebError, match='Нет такой беседы'):
+        web.ask(ADMIN, 'Третий', thread_id='t' + 'x' * 16, files=files[:1])
     assert set(os.listdir(site_db.files_dir)) == before, 'вопрос не записан — файлов нет'
     assert web.delete_thread(1, q['thread_id']) is True
     assert not os.path.exists(os.path.join(site_db.files_dir, q['id'])) and web.user_file(1, q['id'], 0) is None
@@ -409,6 +409,7 @@ def test_old_table_gets_the_files_column(tmp_path, monkeypatch):
     import sqlite3
     from core.mcp import db
     from kultura_bot import web
+    monkeypatch.setattr(web, '_is_admin', lambda uid: ADMIN if uid == 1 else None)
     path = str(tmp_path / 'old.db')
     old = [line for line in web.SCHEMA[0].splitlines() if 'files' not in line]
     old[-2] = old[-2].rstrip(',')
@@ -449,7 +450,7 @@ def test_engine_api_needs_the_engine_key(web_app):
     assert page['answer_html'] == 'Ок' and page['cards'][0]['spec']['title'] == BELGIUM['title']
 
 
-def test_file_routes_are_for_the_owner_and_the_engine(web_app):
+def test_file_routes_share_originals_and_recheck_research_access(web_app):
     c = web_app.client
     asked = c.post('/api/research/ask', json={'question': 'Что в накладной?', 'files': [
         {'name': 'Накладная.pdf', 'data': _b64(PDF)}, {'name': 'Остатки.xlsx', 'data': _b64(xlsx_bytes())}]})
@@ -469,12 +470,12 @@ def test_file_routes_are_for_the_owner_and_the_engine(web_app):
     bad = c.post('/api/research/ask', json={'question': 'x', 'files': [{'name': 'a.exe', 'data': _b64(b'MZ\x90')}]})
     assert bad.status_code == 400 and 'не читаю' in bad.get_json()['error']
     web_app.user['value'] = dict(ANNA)
-    assert c.get(f'/api/research/files/{q["id"]}/0').status_code == 404, 'чужому — как будто файла нет'
+    assert c.get(f'/api/research/files/{q["id"]}/0').data == PDF
+    web_app.user['value'] = dict(ANNA, is_admin=False)
+    assert c.get(f'/api/research/files/{q["id"]}/0').status_code == 403
 
 
-def test_web_report_page_is_only_for_the_thread_owner(web_app):
-    """«История у каждого своя» (2026-11-09): отчёт из беседы сайта открывает только её хозяин — даже другой
-    администратор, знающий адрес, получает 404; ссылку для браузера делает тоже только хозяин."""
+def test_web_report_is_shared_but_publication_is_author_controlled(web_app):
     c = web_app.client
     q = c.post('/api/research/ask', json={'question': 'Бельгия', 'mode': 'report'}).get_json()['question']
     job = c.get('/api/bot/web/next', headers=ENGINE).get_json()['job']
@@ -484,8 +485,10 @@ def test_web_report_page_is_only_for_the_thread_owner(web_app):
     assert c.get(f'/tg/report/{report_id}').status_code == 200
     assert c.post(f'/api/tg/reports/{report_id}/link').status_code == 200
     web_app.user['value'] = dict(ANNA)
-    assert c.get(f'/tg/report/{report_id}').status_code == 404
+    assert c.get(f'/tg/report/{report_id}').status_code == 200
     assert c.post(f'/api/tg/reports/{report_id}/link').status_code == 404
+    web_app.user['value'] = dict(ANNA, is_admin=False)
+    assert c.get(f'/tg/report/{report_id}').status_code == 404
     web_app.user['value'] = dict(ADMIN)
     assert c.delete(f'/api/research/threads/{q["thread_id"]}').get_json() == {'ok': True}
     assert c.get(f'/tg/report/{report_id}').status_code == 404, 'беседу удалили — отчёт ничей'
@@ -519,6 +522,36 @@ def test_engine_client_talks_to_real_routes(web_app):
 
 QID = 'q' + 'A' * 16
 TID = 't' + 'B' * 16
+
+
+def test_finished_answer_is_published_after_worker_restart_without_a_second_delivery(tmp_path, monkeypatch):
+    from kultura_bot.engine.store import Store
+    from kultura_bot.engine.site import SiteError
+    path = str(tmp_path / 'worker.db')
+    body = {'status': 'done', 'answer': 'Готовый результат', 'message_ids': [24]}
+    delivered = []
+
+    def offline(qid, payload):
+        raise SiteError('offline', 'Сайт недоступен')
+
+    clock = time.time()
+    monkeypatch.setattr(service.time, 'sleep', lambda delay: None)
+    with_store = Store(path)
+    try:
+        worker = SimpleNamespace(site=SimpleNamespace(web_finish=offline), store=with_store)
+        assert not service.Service.web_finish(worker, QID, body)
+    finally:
+        with_store.close()
+    monkeypatch.setattr(service.time, 'time', lambda: clock + 60)
+    restarted = Store(path)
+    try:
+        worker = SimpleNamespace(site=SimpleNamespace(web_finish=lambda qid, payload: delivered.append((qid, payload))),
+                                 store=restarted)
+        service.Service.flush_research_results(worker)
+        service.Service.flush_research_results(worker)
+        assert delivered == [(QID, body)]
+    finally:
+        restarted.close()
 
 
 def web_job(qid=QID, tid=TID, **extra):
@@ -773,7 +806,8 @@ def test_page_in_browser(web_app, monkeypatch):
             assert page.inner_text('.rx-q-files') .strip().startswith('PDF')
             assert page.get_attribute('.rx-q-files a', 'href').startswith('/api/research/files/q')
             assert 'В очереди' in page.text_content('.rx-turn') and 'ИССЛЕДОВАНИЕ' in page.inner_text('.rx-q-meta')
-            assert page.get_attribute('#rsSend', 'aria-label') == 'Остановить', 'пока бот отвечает — «Остановить»'
+            page.wait_for_selector('.rx-turn .rx-turn-stop')
+            assert page.get_attribute('#rsSend', 'aria-label') == 'Спросить', 'можно поставить уточнение в очередь'
             assert not page.locator('.rx-main.is-empty').count()
             job = engine.get('/api/bot/web/next', headers=ENGINE).get_json()['job']
             assert job['mode'] == 'report' and [f['name'] for f in job['files']] == ['Накладная.pdf']
@@ -816,7 +850,7 @@ def test_page_in_browser(web_app, monkeypatch):
             follow = engine.get('/api/bot/web/next', headers=ENGINE).get_json()['job']
             assert follow['thread_id'] == job['thread_id'] and follow['history'], 'вопрос — продолжение беседы'
             assert follow['mode'] == 'report', 'вид ответа остаётся выбранным'
-            page.click('#rsSend')                                  # «Остановить»
+            page.locator('.rx-turn').last.locator('.rx-turn-stop').click()
             page.wait_for_function("[...document.querySelectorAll('.rx-run-line')]"
                                    ".some(e => e.textContent.includes('Останавливаю'))")
             engine.post(f'/api/bot/web/{follow["id"]}/finish', headers=ENGINE,

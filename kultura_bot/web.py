@@ -34,13 +34,12 @@ Telegram; простой дольше DIALOG_IDLE_MINUTES — разговор �
 (reports.normalize_report). Поэтому старый ответ рисуется со всеми графиками и через год, хотя
 у графиков и отчётов Telegram срок — 90 дней. Отчёт к тому же сохраняется в tg_reports — пока он
 там (90 дней), у карточки есть отдельная страница /tg/report/<id> и ссылка для браузера.
-Удалить можно только беседу целиком — кнопкой на странице. Каждый человек видит только свои беседы
-(решение владельца 2026-11-09: «история у каждого своя; храним только мы у себя и у пользователя; между
-клиентами не передаём»): все выборки — по user_id, чужая беседа — как будто её нет, отчёт беседы
-(/tg/report/<id>) открывает только её хозяин (thread_owner).
+Администраторы сайта и допущенные участники Telegram читают и продолжают общие беседы.
+Остановка и расход привязаны к автору вопроса. Беседу может удалить её единственный автор
+или владелец сайта.
 
 Файлы к вопросу (картинки, PDF, Excel, CSV, текст) — kultura_bot/web_files.py: на диске сайта, список —
-колонка files; страница отдаёт файл только хозяину вопроса, сервер бота берёт копию по своему ключу.
+колонка files. Участник может получить оригинал, сервер бота берёт копию по своему ключу.
 
 Кода сервера бота модуль не импортирует, кроме общих функций разметки (kultura_bot/engine/
 formatting.py — их уже использует сайт для подписей и отчётов).
@@ -81,7 +80,7 @@ REPORT_TOOL = 'common_report_send'
 
 STALE_TEXT = 'Сервер бота перестал отвечать (перезапуск или обрыв связи) — задайте вопрос ещё раз.'
 STOPPED_TEXT = 'Остановлено.'
-NO_ACCESS_TEXT = 'Нет доступа: вопросы боту — только администраторам сайта.'
+NO_ACCESS_TEXT = 'Доступ к Research отозван.'
 
 SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS bot_web_questions (
@@ -115,6 +114,15 @@ SCHEMA = (
     'CREATE INDEX IF NOT EXISTS idx_bot_web_user ON bot_web_questions(user_id, asked_ts)',
     'CREATE INDEX IF NOT EXISTS idx_bot_web_thread ON bot_web_questions(thread_id, asked_ts)',
     'CREATE INDEX IF NOT EXISTS idx_bot_web_status ON bot_web_questions(status, asked_ts)',
+    '''CREATE TABLE IF NOT EXISTS research_events (
+        event_key TEXT PRIMARY KEY, qid TEXT NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS research_selection (
+        chat_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL)''',
+    '''CREATE TABLE IF NOT EXISTS research_sent (
+        chat_id TEXT NOT NULL, message_id INTEGER NOT NULL, qid TEXT NOT NULL,
+        PRIMARY KEY(chat_id, message_id))''',
+    '''CREATE TABLE IF NOT EXISTS research_assets (
+        kind TEXT NOT NULL, asset_id TEXT NOT NULL, qid TEXT NOT NULL, PRIMARY KEY(kind,asset_id))''',
 )
 
 TextFilter = Callable[[str], str]
@@ -124,7 +132,7 @@ class WebError(ValueError):
     """Вопрос или вызов не прошли проверку: текст — для человека (страница) или сервера бота."""
 
 
-_migrated: set = set()                             # пути БД, где колонка files уже проверена
+_migrated: set = set()                             # базы, для которых проверена схема архива
 
 
 def _ensure() -> None:
@@ -132,21 +140,30 @@ def _ensure() -> None:
     path = db.db_path()
     if path in _migrated:
         return
-    # Колонка files (2026-11-09) — в таблицу, созданную раньше: миграция только добавляет колонку.
     with db.write() as conn:
         columns = {row['name'] for row in conn.execute('PRAGMA table_info(bot_web_questions)')}
-        if 'model' not in columns:
-            try:
-                conn.execute("ALTER TABLE bot_web_questions ADD COLUMN model TEXT NOT NULL DEFAULT ''")
-            except Exception as exc:
-                if 'duplicate column' not in str(exc).lower():
-                    raise
-        if 'files' not in columns:
-            try:
-                conn.execute("ALTER TABLE bot_web_questions ADD COLUMN files TEXT NOT NULL DEFAULT '[]'")
-            except Exception as exc:  # noqa: BLE001 — другой процесс сервера успел раньше
-                if 'duplicate column' not in str(exc).lower():
-                    raise
+        defaults = {'model': '', 'files': '[]', 'origin': 'web', 'tg_user_id': '', 'delivery': '{}',
+                    'event_key': '', 'legacy_uid': '', 'unavailable_files': '[]'}
+        for column, default in defaults.items():
+            if column not in columns:
+                conn.execute(f"ALTER TABLE bot_web_questions ADD COLUMN {column} TEXT NOT NULL DEFAULT '{default}'")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_research_legacy_uid "
+                     "ON bot_web_questions(legacy_uid) WHERE legacy_uid != ''")
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_research_tg_active ON bot_web_questions(tg_user_id, status)')
+        # Keep the association on deletion so a saved direct URL cannot regain the legacy access rules.
+        index_cards = """SELECT json_extract(c.value,'$.kind'),json_extract(c.value,'$.id'),{qid}
+                         FROM {source}json_each(CASE WHEN json_valid({cards}) THEN {cards} ELSE '[]' END) c
+                         WHERE c.type='object' AND json_extract(c.value,'$.kind') IN ('chart','report')
+                         AND COALESCE(json_extract(c.value,'$.id'),'') != ''"""
+        for event, operation in [('insert', 'INSERT'), ('update', 'UPDATE OF cards')]:
+            conn.execute(f'''CREATE TRIGGER IF NOT EXISTS research_asset_{event} AFTER {operation}
+                             ON bot_web_questions WHEN NEW.cards!='[]' BEGIN
+                             INSERT OR IGNORE INTO research_assets
+                             {index_cards.format(qid='NEW.id', source='', cards='NEW.cards')}; END''')
+        conn.execute('INSERT OR IGNORE INTO research_assets ' +
+                     index_cards.format(qid='q.id', source='bot_web_questions q, ', cards='q.cards'))
+        from kultura_bot import history_import
+        history_import.sync(conn)
     _migrated.add(path)
 
 
@@ -171,22 +188,69 @@ def _iso(ts: Optional[float]) -> Optional[str]:
 
 def _row(row) -> Dict[str, Any]:
     out = dict(row)
-    for key in ('ask', 'cards', 'files'):
+    for key in ('ask', 'cards', 'files', 'unavailable_files'):
         try:
             value = json.loads(out.get(key) or '[]')
         except ValueError:
             value = []
         out[key] = value if isinstance(value, list) else []
+    out['delivery'] = json.loads(out.get('delivery') or '{}')
     return out
 
 
 # ------------------------------------------------------------------ страница: вопрос, беседы
 
+def _reader(viewer):
+    """Resolve the current entitlement from the site account or pinned Telegram identity."""
+    if isinstance(viewer, dict):
+        if viewer.get('tg_user_id'):
+            from kultura_bot import access
+            return access.actor_for(viewer['tg_user_id'])
+        viewer = viewer.get('id')
+    return _is_admin(int(viewer)) if viewer else None
+
+
+def _author_id(actor):
+    return int(actor.get('user_id') or actor.get('id') or 0)
+
+
+def _own_rows(actor):
+    if _author_id(actor):
+        return 'user_id = ?', _author_id(actor)
+    return "user_id = 0 AND tg_user_id = ?", actor['tg_user_id']
+
+
+def _is_author(actor, row):
+    if _author_id(actor):
+        return _author_id(actor) == row['user_id']
+    return not row['user_id'] and bool(actor.get('tg_user_id')) and actor['tg_user_id'] == row['tg_user_id']
+
+
+def _can_delete(actor, rows):
+    from kultura_bot.journal import _site_owner_id
+    return bool(rows) and (all(_is_author(actor, r) for r in rows) or
+                           bool(_author_id(actor) and _author_id(actor) == _site_owner_id()))
+
+
 def ask(user: Dict[str, Any], question: Any, *, mode: Any = 'answer', fast: Any = False,
-        thread_id: Any = None, files: Any = None, model: Any = '', now: Optional[float] = None) -> Dict[str, Any]:
-    """Новый вопрос в очередь. thread_id — продолжить свою беседу, без него — новая беседа. files —
-    приложенные файлы [{name, data: base64}] (kultura_bot/web_files.py)."""
+        thread_id: Any = None, files: Any = None, model: Any = '', now: Optional[float] = None,
+        request_id: str = '', delivery: Optional[dict] = None) -> Dict[str, Any]:
+    """Register one turn. Re-delivery of the same transport event returns its original question."""
     from kultura_bot.engine import gateway
+    actor = _reader(user)
+    if not actor:
+        raise WebError('Нет доступа к исследованиям')
+    if request_id and (not isinstance(request_id, str) or not re.fullmatch(r'[A-Za-z0-9_:\-]{1,128}', request_id)):
+        raise WebError('Неверный идентификатор отправки')
+    origin = 'telegram' if delivery else 'web'
+    scope = delivery['chat_id'] if delivery else _author_id(actor)
+    event_key = f'{origin}:{scope}:{request_id}' if request_id else ''
+    _ensure()
+    if event_key:
+        with db.read() as conn:
+            existing = conn.execute('SELECT qid FROM research_events WHERE event_key=?', (event_key,)).fetchone()
+        if existing:
+            return _registered(actor, existing['qid'])
     if model and model not in gateway.MODELS:
         raise WebError('Неизвестная модель')
     if model:
@@ -208,69 +272,123 @@ def ask(user: Dict[str, Any], question: Any, *, mode: Any = 'answer', fast: Any 
     except web_files.FileError as exc:
         raise WebError(str(exc)) from None
     now = time.time() if now is None else now
-    _ensure()
     qid = new_id('q')
     try:
         meta = web_files.store(qid, prepared)
     except web_files.FileError as exc:
         raise WebError(str(exc)) from None
     try:
-        _insert(user, qid, text, mode, fast, thread_id, meta, now, model=model or '')
+        saved = _insert(actor, qid, text, mode, fast, thread_id, meta, now, model or '', delivery, event_key)
     except BaseException:
         web_files.delete(qid)                    # вопрос не записан — и файлам незачем лежать
         raise
-    return get(int(user['id']), qid)
+    if saved != qid:
+        web_files.delete(qid)
+    return _registered(actor, saved)
 
 
-def _insert(user: Dict[str, Any], qid: str, text: str, mode: str, fast: Any, thread_id: Any,
-            meta: List[Dict[str, Any]], now: float, model: str = '') -> None:
+def _registered(actor, qid):
+    found = get(actor, qid)
+    if not found:
+        raise WebError('Вопрос уже удалён или доступ отозван')
+    return found
+
+
+def _telegram_thread(conn, delivery):
+    chat = delivery['chat_id']
+    parent = conn.execute('SELECT q.thread_id FROM research_sent m JOIN bot_web_questions q ON q.id=m.qid '
+                          'WHERE m.chat_id=? AND m.message_id=?',
+                          (chat, delivery.get('reply_to_message_id') or 0)).fetchone()
+    selected = parent or conn.execute('SELECT thread_id FROM research_selection WHERE chat_id=?', (chat,)).fetchone()
+    if not selected:
+        return None
+    tid = selected['thread_id']
+    if not conn.execute('SELECT 1 FROM bot_web_questions WHERE thread_id=? LIMIT 1', (tid,)).fetchone():
+        return None
+    if delivery['chat_type'] != 'private':
+        # A private continuation can join a group thread. Its contents must never be quoted back to the group.
+        foreign = conn.execute("SELECT 1 FROM bot_web_questions WHERE thread_id=? AND "
+                               "COALESCE(json_extract(delivery,'$.chat_id'),'') != ? LIMIT 1", (tid, chat)).fetchone()
+        if foreign:
+            return None
+    return tid
+
+
+def _insert(user, qid, text, mode, fast, thread_id, meta, now, model, delivery, event_key):
+    from kultura_bot import history_import
     with db.write() as conn:
+        if event_key:
+            prior = conn.execute('SELECT qid FROM research_events WHERE event_key=?', (event_key,)).fetchone()
+            if prior:
+                return prior['qid']
+        if delivery:
+            thread_id = _telegram_thread(conn, delivery)
         if thread_id:
-            own = conn.execute('SELECT 1 FROM bot_web_questions WHERE thread_id = ? AND user_id = ? LIMIT 1',
-                               (thread_id, int(user['id']))).fetchone()
-            if own is None:
+            thread_id = history_import.resolve(conn, thread_id)
+            if not conn.execute('SELECT 1 FROM bot_web_questions WHERE thread_id=? LIMIT 1', (thread_id,)).fetchone():
                 raise WebError('Нет такой беседы')
-            busy = conn.execute(f'SELECT COUNT(*) FROM bot_web_questions WHERE thread_id = ? AND status IN '
-                                f'({",".join("?" * len(ACTIVE))})', (thread_id, *ACTIVE)).fetchone()[0]
-            if busy:
-                raise WebError('В этой беседе бот ещё отвечает — дождитесь ответа или остановите его')
         else:
             thread_id = new_id('t')
-        active = conn.execute(f'SELECT COUNT(*) FROM bot_web_questions WHERE user_id = ? AND status IN '
-                              f'({",".join("?" * len(ACTIVE))})', (int(user['id']), *ACTIVE)).fetchone()[0]
+        where, who = _own_rows(user)
+        active = conn.execute(f'SELECT COUNT(*) FROM bot_web_questions WHERE {where} AND status IN '
+                              f'({",".join("?" * len(ACTIVE))})', (who, *ACTIVE)).fetchone()[0]
         if active >= ACTIVE_MAX:
             raise WebError(f'Уже идут {active} вопроса — дождитесь ответа хотя бы на один')
         conn.execute('INSERT INTO bot_web_questions (id, thread_id, user_id, login, name, question, mode, fast, '
-                     'status, asked_ts, files, model) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-                     (qid, thread_id, int(user['id']), str(user.get('login') or ''),
+                     'status, asked_ts, files, model, origin, tg_user_id, delivery, event_key) '
+                     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                     (qid, thread_id, _author_id(user), str(user.get('login') or ''),
                       str(user.get('display_name') or user.get('login') or ''), text, mode, 1 if fast else 0,
-                      'queued', int(now), json.dumps(meta, ensure_ascii=False, separators=(',', ':')), model))
+                      'queued', int(now), json.dumps(meta, ensure_ascii=False, separators=(',', ':')), model,
+                      'telegram' if delivery else 'web', str(user.get('tg_user_id') or ''),
+                      json.dumps(delivery or {}, ensure_ascii=False), event_key))
+        if event_key:
+            conn.execute('INSERT INTO research_events VALUES (?,?)', (event_key, qid))
+        if delivery:
+            conn.execute('INSERT OR REPLACE INTO research_selection VALUES (?,?)', (delivery['chat_id'], thread_id))
+        return qid
 
 
 def get(user_id: int, qid: str) -> Optional[Dict[str, Any]]:
-    """Вопрос человека — видом для страницы (или None: чужой, удалён, нет такого)."""
-    if not valid_id(qid, 'q'):
+    """Вопрос из общего архива с действиями, доступными вошедшему участнику."""
+    actor = _reader(user_id)
+    if not actor or not valid_id(qid, 'q'):
         return None
     _ensure()
     expire_stale()
     with db.read() as conn:
-        row = conn.execute('SELECT * FROM bot_web_questions WHERE id = ? AND user_id = ?',
-                           (qid, int(user_id))).fetchone()
-    return view(_row(row)) if row else None
+        row = conn.execute('SELECT * FROM bot_web_questions WHERE id = ?', (qid,)).fetchone()
+    return view(_row(row), actor) if row else None
 
 
-def threads(user_id: int, limit: int = THREADS_LIMIT) -> List[Dict[str, Any]]:
-    """Беседы человека, свежие сверху: заголовок — первый вопрос, сколько вопросов, идёт ли ответ."""
+def threads(user_id, limit: int = THREADS_LIMIT, *, offset=0, q='', mine=False) -> List[Dict[str, Any]]:
+    """Общие беседы по последней активности. Фильтры выбирают беседы целиком."""
+    actor = _reader(user_id)
+    if not actor:
+        return []
     _ensure()
     expire_stale()
+    having, filters = [], []
+    query = str(q or '').strip().casefold()[:250]
+    if query:
+        having.append("MAX(instr(research_fold(question || char(10) || answer || char(10) || name), ?) > 0) = 1")
+        filters.append(query)
+    if mine:
+        where, who = _own_rows(actor)
+        having.append(f'MAX(CASE WHEN {where} THEN 1 ELSE 0 END) = 1')
+        filters.append(who)
+    condition = ' HAVING ' + ' AND '.join(having) if having else ''
     with db.read() as conn:
+        if query:
+            conn.create_function('research_fold', 1, str.casefold)
         rows = conn.execute(
-            f'''SELECT thread_id, MIN(asked_ts) AS started_ts, MAX(asked_ts) AS last_ts, COUNT(*) AS questions,
+            f'''SELECT thread_id, MIN(asked_ts) AS started_ts, MAX(MAX(asked_ts,COALESCE(finished_ts,0))) AS last_ts,
+                       COUNT(*) AS questions,
                        SUM(status IN ({",".join("?" * len(ACTIVE))})) AS active,
                        SUM(mode = 'report') AS reports, MAX(rowid) AS last_row
-                FROM bot_web_questions WHERE user_id = ? GROUP BY thread_id
-                ORDER BY last_ts DESC, last_row DESC LIMIT ?''',
-            (*ACTIVE, int(user_id), int(limit))).fetchall()
+                FROM bot_web_questions GROUP BY thread_id {condition}
+                ORDER BY last_ts DESC, last_row DESC LIMIT ? OFFSET ?''',
+            (*ACTIVE, *filters, min(THREADS_LIMIT + 1, max(1, int(limit))), max(0, int(offset)))).fetchall()
         out = []
         for row in rows:
             first = conn.execute('SELECT question FROM bot_web_questions WHERE thread_id = ? ORDER BY asked_ts, '
@@ -282,31 +400,54 @@ def threads(user_id: int, limit: int = THREADS_LIMIT) -> List[Dict[str, Any]]:
     return out
 
 
-def thread(user_id: int, thread_id: str) -> Optional[Dict[str, Any]]:
-    """Беседа целиком: вопросы по порядку с ответами, графиками и отчётами."""
-    if not valid_id(thread_id, 't'):
+def thread_page(viewer, query):
+    limit = min(THREADS_LIMIT, max(1, int(query.get('limit') or THREADS_LIMIT)))
+    offset = max(0, int(query.get('offset') or 0))
+    mine = query.get('mine') in (True, 1, '1')
+    rows = threads(viewer, limit + 1, offset=offset, q=query.get('q'), mine=mine)
+    return {'threads': rows[:limit], 'has_more': len(rows) > limit, 'shared': True}
+
+
+def thread(user_id, thread_id: str, *, offset=0, limit=None) -> Optional[Dict[str, Any]]:
+    """Сайт открывает беседу целиком. В личке Telegram сначала видны последние вопросы."""
+    from kultura_bot import history_import
+    actor = _reader(user_id)
+    if not actor or not valid_id(thread_id, 't'):
         return None
     _ensure()
     expire_stale()
     with db.read() as conn:
-        rows = conn.execute('SELECT * FROM bot_web_questions WHERE thread_id = ? AND user_id = ? '
-                            'ORDER BY asked_ts, rowid', (thread_id, int(user_id))).fetchall()
+        thread_id = history_import.resolve(conn, thread_id)
+        if limit is None:
+            rows = conn.execute('SELECT * FROM bot_web_questions WHERE thread_id=? ORDER BY asked_ts,rowid',
+                                (thread_id,)).fetchall()
+            more = False
+            authors = rows
+        else:
+            limit, offset = min(max(int(limit), 1), 20), max(0, int(offset))
+            page = conn.execute('SELECT * FROM bot_web_questions WHERE thread_id=? '
+                                'ORDER BY asked_ts DESC,rowid DESC LIMIT ? OFFSET ?',
+                                (thread_id, limit + 1, offset)).fetchall()
+            more, rows = len(page) > limit, list(reversed(page[:limit]))
+            authors = conn.execute('SELECT DISTINCT user_id,tg_user_id FROM bot_web_questions WHERE thread_id=?',
+                                   (thread_id,)).fetchall()
     if not rows:
         return None
-    return {'id': thread_id, 'questions': [view(_row(r)) for r in rows]}
+    return {'id': thread_id, 'shared': True, 'questions': [view(_row(r), actor) for r in rows],
+            'can_delete': _can_delete(actor, authors), 'has_more': more, 'next_offset': offset + len(rows)}
 
 
 def stop(user_id: int, qid: str, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     """«Остановить»: вопрос в очереди — сразу закрыт; в работе — сервер бота узнает при следующем
     отчёте о ходе работы (раз в несколько секунд) и остановится, как в Telegram."""
-    if not valid_id(qid, 'q'):
+    actor = _reader(user_id)
+    if not actor or not valid_id(qid, 'q'):
         return None
     now = time.time() if now is None else now
     _ensure()
     with db.write() as conn:
-        row = conn.execute('SELECT status FROM bot_web_questions WHERE id = ? AND user_id = ?',
-                           (qid, int(user_id))).fetchone()
-        if row is None:
+        row = conn.execute('SELECT status,user_id,tg_user_id FROM bot_web_questions WHERE id = ?', (qid,)).fetchone()
+        if row is None or not _is_author(actor, row):
             return None
         if row['status'] == 'queued':
             conn.execute("UPDATE bot_web_questions SET status = 'stopped', shown = ?, error = 'stopped', "
@@ -316,30 +457,38 @@ def stop(user_id: int, qid: str, now: Optional[float] = None) -> Optional[Dict[s
     return get(user_id, qid)
 
 
-def thread_owner(chat: str) -> Optional[int]:
-    """Чья беседа у чата «web:<id беседы>» (графики и отчёты вопроса с сайта): id администратора или None
-    (беседу удалили, чат не сайта). Отчёт беседы видит только её хозяин — «история у каждого своя»."""
-    chat = str(chat or '')
-    if not chat.startswith('web:') or not valid_id(chat[4:], 't'):
-        return None
+def asset_scope(kind, record):
+    """Return whether this is an archived Research asset and its surviving author's row."""
     _ensure()
     with db.read() as conn:
-        row = conn.execute('SELECT user_id FROM bot_web_questions WHERE thread_id = ? LIMIT 1', (chat[4:],)).fetchone()
-    return int(row['user_id']) if row else None
+        row = conn.execute('SELECT q.id,q.user_id,q.tg_user_id FROM research_assets a '
+                           'LEFT JOIN bot_web_questions q ON q.id=a.qid WHERE a.kind=? AND a.asset_id=?',
+                           (kind, record['id'])).fetchone()
+        if row:
+            return True, dict(row) if row['id'] else None
+    return str(record.get('chat_id') or '').startswith('web:'), None
 
 
 def delete_thread(user_id: int, thread_id: str) -> bool:
     """Удалить беседу целиком (кнопка на странице) — с файлами. Идущий в ней ответ сервер бота доведёт до
     конца, но сохранить его будет некуда."""
-    if not valid_id(thread_id, 't'):
+    actor = _reader(user_id)
+    if not actor or not valid_id(thread_id, 't'):
         return False
-    from kultura_bot import web_files
+    from kultura_bot import history_import, web_files
     _ensure()
     with db.write() as conn:
-        ids = [row['id'] for row in conn.execute('SELECT id FROM bot_web_questions WHERE thread_id = ? AND '
-                                                 'user_id = ?', (thread_id, int(user_id)))]
-        gone = conn.execute('DELETE FROM bot_web_questions WHERE thread_id = ? AND user_id = ?',
-                            (thread_id, int(user_id))).rowcount > 0
+        thread_id = history_import.resolve(conn, thread_id)
+        rows = conn.execute('SELECT id,user_id,tg_user_id FROM bot_web_questions WHERE thread_id=?',
+                            (thread_id,)).fetchall()
+        if not _can_delete(actor, rows):
+            return False
+        history_import.mark_removed(conn, thread_id=thread_id)
+        ids = [r['id'] for r in rows]
+        conn.execute('DELETE FROM research_sent WHERE qid IN (SELECT id FROM bot_web_questions WHERE thread_id=?)',
+                     (thread_id,))
+        conn.execute('DELETE FROM research_selection WHERE thread_id=?', (thread_id,))
+        gone = conn.execute('DELETE FROM bot_web_questions WHERE thread_id=?', (thread_id,)).rowcount > 0
     for qid in ids:
         web_files.delete(qid)
     return gone
@@ -355,14 +504,13 @@ def _file_entry(row: Optional[Dict[str, Any]], n: int) -> Optional[Dict[str, Any
 
 
 def user_file(user_id: int, qid: str, n: int) -> Optional[Dict[str, Any]]:
-    """Файл вопроса — только тому, кто его приложил: {name, mime, kind, data} или None."""
-    if not valid_id(qid, 'q'):
+    """Оригинал файла для участника с действующим доступом к архиву."""
+    if not _reader(user_id) or not valid_id(qid, 'q'):
         return None
     from kultura_bot import web_files
     _ensure()
     with db.read() as conn:
-        row = conn.execute('SELECT id, files FROM bot_web_questions WHERE id = ? AND user_id = ?',
-                           (qid, int(user_id))).fetchone()
+        row = conn.execute('SELECT id, files FROM bot_web_questions WHERE id = ?', (qid,)).fetchone()
     entry = _file_entry(_row(row) if row else None, int(n))
     if entry is None:
         return None
@@ -437,7 +585,23 @@ def _card_view(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return None
 
 
-def view(row: Dict[str, Any]) -> Dict[str, Any]:
+def _file_views(row):
+    from kultura_bot import web_files
+    files = []
+    for entry in row.get('files') or []:
+        if not isinstance(entry, dict) or 'n' not in entry:
+            continue
+        available = web_files.has_original(row['id'], entry)
+        files.append({'n': entry['n'], 'name': entry['name'], 'kind': entry['kind'], 'size': entry['size'],
+                      'available': available, 'url': f'/api/research/files/{row["id"]}/{entry["n"]}' if available else None})
+    for entry in row.get('unavailable_files') or []:
+        if isinstance(entry, dict):
+            files.append({'name': entry.get('name') or 'Архивное вложение', 'kind': entry.get('kind') or 'document',
+                          'available': False, 'url': None})
+    return files
+
+
+def view(row: Dict[str, Any], actor=None) -> Dict[str, Any]:
     """Строка таблицы -> то, что рисует страница: Markdown переведён в HTML (только своя разметка)."""
     from kultura_bot.engine import formatting
     active = row['status'] in ACTIVE
@@ -445,15 +609,15 @@ def view(row: Dict[str, Any]) -> Dict[str, Any]:
     done = row['status'] in FINAL
     return {
         'id': row['id'], 'thread_id': row['thread_id'], 'question': row['question'], 'model': row['model'], 'mode': row['mode'],
+        'name': row['name'] or row['login'], 'origin': row.get('origin') or 'web',
+        'can_stop': bool(actor and active and _is_author(actor, row)), 'answer_text': row['answer'],
         'fast': bool(row['fast']), 'status': row['status'], 'active': active,
         'asked_at': _iso(row['asked_ts']), 'finished_at': _iso(row.get('finished_ts')),
         'progress': row['progress'] if active else '', 'stopping': bool(row['stop']) and active,
         'answer_html': formatting.to_html(row['answer']) if row['answer'] else '',
         'how_html': formatting.to_html(row['how']) if row['how'] else '',
         'notice': row['notice'], 'ask': row['ask'], 'cards': cards, 'shown': row['shown'],
-        'files': [{'n': f['n'], 'name': f['name'], 'kind': f['kind'], 'size': f['size'],
-                   'url': f'/api/research/files/{row["id"]}/{f["n"]}'} for f in row.get('files') or []
-                  if isinstance(f, dict) and 'n' in f],
+        'files': _file_views(row),
         'cost': ({'usd': round(float(row['cost_usd']), 4), 'steps': int(row['steps']),
                   'fast_steps': int(row['fast_steps']),
                   'line': cost_line(float(row['cost_usd']), int(row['steps']), int(row['fast_steps']))}
@@ -503,7 +667,19 @@ def _is_admin(user_id: int) -> Optional[Dict[str, Any]]:
     return user if user and user.get('active') and user.get('is_admin') else None
 
 
-def claim(now: Optional[float] = None) -> Optional[Dict[str, Any]]:
+def _job_actor(row):
+    if row['origin'] == 'telegram':
+        from kultura_bot import access
+        actor = access.actor_for(row['tg_user_id'])
+        return actor if actor and _author_id(actor) == row['user_id'] else None
+    user = _is_admin(row['user_id'])
+    if user:
+        return {'user_id': int(user['id']), 'login': user.get('login') or row['login'],
+                'display_name': user.get('display_name') or user.get('login') or row['name']}
+    return None
+
+
+def claim(now: Optional[float] = None, *, shared: bool = False) -> Optional[Dict[str, Any]]:
     """Следующий вопрос серверу бота (самый старый, из беседы, где сейчас ничего не идёт) -> taken.
     Права спросившего — ещё раз: пока вопрос ждал, админство могли снять."""
     now = time.time() if now is None else now
@@ -512,21 +688,26 @@ def claim(now: Optional[float] = None) -> Optional[Dict[str, Any]]:
     for _attempt in range(5):
         with db.read() as conn:
             row = conn.execute(
-                f'''SELECT * FROM bot_web_questions q WHERE status = 'queued' AND stop = 0 AND NOT EXISTS (
+                '''SELECT * FROM bot_web_questions q WHERE status = 'queued' AND stop = 0
+                      AND (? OR origin='web') AND NOT EXISTS (
                         SELECT 1 FROM bot_web_questions r WHERE r.thread_id = q.thread_id
-                        AND r.status IN ('taken', 'running'))
-                    ORDER BY asked_ts, rowid LIMIT 1''').fetchone()
+                        AND (r.status IN ('taken', 'running') OR
+                             (r.status='queued' AND r.rowid<q.rowid)))
+                    ORDER BY q.rowid LIMIT 1''', (shared,)).fetchone()
         if row is None:
             return None
-        user = _is_admin(row['user_id'])
+        actor = _job_actor(row)
         with db.write() as conn:
-            if user is None:
+            if actor is None:
                 conn.execute("UPDATE bot_web_questions SET status = 'error', error = 'no access', shown = ?, "
                              "finished_ts = ? WHERE id = ? AND status = 'queued'", (NO_ACCESS_TEXT, int(now), row['id']))
                 continue
             taken = conn.execute("UPDATE bot_web_questions SET status = 'taken', taken_ts = ?, beat_ts = ? "
-                                 "WHERE id = ? AND status = 'queued' AND stop = 0",
-                                 (int(now), int(now), row['id'])).rowcount
+                                 "WHERE id = ? AND thread_id=? AND status = 'queued' AND stop = 0 AND NOT EXISTS "
+                                 "(SELECT 1 FROM bot_web_questions r WHERE r.thread_id=bot_web_questions.thread_id "
+                                 "AND (r.status IN ('taken','running') OR "
+                                 "(r.status='queued' AND r.rowid<bot_web_questions.rowid)))",
+                                 (int(now), int(now), row['id'], row['thread_id'])).rowcount
             if not taken:
                 continue                                 # «Остановить» или другой поток успели раньше
             history = _history(conn, row['thread_id'], row['asked_ts'])
@@ -534,8 +715,7 @@ def claim(now: Optional[float] = None) -> Optional[Dict[str, Any]]:
             'id': row['id'], 'thread_id': row['thread_id'], 'chat_id': chat_id(row['thread_id']),
             'question': row['question'], 'model': row['model'], 'mode': row['mode'], 'fast': bool(row['fast']),
             'asked_at': _iso(row['asked_ts']), 'asked_ts': int(row['asked_ts']),
-            'actor': {'user_id': int(user['id']), 'login': str(user.get('login') or row['login']),
-                      'display_name': str(user.get('display_name') or user.get('login') or row['name'])},
+            'actor': actor, 'origin': row['origin'], 'delivery': json.loads(row['delivery']),
             'history': history,
             'files': [{'n': f['n'], 'name': f['name'], 'kind': f['kind'], 'mime': str(f.get('bot_mime') or f['mime']),
                        'size': int(f.get('bot_size') or f['size'])}
@@ -558,6 +738,12 @@ def beat(qid: str, progress: Any, now: Optional[float] = None) -> Dict[str, Any]
     «Остановить» или вопрос уже закрыт (удалён, закрыт по молчанию) — дальше работать незачем."""
     now = time.time() if now is None else now
     _ensure()
+    with db.read() as conn:
+        author = conn.execute('SELECT origin,user_id,tg_user_id,login,name FROM bot_web_questions '
+                              "WHERE id=? AND status IN ('taken','running')", (qid,)).fetchone()
+    if not author:
+        return {'stop': True, 'gone': True}
+    allowed = _job_actor(author) is not None
     with db.write() as conn:
         try:
             row = _engine_row(conn, qid)
@@ -565,6 +751,9 @@ def beat(qid: str, progress: Any, now: Optional[float] = None) -> Dict[str, Any]
             return {'stop': True, 'gone': True}
         if row['status'] not in ('taken', 'running'):
             return {'stop': True, 'gone': True}
+        if not allowed:
+            conn.execute("UPDATE bot_web_questions SET stop=1,beat_ts=?,progress='' WHERE id=?", (int(now), qid))
+            return {'stop': True, 'gone': False}
         conn.execute("UPDATE bot_web_questions SET status = 'running', beat_ts = ?, progress = ? WHERE id = ?",
                      (int(now), str(progress or '')[:PROGRESS_MAX], qid))
         return {'stop': bool(row['stop']), 'gone': False}
@@ -683,6 +872,46 @@ def _number(value: Any, cast=float, high: float = 1e9):
     return cast(min(max(number, 0), high))
 
 
+def telegram_cards(conn, chat, entries, *, historical=False):
+    """Copy the delivered card, checking its actual destination inside the same DB transaction."""
+    if not isinstance(entries, list):
+        return []
+    cards = []
+    for entry in entries[:CARDS_MAX]:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get('tool') == REPORT_TOOL:
+            kind, table, column, aid = 'report', 'tg_reports', 'body', entry.get('report_id')
+        elif entry.get('tool') == CHART_TOOL:
+            kind, table, column, aid = 'chart', 'tg_charts', 'spec', entry.get('chart_id')
+        else:
+            continue
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+            continue
+        where, params = ['chat_id=?'], [chat]
+        if aid:
+            where.append('id=?')
+            params.append(aid)
+        if historical:
+            mid = entry.get('message_id')
+            if type(mid) is not int or mid <= 0:
+                continue
+            where.extend(('message_id=?', 'expires_ts>?'))
+            params.extend((mid, int(time.time())))
+        elif not aid:
+            continue
+        if kind == 'report':
+            where.append("kind='report'")
+        records = conn.execute(f"SELECT id,{column},created_at,message_id FROM {table} "
+                               f"WHERE {' AND '.join(where)} LIMIT 2", params).fetchall()
+        if len(records) != 1:
+            continue
+        rec = records[0]
+        cards.append({'kind': kind, 'id': rec['id'], column: json.loads(rec[column]), 'created_at': rec['created_at'],
+                      'message_id': rec['message_id'], 'caption': str(entry.get('caption') or '')[:CAPTION_MAX]})
+    return cards
+
+
 def finish(qid: str, data: Any, now: Optional[float] = None) -> Dict[str, Any]:
     """Итог вопроса от сервера бота: ответ (Markdown), «Как считается», пометка, кнопки следующего шага,
     что увидел человек при ошибке, расход. Вопрос, закрытый по молчанию (stale), принимает итог —
@@ -698,6 +927,17 @@ def finish(qid: str, data: Any, now: Optional[float] = None) -> Dict[str, Any]:
         row = _engine_row(conn, qid)
         if row['status'] in FINAL and row['error'] != 'stale':
             return {'ok': False, 'status': row['status']}
+        if row['origin'] == 'telegram':
+            chat = json.loads(row['delivery'])['chat_id']
+            cards = telegram_cards(conn, chat, data.get('telegram_cards'))
+            if cards:
+                conn.execute('UPDATE bot_web_questions SET cards=? WHERE id=?',
+                             (json.dumps(cards, ensure_ascii=False), qid))
+            reported = data.get('message_ids')
+            mids = reported[:50] if isinstance(reported, list) else []
+            for mid in mids + [card['message_id'] for card in cards]:
+                if type(mid) is int and mid > 0:
+                    conn.execute('INSERT OR IGNORE INTO research_sent VALUES (?,?,?)', (chat, mid, qid))
         conn.execute(
             'UPDATE bot_web_questions SET status = ?, answer = ?, how = ?, notice = ?, ask = ?, shown = ?, error = ?, '
             "cost_usd = ?, steps = ?, fast_steps = ?, finished_ts = ?, progress = '' WHERE id = ?",
@@ -707,6 +947,8 @@ def finish(qid: str, data: Any, now: Optional[float] = None) -> Dict[str, Any]:
              str(data.get('shown') or '')[:SHOWN_MAX], str(data.get('error') or '')[:ERROR_MAX],
              _number(data.get('cost_usd'), float, 10_000), _number(data.get('steps'), int, 100_000),
              _number(data.get('fast_steps'), int, 100_000), int(now), qid))
+        from kultura_bot import history_import
+        history_import.reconcile(conn)
     return {'ok': True, 'status': status}
 
 

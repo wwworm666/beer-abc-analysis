@@ -132,6 +132,18 @@ def _expires(record) -> str:
     return datetime.fromtimestamp(record['expires_ts'], msk_time.MOSCOW_TZ).isoformat(timespec='seconds')
 
 
+def _tg_asset_rights(kind, record, viewer, token, what):
+    from kultura_bot import access, web
+    shared, author = web.asset_scope(kind, record)
+    if shared:
+        actor = access.actor_for(str(viewer['user_id']))
+        if not author or not actor:
+            return False, _api_error(403, 'not_allowed', 'Нужен действующий доступ к Research')
+        return web._can_delete(actor, [author]), None
+    error = _member_error(record['chat_id'], viewer, token, what)
+    return kind == 'report' and error is None and _bot_user(viewer), error
+
+
 @tg_miniapp_bp.route('/api/tg/charts/<chart_id>')
 def chart_api(chart_id):
     viewer, token, error = _auth('график')
@@ -140,7 +152,7 @@ def chart_api(chart_id):
     record = chart_spec.get(chart_id)
     if record is None:
         return _api_error(404, 'chart_not_found', 'График не найден или срок хранения (90 дней) истёк')
-    error = _member_error(record['chat_id'], viewer, token, 'График')
+    _, error = _tg_asset_rights('chart', record, viewer, token, 'График')
     if error is not None:
         return error
     return _json({'chart': record['spec'], 'created_at': record['created_at'], 'expires_at': _expires(record)})
@@ -154,10 +166,9 @@ def report_api(report_id):
     record = reports.get(report_id)
     if record is None:
         return _api_error(404, 'report_not_found', 'Отчёт не найден или срок хранения (90 дней) истёк')
-    error = _member_error(record['chat_id'], viewer, token, 'Отчёт')
+    can_share, error = _tg_asset_rights('report', record, viewer, token, 'Отчёт')
     if error is not None:
         return error
-    can_share = _bot_user(viewer)
     return _json({'report': reports.view(record), 'expires_at': _expires(record),
                   'link': _link(record) if can_share else '', 'can_share': can_share})
 
@@ -185,7 +196,7 @@ def _link_access(report_id: str):
         if not user.get('is_admin'):
             return None, None, _api_error(403, 'not_owner', NOT_OWNER_TEXT)
         record = reports.get(report_id)
-        if record is None or not _web_owner_ok(record, user):
+        if record is None or not _site_report_rights(record, user)[1]:
             return None, None, _api_error(404, 'report_not_found', 'Отчёт не найден или срок хранения (90 дней) истёк')
         return record, 'site:' + str(user.get('login') or user.get('id') or ''), None
     viewer, token, error = _auth('отчёт')
@@ -194,10 +205,10 @@ def _link_access(report_id: str):
     record = reports.get(report_id)
     if record is None:
         return None, None, _api_error(404, 'report_not_found', 'Отчёт не найден или срок хранения (90 дней) истёк')
-    error = _member_error(record['chat_id'], viewer, token, 'Отчёт')
+    can_share, error = _tg_asset_rights('report', record, viewer, token, 'Отчёт')
     if error is not None:
         return None, None, error
-    if not _bot_user(viewer):
+    if not can_share:
         return None, None, _api_error(403, 'not_owner', NOT_OWNER_TEXT)
     return record, f'tg:{viewer["user_id"]}', None
 
@@ -237,15 +248,15 @@ def shared_report(token):
     return resp
 
 
-def _web_owner_ok(record, user) -> bool:
-    """Отчёт из беседы страницы kultura.research (чат «web:<беседа>») — только её хозяину: «история у
-    каждого своя, между клиентами не передаём» (решение владельца 2026-11-09). Остальные отчёты — как были."""
-    chat = str(record.get('chat_id') or '')
-    if not chat.startswith('web:'):
-        return True
+def _site_report_rights(record, user):
     from kultura_bot import web
-    owner = web.thread_owner(chat)
-    return owner is not None and bool(user) and int(user.get('id') or 0) == owner
+    archived, author = web.asset_scope('report', record)
+    if not archived:
+        return True, bool(user and user.get('is_admin'))
+    actor = web._reader(user) if user and user.get('is_admin') else None
+    if not author or not actor:
+        return False, False
+    return True, web._can_delete(actor, [author])
 
 
 @tg_miniapp_bp.route('/tg/report/<report_id>')
@@ -254,9 +265,11 @@ def report_page(report_id):
     беседы kultura.research — только хозяину беседы (чужому — 404, как будто его нет)."""
     record = reports.get(report_id)
     from core.auth_guard import current_user
-    if record is None or not _web_owner_ok(record, current_user()):
+    if record is None:
         abort(404)
-    can_share = bool((current_user() or {}).get('is_admin'))
+    allowed, can_share = _site_report_rights(record, current_user())
+    if not allowed:
+        abort(404)
     payload = {'report': reports.view(record), 'expires_at': _expires(record),
                'link': _link(record) if can_share else '', 'can_share': can_share}
     resp = _page(render_template('tg_chart.html', mode='site', payload=payload,

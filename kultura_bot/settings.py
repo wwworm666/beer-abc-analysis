@@ -295,6 +295,7 @@ MENU = (
     {'command': REPORT_COMMAND, 'description': 'Отчёт: полный разбор на странице'},
     {'command': FAST_COMMAND, 'description': 'Быстрый ответ, если доступен для модели'},
     {'command': 'model', 'description': 'Выбрать модель для следующих вопросов'},
+    {'command': 'history', 'description': 'История Research: беседы, ответы, файлы'},
     {'command': 'new', 'description': 'Начать новый диалог'},
     {'command': 'help', 'description': 'Что умеет бот'},
 )

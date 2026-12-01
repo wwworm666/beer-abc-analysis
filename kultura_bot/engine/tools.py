@@ -180,6 +180,7 @@ class ToolContext:
     stop: Any = None                                         # threading.Event: нажали «Остановить» (agent.check_stop)
     user: str = ''                                           # кто спросил (service.person_key): предел на человека
     web_question: str = ''                                   # вопрос со страницы сайта: графики и отчёт — туда
+    allow_delivery: Optional[Callable[[], bool]] = None
     calls: List[Dict[str, Any]] = field(default_factory=list)    # журнал: вызовы инструментов (общий с агентами)
     cards: List[Dict[str, Any]] = field(default_factory=list)    # журнал: ушедшие графики и отчёты
     delivered: Dict[str, Any] = field(default_factory=dict)      # журнал: каким видом и какими сообщениями ушёл ответ
@@ -267,6 +268,10 @@ def _execute(block: Dict[str, Any], ctx: ToolContext) -> Dict[str, Any]:
         return tool_result(tool_use_id, f'Нет инструмента {name}. Найди нужный поиском tool_search_tool_regex.',
                            is_error=True)
     try:
+        if name in SENDING_TOOLS and ctx.allow_delivery and not ctx.allow_delivery():
+            if ctx.stop is not None:
+                ctx.stop.set()
+            return tool_result(tool_use_id, 'Доставка остановлена: доступ к Research не подтверждён.', is_error=True)
         if name in SENDING_TOOLS and ctx.web_question:
             result = ctx.site.web_card(ctx.web_question, name, args)     # вопрос с сайта — карточка на сайт
         else:

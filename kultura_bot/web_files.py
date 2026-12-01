@@ -20,11 +20,11 @@
 Word и остальное — отказ с текстом, что принимается. Пределы — kultura_bot/settings.py (WEB_FILES_*):
 файлов в вопросе, размер файла и всех файлов вопроса (запрос к Claude API — до 32 МБ, base64 + 33 %).
 
-## Где лежит — у нас и у того, кто спросил
+## Хранение оригиналов и копий для модели
 
-<данные сайта>/research_files/<id вопроса>/<n>.<ext> — файл, как его прислал человек (страница отдаёт
-его только ему); <n>.bot.<ext> — копия для бота, если она другая. Список файлов вопроса — колонка files
-таблицы bot_web_questions (kultura_bot/web.py). Удаляются вместе с беседой; другим людям не видны.
+<данные сайта>/research_files/<id вопроса>/<n>.<ext> — оригинал для участников Research.
+<n>.bot.<ext> — подготовленная копия для модели, если она отличается. Список файлов находится
+в колонке files таблицы bot_web_questions. Файлы удаляются вместе с беседой.
 """
 import base64
 import binascii
@@ -305,8 +305,7 @@ def store(qid: str, prepared: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return meta
 
 
-def read(qid: str, entry: Dict[str, Any], for_bot: bool = False) -> bytes:
-    """Файл вопроса: как прислал человек или копия для бота (если есть)."""
+def _file_path(qid, entry, for_bot):
     folder = _question_dir(qid)
     n = int(entry['n'])
     if for_bot and entry.get('bot_ext'):
@@ -315,7 +314,19 @@ def read(qid: str, entry: Dict[str, Any], for_bot: bool = False) -> bytes:
         name = f'{n}.{entry["ext"]}'
     if not re.fullmatch(r'\d{1,2}(\.bot)?\.[a-z]{2,4}', name):
         raise FileError('Файла нет')
-    with open(os.path.join(folder, name), 'rb') as f:
+    return os.path.join(folder, name)
+
+
+def has_original(qid, entry):
+    try:
+        return os.path.isfile(_file_path(qid, entry, False))
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def read(qid: str, entry: Dict[str, Any], for_bot: bool = False) -> bytes:
+    """Файл вопроса: как прислал человек или копия для бота (если есть)."""
+    with open(_file_path(qid, entry, for_bot), 'rb') as f:
         return f.read()
 
 
