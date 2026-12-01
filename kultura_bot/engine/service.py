@@ -1799,7 +1799,8 @@ class Service:
                     followup = 'Напишите «/research Продолжи» в этом чате.'
                 else:
                     followup = 'Напишите «Продолжи» в этой беседе.'
-                shown += ' Выполненные шаги сохранены. ' + followup
+                shown += (f' Выполненные шаги сохранены. На продолжение есть {settings.DIALOG_IDLE_MINUTES} мин. '
+                          + followup)
             log.warning('[BOT] вопрос прерван шлюзом: %s', exc)
             out.say(shown)
         except Exception as exc:  # noqa: BLE001 — любая беда -> понятный ответ в чат

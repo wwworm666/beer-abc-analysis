@@ -16,8 +16,9 @@ def test_catalogue_replaces_fable_without_alias_to_old_model():
         gateway.connection('claude-fable-5-2')
 
 
-@pytest.mark.parametrize('model', list(gateway.MODELS))
-def test_common_loop_search_then_mcp_then_answer_and_cost(env, monkeypatch, model):
+@pytest.mark.parametrize('model,failed_status', [(m, None) for m in gateway.MODELS]
+                         + [('claude-opus-5-5', 502), ('claude-opus-5-5', 200)])
+def test_common_loop_search_then_mcp_then_answer_and_cost(env, monkeypatch, model, failed_status):
     monkeypatch.setattr(gateway_client.time, 'sleep', lambda _: None)
     monkeypatch.setattr(gateway_client, 'catalogue', lambda: {'data': [dict(id=model, pricing={
         'billing_mode': 'token', 'price_input_per_1m_usd': 1, 'price_output_per_1m_usd': 2,
@@ -32,6 +33,9 @@ def test_common_loop_search_then_mcp_then_answer_and_cost(env, monkeypatch, mode
         p = kwargs['json'];calls.append(p)
         assert kwargs['timeout'] == 600
         assert not any(t.get('defer_loading') or t.get('type', '').startswith('tool_search') for t in p['tools'])
+        if len(calls) == 3 and failed_status:
+            return SimpleNamespace(status_code=failed_status, headers={}, json=lambda: {
+                'error': {'message': 'Upstream response too slow. Please try again later.'}})
         if len(calls) == 2:
             names = [t['name'] if native else t['function']['name'] for t in p['tools']]
             assert tool['name'] in names
@@ -50,8 +54,12 @@ def test_common_loop_search_then_mcp_then_answer_and_cost(env, monkeypatch, mode
     monkeypatch.setattr(gateway_client.requests, 'post', post)
     result = turn(env, client, tool_list=tools.build_toolset(env.site.tools(), with_agents=False).defs)
     assert result.text == 'Готово'
-    assert len(calls) == 3 and result.cost_usd == pytest.approx(.00036)
-    assert any(name == tool['name'] for name, _ in env.site.calls)
+    if failed_status:
+        assert len(calls) == 4 and calls[2] == calls[3]
+    else:
+        assert len(calls) == 3
+    assert result.cost_usd == pytest.approx(.00036)
+    assert sum(name == tool['name'] for name, _ in env.site.calls) == 1
 
 
 def test_native_opaque_thinking_is_replayed_only_for_same_model():
