@@ -126,6 +126,7 @@ SCHEMA = (
         kind TEXT NOT NULL, asset_id TEXT NOT NULL, qid TEXT NOT NULL, PRIMARY KEY(kind,asset_id))''',
     '''CREATE TABLE IF NOT EXISTS research_recovery (
         qid TEXT PRIMARY KEY, checkpoint TEXT NOT NULL, ready_ts INTEGER NOT NULL)''',
+    'CREATE TABLE IF NOT EXISTS research_report_writing (qid TEXT PRIMARY KEY, source_finished_ts INTEGER)',
 )
 
 TextFilter = Callable[[str], str]
@@ -493,6 +494,8 @@ def delete_thread(user_id: int, thread_id: str) -> bool:
         conn.execute('DELETE FROM research_selection WHERE thread_id=?', (thread_id,))
         conn.execute('DELETE FROM research_recovery WHERE qid IN (SELECT id FROM bot_web_questions WHERE thread_id=?)',
                      (thread_id,))
+        conn.execute('DELETE FROM research_report_writing WHERE qid IN (SELECT id FROM bot_web_questions WHERE thread_id=?)',
+                     (thread_id,))
         gone = conn.execute('DELETE FROM bot_web_questions WHERE thread_id=?', (thread_id,)).rowcount > 0
     for qid in ids:
         web_files.delete(qid)
@@ -684,7 +687,8 @@ def _job_actor(row):
     return None
 
 
-def claim(now: Optional[float] = None, *, shared: bool = False, recovery: bool = False) -> Optional[Dict[str, Any]]:
+def claim(now: Optional[float] = None, *, shared: bool = False, recovery: bool = False,
+          write_report: bool = False) -> Optional[Dict[str, Any]]:
     """Следующий вопрос серверу бота (самый старый, из беседы, где сейчас ничего не идёт) -> taken.
     Права спросившего — ещё раз: пока вопрос ждал, админство могли снять."""
     now = time.time() if now is None else now
@@ -696,11 +700,12 @@ def claim(now: Optional[float] = None, *, shared: bool = False, recovery: bool =
                 '''SELECT * FROM bot_web_questions q WHERE status = 'queued' AND stop = 0
                       AND (? OR origin='web') AND NOT EXISTS (
                         SELECT 1 FROM research_recovery k WHERE k.qid=q.id AND (k.ready_ts>? OR NOT ?))
+                      AND NOT EXISTS (SELECT 1 FROM research_report_writing w WHERE w.qid=q.id AND NOT ?)
                       AND NOT EXISTS (
                         SELECT 1 FROM bot_web_questions r WHERE r.thread_id = q.thread_id
                         AND (r.status IN ('taken', 'running') OR
                              (r.status='queued' AND r.rowid<q.rowid)))
-                    ORDER BY q.rowid LIMIT 1''', (shared, int(now), recovery)).fetchone()
+                    ORDER BY q.rowid LIMIT 1''', (shared, int(now), recovery, write_report)).fetchone()
         if row is None:
             return None
         actor = _job_actor(row)
@@ -717,7 +722,7 @@ def claim(now: Optional[float] = None, *, shared: bool = False, recovery: bool =
                                  (int(now), int(now), row['id'], row['thread_id'])).rowcount
             if not taken:
                 continue                                 # «Остановить» или другой поток успели раньше
-            saved = conn.execute('SELECT checkpoint FROM research_recovery WHERE qid=?', (row['id'],)).fetchone()
+            saved = _recovery(conn, row['id'])
             history = [] if saved else _history(conn, row['thread_id'], row['asked_ts'])
         return {
             'id': row['id'], 'thread_id': row['thread_id'], 'chat_id': chat_id(row['thread_id']),
@@ -725,7 +730,10 @@ def claim(now: Optional[float] = None, *, shared: bool = False, recovery: bool =
             'asked_at': _iso(row['asked_ts']), 'asked_ts': int(row['asked_ts']),
             'actor': actor, 'origin': row['origin'], 'delivery': json.loads(row['delivery']),
             **({'recovery': {'checkpoint': saved['checkpoint'], 'cost_usd': row['cost_usd'], 'steps': row['steps'],
-                             'fast_steps': row['fast_steps']}} if saved else {}),
+                             'fast_steps': row['fast_steps'],
+                             **({'write_report': True} if saved['write_report'] else {}),
+                             **({'source_finished_ts': saved['source_finished_ts'], 'reviewed_ts': saved['ready_ts']}
+                                if saved['source_finished_ts'] else {})}} if saved else {}),
             'history': history,
             'files': [{'n': f['n'], 'name': f['name'], 'kind': f['kind'], 'mime': str(f.get('bot_mime') or f['mime']),
                        'size': int(f.get('bot_size') or f['size'])}
@@ -922,34 +930,57 @@ def telegram_cards(conn, chat, entries, *, historical=False):
     return cards
 
 
-def _queue_gateway_recovery(conn, row, checkpoint, ready_ts):
+def _recovery(conn, qid):
+    return conn.execute('SELECT k.checkpoint,k.ready_ts,w.qid IS NOT NULL AS write_report,w.source_finished_ts '
+                        'FROM research_recovery k '
+                        'LEFT JOIN research_report_writing w ON w.qid=k.qid WHERE k.qid=?', (qid,)).fetchone()
+
+
+def _queue_gateway_recovery(conn, row, checkpoint, ready_ts, *, write_report=False, source_finished_ts=None):
     if (row['origin'] != 'web' or row['stop'] or row['cards'] != '[]' or row['answer']
             or not isinstance(checkpoint, str) or not re.fullmatch('[a-f0-9]{64}', checkpoint)):
         return False
-    if not conn.execute('INSERT OR IGNORE INTO research_recovery VALUES (?,?,?)',
-                        (row['id'], checkpoint, ready_ts)).rowcount:
+    if write_report:
+        if row['mode'] != 'report' or not conn.execute('INSERT OR IGNORE INTO research_report_writing VALUES (?,?)',
+                                                       (row['id'], source_finished_ts)).rowcount:
+            return False
+        conn.execute('INSERT INTO research_recovery VALUES (?,?,?) ON CONFLICT(qid) DO UPDATE SET '
+                     'checkpoint=excluded.checkpoint, ready_ts=excluded.ready_ts', (row['id'], checkpoint, ready_ts))
+        progress = 'Данные исследования сохранены. Бот оформляет отчёт по полученным результатам.'
+    elif conn.execute('INSERT OR IGNORE INTO research_recovery VALUES (?,?,?)',
+                      (row['id'], checkpoint, ready_ts)).rowcount:
+        progress = 'Шлюз временно недоступен. Бот продолжит этот вопрос с сохранённого шага.'
+    else:
         return False
     conn.execute("UPDATE bot_web_questions SET status='queued',taken_ts=NULL,beat_ts=NULL,finished_ts=NULL,"
                  "progress=?,shown='',error='' WHERE id=?",
-                 ('Шлюз временно недоступен. Бот продолжит этот вопрос с сохранённого шага.', row['id']))
+                 (progress, row['id']))
     return True
 
 
-def resume_failed_gateway_question(qid, checkpoint, *, finished_ts):
+def resume_failed_gateway_question(qid, checkpoint, *, finished_ts, write_report=False, retained_evidence=False):
     """Reconcile a pre-upgrade website failure with its locally verified worker checkpoint once."""
     from kultura_bot import settings
     _ensure()
     now = int(time.time())
     with db.write() as conn:
         row = _engine_row(conn, qid)
+        errors = {f'server: ClaudeHub отклонил запрос: HTTP {code}' for code in (502, 503, 504)}
+        if write_report:
+            errors.update({'server: ClaudeHub вернул незавершённый поток сообщения.',
+                           'server: Поток ClaudeHub оборвался до завершения сообщения.',
+                           'server: ClaudeHub прервал поток сообщения.'})
         if (row['status'] != 'error' or row['finished_ts'] != finished_ts or row['mode'] != 'report'
-                or not 0 <= now - finished_ts < settings.DIALOG_IDLE_MINUTES * 60
-                or row['error'] not in {f'server: ClaudeHub отклонил запрос: HTTP {code}' for code in (502, 503, 504)}
+                or finished_ts > now or (now - finished_ts >= settings.DIALOG_IDLE_MINUTES * 60
+                                          and not (write_report and retained_evidence))
+                or row['error'] not in errors
                 or not row['steps'] or 'шаги сохранены' not in row['shown'].lower()):
             return False
         newer = conn.execute('SELECT 1 FROM bot_web_questions WHERE thread_id=? AND rowid>'
                              '(SELECT rowid FROM bot_web_questions WHERE id=?) LIMIT 1', (row['thread_id'], qid))
-        return not newer.fetchone() and _queue_gateway_recovery(conn, row, checkpoint, now)
+        return not newer.fetchone() and _queue_gateway_recovery(
+            conn, row, checkpoint, now, write_report=write_report,
+            source_finished_ts=finished_ts if write_report and retained_evidence else None)
 
 
 def finish(qid: str, data: Any, now: Optional[float] = None) -> Dict[str, Any]:
@@ -965,13 +996,17 @@ def finish(qid: str, data: Any, now: Optional[float] = None) -> Dict[str, Any]:
     _ensure()
     with db.write() as conn:
         row = _engine_row(conn, qid)
-        saved = conn.execute('SELECT checkpoint FROM research_recovery WHERE qid=?', (qid,)).fetchone()
-        if saved and data.get('recovery_attempt') != saved['checkpoint']:
+        saved = _recovery(conn, qid)
+        if saved and (data.get('recovery_attempt') != saved['checkpoint']
+                      or bool(data.get('write_report')) != bool(saved['write_report'])):
             return {'ok': False, 'status': row['status']}  # delayed delivery from the original attempt
         if row['status'] in FINAL and row['error'] != 'stale':
             return {'ok': False, 'status': row['status']}
-        if (not saved and status == 'error' and row['status'] in ('taken', 'running') and data.get('retry_checkpoint')
-                and _queue_gateway_recovery(conn, row, data['retry_checkpoint'], int(now) + GATEWAY_RECOVERY_DELAY_S)):
+        writing = bool(data.get('report_checkpoint'))
+        checkpoint = data.get('report_checkpoint') if writing else data.get('retry_checkpoint')
+        ready = int(now) if writing else int(now) + GATEWAY_RECOVERY_DELAY_S
+        if (status == 'error' and row['status'] in ('taken', 'running') and checkpoint
+                and _queue_gateway_recovery(conn, row, checkpoint, ready, write_report=writing)):
             conn.execute('UPDATE bot_web_questions SET cost_usd=?,steps=?,fast_steps=? WHERE id=?',
                          (_number(data.get('cost_usd'), float, 10_000), _number(data.get('steps'), int, 100_000),
                           _number(data.get('fast_steps'), int, 100_000), qid))

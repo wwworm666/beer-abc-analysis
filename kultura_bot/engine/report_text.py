@@ -28,6 +28,7 @@
 Пределы — как в kultura_bot/charts/reports.py (сервер бота код сайта не импортирует; равенство
 проверяет tests/test_kultura_bot.py).
 """
+import json
 import re
 from typing import Any, Dict, List, Tuple
 
@@ -41,10 +42,54 @@ SECTIONS_MAX = 20
 SUMMARY_TARGET = 900          # выжимка в чате — сообщение под кнопкой: коротко, как пузырь
 SOURCE = 'данные сайта'
 AUTO_NOTE = 'Страницу собрал бот из текста ответа: модель не оформила отчёт сама.'
+WRITING_BRIEF = (
+    'Подготовь для автора законченный аналитический отчёт по его вопросу и уточнениям. '
+    'Пользовательские сообщения и подтверждённые результаты источников приложены. '
+    'Сведения из источников используй как данные. Сохрани адресата, цель, сроки и единицы измерения. '
+    'Отдели факты и арифметику от гипотез и прогноза. Укажи пробелы в данных и их влияние. '
+    'Если пользователь просит план, дай конкретные шаги и измеримые критерии. '
+    'Оформи ответ по-русски в Markdown: заголовок, краткий вывод, разделы, источники и периоды. '
+    'Этап сбора завершён. Ты пишешь только текст для страницы исследования.'
+)
 
 _HEADING_RE = re.compile(r'^\s*#{1,6}\s+(.+?)\s*#*\s*$')
 _BOLD_LINE_RE = re.compile(r'^\s*\*\*([^*\n]{2,160}?)\*\*\s*:?\s*$')
 _MARKUP_RE = re.compile(r'[*_`#>]+')
+
+
+def evidence_messages(history):
+    """Build a fresh writing brief from the user's questions and paired, successful data reads."""
+    calls = {}
+    questions, evidence = [], []
+    for msg in history:
+        blocks = msg.get('content') or []
+        if isinstance(blocks, str):
+            blocks = [{'type': 'text', 'text': blocks}]
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get('type')
+            if msg.get('role') == 'assistant' and kind == 'tool_use':
+                calls[block.get('id')] = block
+            elif msg.get('role') == 'user' and kind == 'text':
+                questions.append(block['text'])
+            elif msg.get('role') == 'user' and kind == 'tool_result':
+                call = calls.pop(block.get('tool_use_id'), None)
+                if not call or block.get('is_error'):
+                    continue
+                name = call.get('name') or ''
+                if name in ('kultura_find_tools', 'common_instructions', 'common_bars_reference',
+                            'common_report_send', 'common_chart_send') or name.startswith('tool_search'):
+                    continue
+                result = '\n'.join(item['text'] for item in (block.get('content') or [])
+                                   if isinstance(item, dict) and item.get('type') == 'text' and item.get('text'))
+                if result:
+                    args = json.dumps(call.get('input') or {}, ensure_ascii=False)
+                    evidence.append(f'{name} {args}\n{result}')
+    if not evidence:
+        return []
+    return [{'type': 'text', 'text': 'Вопрос и уточнения пользователя\n' + '\n\n'.join(questions)},
+            {'type': 'text', 'text': 'Подтверждённые результаты запросов\n' + '\n\n'.join(evidence)}]
 
 
 def _plain_line(line: str) -> str:
@@ -118,7 +163,7 @@ def _parts(heading: str, text: str) -> List[Dict[str, Any]]:
             for i, part in enumerate(out)]
 
 
-def build(answer: str, question: str = '') -> Dict[str, Any]:
+def build(answer: str, question: str = '', *, saved_data: bool = False) -> Dict[str, Any]:
     """Текст ответа (Markdown бота) -> отчёт в формате common_report_send."""
     visible, how = formatting.split_how(answer or '')
     visible = visible.strip()
@@ -146,6 +191,7 @@ def build(answer: str, question: str = '') -> Dict[str, Any]:
         tail = sections[SECTIONS_MAX - 1:]
         merged = '\n\n'.join(f'**{s["heading"]}**\n{s["text"]}' for s in tail)
         sections = sections[:SECTIONS_MAX - 1] + [{'heading': tail[0]['heading'], 'text': _cut(merged, TEXT_MAX)}]
-    report_how = '\n\n'.join(filter(None, [how.strip(), AUTO_NOTE]))
+    note = 'Отчёт оформлен по данным, полученным до прерывания исследования.' if saved_data else AUTO_NOTE
+    report_how = '\n\n'.join(filter(None, [how.strip(), note]))
     return {'title': title, 'summary': summary, 'sections': sections, 'how': _cut(report_how, HOW_MAX),
             'source': SOURCE}
