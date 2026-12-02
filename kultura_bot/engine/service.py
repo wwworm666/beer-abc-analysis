@@ -435,6 +435,8 @@ class WebOut:
                     steps=int(getattr(spend, 'steps', 0) or 0), fast_steps=int(getattr(spend, 'fast_steps', 0) or 0))
         if self.recovery:
             body['recovery_attempt'] = self.recovery['checkpoint']
+            if self.recovery.get('write_report'):
+                body['write_report'] = True
             body['cost_usd'] = max(body['cost_usd'], self.recovery['cost_usd'])
             body['steps'] = max(body['steps'], self.recovery['steps'])
             body['fast_steps'] = max(body['fast_steps'], self.recovery['fast_steps'])
@@ -1756,7 +1758,7 @@ class Service:
         return True
 
     def finish_report(self, client, persona, ctx: tools.ToolContext, result: agent.TurnResult,
-                      question: str):
+                      question: str, *, saved_data: bool = False):
         """Режим отчёта, а страница не ушла (модель ответила текстом сама или упёршись в предел).
 
         Сначала одна просьба оформить ответ страницей (REPORT_NUDGE: REPORT_FINISH_ROUNDS шагов, можно
@@ -1795,7 +1797,7 @@ class Service:
             return result, 'empty'
         log.warning('[BOT] отчёт: модель не отправила страницу — собираю её из текста ответа')
         block = {'id': 'auto_report', 'name': tools.REPORT_TOOL,
-                 'input': {'report': report_text.build(result.text, question)}}
+                 'input': {'report': report_text.build(result.text, question, saved_data=saved_data)}}
         outcome = tools.execute(block, ctx)
         if ctx.report_unknown:
             return result, 'unknown'
@@ -1883,6 +1885,7 @@ class Service:
         mode = 'report' if report_mode else 'answer'
         asker = person_key(actor) or person_key(job['actor'])
         recovery = job.get('recovery') or {}
+        writing = bool(recovery.get('write_report'))
         limit = self.question_limit(report_mode, asker, already_spent=recovery.get('cost_usd', 0.0))
         spend = agent.Spend(limit=limit, usd=recovery.get('cost_usd', 0.0), steps=recovery.get('steps', 0),
                             fast_steps=recovery.get('fast_steps', 0))
@@ -1931,16 +1934,23 @@ class Service:
                 user_content += files
 
             persona = catalog.bot
-            if archived:
+            # An operator may have matched a still-retained document to this exact finished
+            # question after the normal idle interval. Read it before normal cache maintenance.
+            reviewed = writing and recovery.get('source_finished_ts')
+            retained = self.store.get_dialog(chat_id) if reviewed else None
+            if archived and retained is None:
                 self.store.prune_dialogs('web:', settings.DIALOG_IDLE_MINUTES * 60)
-            dialog = self.store.get_dialog(chat_id)
+            dialog = retained or self.store.get_dialog(chat_id)
             notice = ''
+            recent_review = False
             if recovery:
+                recent_review = (retained is not None and abs(retained['last_ts'] - reviewed) <= 5
+                                 and 0 <= time.time() - recovery['reviewed_ts'] < settings.DIALOG_IDLE_MINUTES * 60)
                 if (selected.provider != 'claudehub' or not dialog or dialog['fingerprint'] != persona.fingerprint
                         or dialog['messages'][-1:] != [GATEWAY_CHECKPOINT]
                         or checkpoint_digest(dialog['messages']) != recovery['checkpoint']
                         or (job.get('model') or checkpoint_model(dialog['messages'])) != selected.model
-                        or time.time() - dialog['last_ts'] > settings.DIALOG_IDLE_MINUTES * 60):
+                        or (time.time() - dialog['last_ts'] > settings.DIALOG_IDLE_MINUTES * 60 and not recent_review)):
                     raise ValueError('Сохранённый шаг этой беседы уже недоступен. Продолжение остановлено.')
                 if limit and spend.usd >= limit:
                     raise agent.BudgetExceeded('Лимит расходов этого вопроса уже исчерпан.')
@@ -1953,7 +1963,7 @@ class Service:
                                      and (recovery or (job.get('text') or '').strip().casefold() == 'продолжи')
                                      and dialog['messages'][-1:] == [GATEWAY_CHECKPOINT])
                 idle = time.time() - dialog['last_ts'] > settings.DIALOG_IDLE_MINUTES * 60
-                if idle:
+                if idle and not recent_review:
                     dialog = None                      # молча: прошлую работу продолжают ответом на неё
                 elif dialog['fingerprint'] != persona.fingerprint:
                     notice, dialog = FINGERPRINT_NOTICE, None
@@ -1985,13 +1995,25 @@ class Service:
                                            header=agent_header, on_usage=self.add_usage)
                 finally:
                     tracker.agent_done()
-            ctx.run_agent = run_agent
-            result = agent.run_turn(client, system_text=persona.system, tool_list=persona.toolset.defs,
-                                    history=history, user_content=user_content, ctx=ctx, store=self.store,
-                                    max_rounds=settings.REPORT_MAX_TOOL_ROUNDS if report_mode else None,
-                                    on_usage=self.add_usage, fast=ctx.fast)
+            if writing:
+                evidence = report_text.evidence_messages(history)
+                if not web or not report_mode or not evidence:
+                    raise ValueError('В сохранённых шагах нет данных для оформления отчёта.')
+                ctx.report_only = True
+                result = agent.run_turn(client, system_text=report_text.WRITING_BRIEF, tool_list=[], history=[],
+                                        user_content=evidence, ctx=ctx, store=self.store, on_usage=self.add_usage,
+                                        text_only=True)
+                # The writing brief is separate from the conversation. Keep the original question,
+                # its evidence and the completed answer available for the next participant.
+                result.messages = [*history[:-1], {'role': 'assistant', 'content': [{'type': 'text', 'text': result.text}]}]
+            else:
+                ctx.run_agent = run_agent
+                result = agent.run_turn(client, system_text=persona.system, tool_list=persona.toolset.defs,
+                                        history=history, user_content=user_content, ctx=ctx, store=self.store,
+                                        max_rounds=settings.REPORT_MAX_TOOL_ROUNDS if report_mode else None,
+                                        on_usage=self.add_usage, fast=ctx.fast)
             if report_mode and not ctx.reports_sent:
-                result, path = self.finish_report(client, persona, ctx, result, job['text'])
+                result, path = self.finish_report(client, persona, ctx, result, job['text'], saved_data=writing)
                 error = 'report: ' + REPORT_PATHS.get(path, path)
                 if path not in REPORT_PATHS:
                     notice = f'{notice} ' if notice else ''
@@ -2009,18 +2031,21 @@ class Service:
             out.stopped(stop_notice)
         except agent.InterruptedGatewayTurn as exc:
             status, error = 'error', f'server: {exc}'
-            shown = f'{exc}. Шлюз временно недоступен.'
+            shown = str(exc).rstrip('.') + '. Шлюз временно недоступен.'
             try:
                 checkpoint = [*exc.messages, GATEWAY_CHECKPOINT]
                 self.store.save_dialog(chat_id, persona.fingerprint, started_at, checkpoint, turns + 1)
             except Exception:
                 log.exception('[BOT] не удалось сохранить ход прерванного вопроса')
             else:
-                if (web and not recovery and isinstance(exc.cause, gateway.TemporaryGatewayError)
-                        and (job.get('model') or checkpoint_model(checkpoint)) == selected.model
-                        and exc.cause.retry_after <= settings.GATEWAY_MAX_RETRY_WAIT_S
+                if (web and not writing and (job.get('model') or checkpoint_model(checkpoint)) == selected.model
                         and not ctx.cards and not stop.is_set() and (not limit or spend.usd < limit)):
-                    out.payload['retry_checkpoint'] = checkpoint_digest(checkpoint)
+                    temporary = isinstance(exc.cause, gateway.TemporaryGatewayError)
+                    if temporary and exc.cause.retry_after <= settings.GATEWAY_MAX_RETRY_WAIT_S and not recovery:
+                        out.payload['retry_checkpoint'] = checkpoint_digest(checkpoint)
+                    elif (report_mode and (not temporary or exc.cause.retry_after <= settings.GATEWAY_MAX_RETRY_WAIT_S)
+                          and report_text.evidence_messages(checkpoint)):
+                        out.payload['report_checkpoint'] = checkpoint_digest(checkpoint)
                 if report_mode and web:
                     followup = 'В режиме «Исследование» напишите «Продолжи» в этой беседе.'
                 elif report_mode:

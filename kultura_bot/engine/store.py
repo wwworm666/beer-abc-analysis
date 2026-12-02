@@ -206,7 +206,9 @@ class Store:
         self._exec('INSERT INTO research_results VALUES (?,?,?) ON CONFLICT(qid) DO UPDATE SET '
                    'payload=excluded.payload,queued_ts=excluded.queued_ts '
                    "WHERE json_extract(excluded.payload,'$.recovery_attempt') IS NOT NULL AND "
-                   "json_extract(research_results.payload,'$.recovery_attempt') IS NULL",
+                   "(json_extract(research_results.payload,'$.recovery_attempt') IS NULL OR "
+                   "(json_extract(excluded.payload,'$.write_report')=1 AND "
+                   "COALESCE(json_extract(research_results.payload,'$.write_report'),0)=0))",
                    (qid, json.dumps(body, ensure_ascii=False), time.time()))
 
     def pending_research_results(self, before):

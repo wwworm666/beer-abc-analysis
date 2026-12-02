@@ -119,19 +119,25 @@ def create_message(client, build, discovery):
                                         'запрос — слова или основы слов через пробел (ИЛИ), ищет по')
     instructions = instructions.replace('регулярное выражение\n  Python, регистр не важен;',
                                         'слова или основы слов через пробел (ИЛИ);')
-    instructions += ('\nПоиск kultura_find_tools выполняется в сервисе, regex не используется. '
-                     'Если есть next_offset, передавай его как offset для следующей страницы. '
-                     'Найденные функции доступны на следующем шаге; для старой функции можно повторить поиск по имени.\n')
     native = gateway.connection(params['model']).protocol == 'anthropic'
-    functions = discovery.chat_tools()
     none = params.get('tool_choice', {}).get('type') == 'none'
+    writing = none and params.get('tools') == [] and not any(
+        b.get('type') in ('provider_state', 'tool_use', 'tool_result') for m in params['messages']
+        for b in m['content'] if isinstance(b, dict))
+    if not writing:
+        instructions += ('\nПоиск kultura_find_tools выполняется в сервисе, regex не используется. '
+                         'Если есть next_offset, передавай его как offset для следующей страницы. '
+                         'Найденные функции доступны на следующем шаге; для старой функции можно повторить поиск по имени.\n')
+    functions = discovery.chat_tools()
     if native:
         body = {'model': params['model'], 'system': instructions, 'messages': native_messages(params['messages'], params['model']),
                 'max_tokens': 128000, 'thinking': {'type': 'adaptive'}, 'stream': True,
                 'output_config': params['output_config'],
                 'tools': [{'name': t['function']['name'], 'description': t['function']['description'],
                            'input_schema': t['function']['parameters']} for t in functions]}
-        if none:
+        if writing:
+            body.pop('tools')
+        elif none:
             body['tool_choice'] = {'type': 'none'}
         url = gateway.ANTHROPIC_URL + '/v1/messages'
         headers = {'x-api-key': client.key, 'anthropic-version': '2023-06-01', 'Accept': 'text/event-stream'}
@@ -139,7 +145,9 @@ def create_message(client, build, discovery):
         body = {'model': params['model'], 'messages': [{'role': 'system', 'content': instructions}]
                 + chat_messages(params['messages']), 'tools': functions,
                 'reasoning_effort': params['output_config']['effort']}
-        if none:
+        if writing:
+            body.pop('tools')
+        elif none:
             body['tool_choice'] = 'none'
         url = gateway.OPENAI_URL + '/chat/completions'
         headers = {'Authorization': 'Bearer ' + client.key}

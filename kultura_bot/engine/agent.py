@@ -341,7 +341,7 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
              user_content: List[Dict[str, Any]], ctx: tools.ToolContext, store, model: Optional[str] = None,
              effort: Optional[str] = None, max_rounds: Optional[int] = None,
              on_step: Optional[Callable[[], None]] = None, on_usage: Optional[UsageHook] = None,
-             fast: bool = False) -> TurnResult:
+             fast: bool = False, text_only: bool = False) -> TurnResult:
     """Ответить на один вопрос. Ошибки API (anthropic.*Error) и BudgetExceeded — наверх.
 
     store — своя база сервера бота (engine/store.py): дневной предел и расход; on_usage —
@@ -365,7 +365,7 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
     result = TurnResult(text='', messages=messages)
     final_texts: List[str] = []
     pauses = 0
-    final = False
+    final = text_only
     finish_left = -1          # режим отчёта, предел исчерпан: сколько ещё шагов «только отчёт» (-1 — не начаты)
     while True:
         check_budget(store, ctx.user)
@@ -426,6 +426,11 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
         if on_step is not None:
             on_step()
 
+        tool_uses = [b for b in content if b.get('type') == 'tool_use']
+        if text_only:
+            if response.stop_reason != 'end_turn' or tool_uses or not text:
+                raise gateway.GatewayError('Модель не завершила текст отчёта. Данные и прошлые шаги сохранены.')
+            break
         if response.stop_reason == 'pause_turn':
             pauses += 1
             if pauses > MAX_PAUSE_RESUMES:
@@ -433,7 +438,6 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
                 break
             continue
         pauses = 0
-        tool_uses = [b for b in content if b.get('type') == 'tool_use']
         if response.stop_reason != 'tool_use':
             if tool_uses:
                 # Шаг оборвался на вызове инструмента (предел длины, отказ): вызов не выполняется,

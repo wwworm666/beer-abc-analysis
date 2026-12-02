@@ -136,6 +136,15 @@ def test_gateway_retry_delays_are_two_then_eight():
     assert settings.GATEWAY_RETRY_DELAYS_S == (2, 8)
 
 
+def test_report_writing_does_not_execute_an_unexpected_tool(env, monkeypatch):
+    posts = []
+    client = bind_gateway(monkeypatch, [ok(tool_payload())], posts)
+    with pytest.raises(gateway.GatewayError):
+        turn(env, client, tool_list=[], text_only=True)
+    assert len(posts) == 1 and 'tools' not in posts[0]['json'] and not mcp_names(env.site)
+    assert charges(env.store) == (1, pytest.approx(STEP_USD))
+
+
 @pytest.mark.parametrize('failure', [
     pytest.param(lambda: http(502), id='502'),
     pytest.param(lambda: ok({'error': {'message': SLOW}}), id='upstream-too-slow'),
