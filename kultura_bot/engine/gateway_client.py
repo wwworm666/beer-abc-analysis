@@ -12,7 +12,8 @@ import requests
 from urllib3.exceptions import InvalidHeader
 from urllib3.util.retry import Retry
 
-from kultura_bot.engine import gateway, claude
+from kultura_bot.engine import gateway, gateway_stream, claude
+from kultura_bot.engine.gateway import GatewayError
 
 _catalogue = None
 _catalogue_at = 0.0
@@ -37,10 +38,6 @@ class Client:
         self.key = key
         self.model = model
         self.rates = gateway.prices_from_catalogue(model, catalogue())
-
-
-class GatewayError(RuntimeError):
-    pass
 
 
 def cost(usage, rates):
@@ -123,21 +120,21 @@ def create_message(client, build, discovery):
     instructions = instructions.replace('регулярное выражение\n  Python, регистр не важен;',
                                         'слова или основы слов через пробел (ИЛИ);')
     instructions += ('\nПоиск kultura_find_tools выполняется в сервисе, regex не используется. '
-                     'Выдача по 100 совпадений: next_offset передавай как offset для следующей страницы. '
+                     'Если есть next_offset, передавай его как offset для следующей страницы. '
                      'Найденные функции доступны на следующем шаге; для старой функции можно повторить поиск по имени.\n')
     native = gateway.connection(params['model']).protocol == 'anthropic'
     functions = discovery.chat_tools()
     none = params.get('tool_choice', {}).get('type') == 'none'
     if native:
         body = {'model': params['model'], 'system': instructions, 'messages': native_messages(params['messages'], params['model']),
-                'max_tokens': 128000, 'thinking': {'type': 'adaptive'},
+                'max_tokens': 128000, 'thinking': {'type': 'adaptive'}, 'stream': True,
                 'output_config': params['output_config'],
                 'tools': [{'name': t['function']['name'], 'description': t['function']['description'],
                            'input_schema': t['function']['parameters']} for t in functions]}
         if none:
             body['tool_choice'] = {'type': 'none'}
         url = gateway.ANTHROPIC_URL + '/v1/messages'
-        headers = {'x-api-key': client.key, 'anthropic-version': '2023-06-01'}
+        headers = {'x-api-key': client.key, 'anthropic-version': '2023-06-01', 'Accept': 'text/event-stream'}
     else:
         body = {'model': params['model'], 'messages': [{'role': 'system', 'content': instructions}]
                 + chat_messages(params['messages']), 'tools': functions,
@@ -153,7 +150,7 @@ def create_message(client, build, discovery):
         if delay:
             time.sleep(delay)
         _last_request = time.monotonic()
-    r = requests.post(url, headers=headers, json=body, timeout=600, allow_redirects=False)
+    r = requests.post(url, headers=headers, json=body, timeout=600, stream=native, allow_redirects=False)
     if r.status_code != 200:
         message = 'ClaudeHub отклонил запрос: HTTP ' + str(r.status_code)
         if r.status_code in (502, 503, 504):
@@ -172,7 +169,13 @@ def create_message(client, build, discovery):
                     raise GatewayError(message) from None
                 raise gateway.TemporaryGatewayError(message, retry_after)
         raise GatewayError(message)
-    raw = gateway.validate_response(r.json(), client.key)
+    content_type = (getattr(r, 'headers', {}).get('Content-Type') or '').partition(';')[0].strip().lower()
+    if native and content_type == 'text/event-stream':
+        with r:
+            raw = gateway_stream.message(r)
+    else:
+        # Some compatible gateways return a completed JSON response even when streaming was requested.
+        raw = gateway.validate_response(r.json(), client.key)
     u = raw.get('usage') or {}
     required_usage = ('input_tokens', 'output_tokens') if native else ('prompt_tokens', 'completion_tokens')
     if not all(k in u for k in required_usage):

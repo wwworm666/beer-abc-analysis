@@ -502,7 +502,7 @@
     let p = { title: '', clock: '', fraction: null, left: '', rest: [] };
     if (q.status === 'queued') {
       head.append(el('span', 'rx-shimmer', 'В очереди'));
-      box.append(head, el('div', 'rx-run-line', 'Сервер бота возьмёт вопрос, когда освободится.'));
+      box.append(head, el('div', 'rx-run-line', q.progress || 'Сервер бота возьмёт вопрос, когда освободится.'));
     } else if (q.status === 'taken' || !q.progress) {
       head.append(el('span', 'rx-shimmer', 'Начинаю…'));
       box.append(head);

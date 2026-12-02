@@ -102,7 +102,7 @@ from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 from kultura_bot import links, rich_demo, settings
-from kultura_bot.engine import agent, claude, config, formatting, journal, progress, providers, report_text, rich, tools
+from kultura_bot.engine import agent, claude, config, formatting, gateway, journal, progress, providers, report_text, rich, tools
 from kultura_bot.engine.site import SiteError
 from kultura_bot.engine.store import is_telegram_chat, msk_day, msk_now
 from kultura_bot.engine import telegram_io
@@ -300,6 +300,17 @@ def person_key(actor: Optional[Dict[str, Any]]) -> str:
     return str(actor.get('tg_user_id') or '')
 
 
+def checkpoint_digest(messages):
+    encoded = json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def checkpoint_model(messages):
+    return next((block.get('model') for msg in reversed(messages) if msg.get('role') == 'assistant'
+                 for block in msg.get('content') or () if isinstance(block, dict)
+                 and block.get('type') == 'provider_state' and block.get('provider') == 'claudehub'), None)
+
+
 WEB_FILE_KINDS = ('image', 'pdf', 'table', 'text')
 WEB_IMAGE_MIMES = ('image/jpeg', 'image/png', 'image/webp', 'image/gif')
 
@@ -389,6 +400,7 @@ class WebOut:
     def __init__(self, svc: 'Service', job: Dict[str, Any]):
         self.svc = svc
         self.web_question = job['web_id']
+        self.recovery = job.get('recovery') or {}
         self.payload: Dict[str, Any] = {}
         self.said: List[str] = []
 
@@ -421,6 +433,11 @@ class WebOut:
                     shown=shown or ('\n'.join(self.said) if status != 'done' else ''),
                     cost_usd=round(float(getattr(spend, 'usd', 0.0) or 0.0), 6),
                     steps=int(getattr(spend, 'steps', 0) or 0), fast_steps=int(getattr(spend, 'fast_steps', 0) or 0))
+        if self.recovery:
+            body['recovery_attempt'] = self.recovery['checkpoint']
+            body['cost_usd'] = max(body['cost_usd'], self.recovery['cost_usd'])
+            body['steps'] = max(body['steps'], self.recovery['steps'])
+            body['fast_steps'] = max(body['fast_steps'], self.recovery['fast_steps'])
         if status == 'done' and self.said:
             body['notice'] = ' '.join([body.get('notice') or ''] + self.said).strip()
         self.svc.web_finish(self.web_question, body)
@@ -901,6 +918,8 @@ class Service:
                        message={'message_id': dest['message_id'], 'from': {'id': int(tg)}},
                        reply_to=dest['message_id'] if source == 'button' or not private else None)
             job['actor'] = dict(actor)
+        elif found.get('recovery'):
+            job['recovery'] = found['recovery']
         return job
 
     def web_finish(self, qid: str, body: Dict[str, Any]) -> bool:
@@ -911,12 +930,12 @@ class Service:
                 time.sleep(delay)
             try:
                 self.site.web_finish(qid, body)
-                self.store.drop_research_result(qid)
+                self.store.drop_research_result(qid, body)
                 return True
             except SiteError as exc:
                 log.warning('[BOT] итог вопроса с сайта %s не принят: %s', qid, exc.text)
                 if exc.status == 400:
-                    self.store.drop_research_result(qid)
+                    self.store.drop_research_result(qid, body)
                     return False                       # сайт отверг итог — повтор не поможет
         return False
 
@@ -929,7 +948,7 @@ class Service:
                 if exc.status != 400:
                     break
                 log.warning('[BOT] сайт отклонил сохранённый итог %s: %s', qid, exc.text)
-            self.store.drop_research_result(qid)
+            self.store.drop_research_result(qid, body)
 
     def poll_once(self) -> None:
         data = self.tg.get_updates(self.offset)
@@ -1786,7 +1805,7 @@ class Service:
             return result, reason.strip()[:300] or 'сайт не ответил'
         return dataclasses.replace(result, text=''), 'auto'
 
-    def question_limit(self, report_mode: bool, user: str = '') -> float:
+    def question_limit(self, report_mode: bool, user: str = '', already_spent: float = 0.0) -> float:
         """Предел расхода на этот вопрос: обычный или отчёта, но не больше остатка дня этого человека
         (USER_DAILY_BUDGET_USD) и всех (DAILY_BUDGET_USD, если задан) минус DAILY_RESERVE_USD — вопрос
         завершается ответом (страницей) раньше дневной остановки."""
@@ -1798,7 +1817,7 @@ class Service:
             rests.append(settings.USER_DAILY_BUDGET_USD - self.store.spent_by(user))
         for rest in rests:
             # Остаток дня не меньше цента: 0 значил бы «без предела».
-            left = max(rest - settings.DAILY_RESERVE_USD, 0.01)
+            left = already_spent + max(rest - settings.DAILY_RESERVE_USD, 0.01)
             limit = min(limit, left) if limit else left
         return limit
 
@@ -1863,8 +1882,10 @@ class Service:
         report_mode = job.get('mode') == 'report'
         mode = 'report' if report_mode else 'answer'
         asker = person_key(actor) or person_key(job['actor'])
-        limit = self.question_limit(report_mode, asker)
-        spend = agent.Spend(limit=limit)
+        recovery = job.get('recovery') or {}
+        limit = self.question_limit(report_mode, asker, already_spent=recovery.get('cost_usd', 0.0))
+        spend = agent.Spend(limit=limit, usd=recovery.get('cost_usd', 0.0), steps=recovery.get('steps', 0),
+                            fast_steps=recovery.get('fast_steps', 0))
         rich_view = False if web else self.chat_rich(destination)
         stop = threading.Event()                   # «Остановить»: у черновика Telegram или на странице сайта
         fast = bool(job.get('fast')) and settings.FAST_MODE and selected.provider != 'claudehub'      # «/fast …» — этот вопрос и его агенты
@@ -1896,7 +1917,8 @@ class Service:
             user_content = [{'type': 'text', 'text': f'{header}\n{reply}{job["text"] or "(без текста)"}'
                                                      f'{web_files_line(job.get("files")) if archived else ""}'}]
             if archived:
-                user_content += self._web_files(job, out)
+                if not recovery:
+                    user_content += self._web_files(job, out)
             else:
                 files = self._files(message)
                 document = message.get('document') or {}
@@ -1913,11 +1935,22 @@ class Service:
                 self.store.prune_dialogs('web:', settings.DIALOG_IDLE_MINUTES * 60)
             dialog = self.store.get_dialog(chat_id)
             notice = ''
+            if recovery:
+                if (selected.provider != 'claudehub' or not dialog or dialog['fingerprint'] != persona.fingerprint
+                        or dialog['messages'][-1:] != [GATEWAY_CHECKPOINT]
+                        or checkpoint_digest(dialog['messages']) != recovery['checkpoint']
+                        or (job.get('model') or checkpoint_model(dialog['messages'])) != selected.model
+                        or time.time() - dialog['last_ts'] > settings.DIALOG_IDLE_MINUTES * 60):
+                    raise ValueError('Сохранённый шаг этой беседы уже недоступен. Продолжение остановлено.')
+                if limit and spend.usd >= limit:
+                    raise agent.BudgetExceeded('Лимит расходов этого вопроса уже исчерпан.')
+                user_content = [{'type': 'text', 'text': f'{header}\nПродолжи тот же вопрос с сохранённого шага. '
+                                 'Используй уже полученные результаты и заверши запрос пользователя.'}]
             if dialog is not None:
                 # Only the explicit continuation of a saved gateway failure can reuse a large
                 # history that was already sent on this question. New topics keep the usual cap.
                 resume_checkpoint = (selected.provider == 'claudehub'
-                                     and (job.get('text') or '').strip().casefold() == 'продолжи'
+                                     and (recovery or (job.get('text') or '').strip().casefold() == 'продолжи')
                                      and dialog['messages'][-1:] == [GATEWAY_CHECKPOINT])
                 idle = time.time() - dialog['last_ts'] > settings.DIALOG_IDLE_MINUTES * 60
                 if idle:
@@ -1978,11 +2011,16 @@ class Service:
             status, error = 'error', f'server: {exc}'
             shown = f'{exc}. Шлюз временно недоступен.'
             try:
-                self.store.save_dialog(chat_id, persona.fingerprint, started_at,
-                                       [*exc.messages, GATEWAY_CHECKPOINT], turns + 1)
+                checkpoint = [*exc.messages, GATEWAY_CHECKPOINT]
+                self.store.save_dialog(chat_id, persona.fingerprint, started_at, checkpoint, turns + 1)
             except Exception:
                 log.exception('[BOT] не удалось сохранить ход прерванного вопроса')
             else:
+                if (web and not recovery and isinstance(exc.cause, gateway.TemporaryGatewayError)
+                        and (job.get('model') or checkpoint_model(checkpoint)) == selected.model
+                        and exc.cause.retry_after <= settings.GATEWAY_MAX_RETRY_WAIT_S
+                        and not ctx.cards and not stop.is_set() and (not limit or spend.usd < limit)):
+                    out.payload['retry_checkpoint'] = checkpoint_digest(checkpoint)
                 if report_mode and web:
                     followup = 'В режиме «Исследование» напишите «Продолжи» в этой беседе.'
                 elif report_mode:
@@ -2019,6 +2057,9 @@ class Service:
             self.store.finish_job(job_id, status, error)
             outcome = {'budget': 'budget', 'stopped': 'stopped'}.get(error, status)
             out.done(outcome, '' if outcome in ('budget', 'stopped') else error, shown, spend=spend)
+            attempt_spend = (dataclasses.replace(spend, usd=spend.usd-recovery['cost_usd'],
+                             steps=spend.steps-recovery['steps'], fast_steps=spend.fast_steps-recovery['fast_steps'])
+                             if recovery else spend)
             self._journal(entry, status=outcome, error='' if outcome in ('budget', 'stopped') else error,
-                          shown=shown, ctx=ctx, tracker=tracker, spend=spend, result=result,
+                          shown=shown, ctx=ctx, tracker=tracker, spend=attempt_spend, result=result,
                           started_ts=started_ts)
