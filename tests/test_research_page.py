@@ -937,22 +937,50 @@ def test_unavailable_final_keeps_prepared_text_without_publishing_raw_receipts(b
     assert 'internal rows 987' in str(bot.env.store.get_dialog('web:' + TID)['messages'])
 
 
-def test_permanent_outage_without_a_draft_retains_receipt_without_claiming_success(bot, monkeypatch):
+@pytest.mark.parametrize('mode', ['answer', 'report'])
+def test_permanent_outage_without_a_draft_delivers_confirmed_metrics_and_preserves_checkpoint(bot, monkeypatch, mode):
+    from kultura_bot.engine import gateway, providers
+
+    site = bot.env.site
+    bot.svc.config['claudehub_key'] = 'test-hub'
+    monkeypatch.setattr(bot_settings, 'GATEWAY_RETRY_DELAYS_S', ())
+    monkeypatch.setattr(providers, 'cost_usd', lambda *_: 10.20)
+    site.results['analytics_dashboard'] = {'content': [text('{"checks":47,"revenue":0,"internal":"PRIVATE ROW"}')]}
+    bot.client.script += [resp(use('analytics_dashboard', {'bar': 'test-bar', 'date_from': '2026-11-01',
+                                                            'date_to': '2026-11-30'}, 'receipt'), stop='tool_use'),
+                          gateway.IncompleteGatewayStream('partial'), gateway.TemporaryGatewayError('HTTP 502')]
+    site.web_queue.append(web_job(mode=mode, model='claude-opus-5-5'))
+    assert bot.svc.take_web_job()
+    result = site.web_finished[-1][1]
+    assert result['status'] == 'done' and result['steps'] == 1
+    visible = result['answer'] if mode == 'answer' else json.dumps(site.web_cards[0][2], ensure_ascii=False)
+    assert 'Частичный результат' in visible and '47' in visible and '0 ₽' in visible
+    assert 'test-bar' in visible and '2026-11-30' in visible and 'PRIVATE ROW' not in visible
+    assert 'retry_checkpoint' not in result and len(bot.client.calls) == 3
+    history = bot.env.store.get_dialog('web:' + TID)['messages']
+    assert history[-1] == service.GATEWAY_CHECKPOINT and 'PRIVATE ROW' in str(history)
+    monkeypatch.setattr(bot_settings, 'DIALOG_MAX_CHARS', 100)
+    monkeypatch.setattr(providers, 'cost_usd', lambda *_: .02)
+    bot.client.script.append(resp(text('В периоде 47 чеков.')))
+    site.web_queue.append(web_job(qid='q' + 'C' * 16, model='claude-opus-5-5', question='Продолжи'))
+    assert bot.svc.take_web_job() and site.web_finished[-1][1]['answer'] == 'В периоде 47 чеков.'
+    assert 'PRIVATE ROW' in str(bot.client.calls[-1]['messages'])
+    assert [n for n, _ in site.calls].count('analytics_dashboard') == 1
+
+
+def test_outage_without_any_confirmed_data_keeps_an_explicit_failure(bot, monkeypatch):
     from kultura_bot.engine import gateway, providers
 
     site = bot.env.site
     monkeypatch.setattr(bot_settings, 'GATEWAY_RETRY_DELAYS_S', ())
     monkeypatch.setattr(providers, 'cost_usd', lambda *_: 5.20)
-    site.results['analytics_dashboard'] = {'content': [text('confirmed value 47')]}
-    bot.client.script += [resp(use('analytics_dashboard', {}, 'receipt'), stop='tool_use'),
-                          gateway.IncompleteGatewayStream('partial'), gateway.TemporaryGatewayError('HTTP 502')]
+    bot.client.script += [resp(use('common_instructions', {'domain': 'analytics'}, 'lookup'), stop='tool_use'),
+                          gateway.TemporaryGatewayError('HTTP 502')]
     site.web_queue.append(web_job())
     assert bot.svc.take_web_job()
     result = site.web_finished[-1][1]
-    assert result['status'] == 'error' and not result.get('answer') and result['steps'] == 1
-    assert 'retry_checkpoint' not in result and len(bot.client.calls) == 3
-    history = bot.env.store.get_dialog('web:' + TID)['messages']
-    assert history[-1] == service.GATEWAY_CHECKPOINT and 'confirmed value 47' in str(history)
+    assert result['status'] == 'error' and not result.get('answer')
+    assert len(bot.client.calls) == 2 and not site.web_cards
 
 
 def test_retained_evidence_requires_a_fresh_operator_review(site_db):

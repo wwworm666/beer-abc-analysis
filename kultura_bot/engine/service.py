@@ -1879,12 +1879,15 @@ class Service:
                 return written
         agent.check_stop(ctx)
         draft = report_text.prepared_text(current)
-        if not draft:
+        sources = report_text.receipt_summary(current, getattr(ctx.progress, 'titles', {}))
+        if not draft and not sources:
             raise failure
         ctx.report_only = ctx.report_mode
-        text = 'Частичный результат. Итоговый вывод по вопросу составить не удалось.\n\n' + draft
-        return agent.TurnResult(text=text, messages=[*failure.messages, {'role': 'assistant', 'content': [
-            {'type': 'text', 'text': text}]}], notes=['question_budget', 'partial'])
+        text = '\n\n'.join(filter(None, [
+            'Частичный результат. Итоговый вывод по вопросу составить не удалось.', draft, sources,
+            'Чтобы продолжить по сохранённым данным, напишите «Продолжи» в этой беседе.']))
+        return agent.TurnResult(text=text, messages=[*failure.messages, GATEWAY_CHECKPOINT],
+                                notes=['question_budget', 'partial'])
 
     def answer(self, chat_id: str, job: Dict[str, Any]) -> None:
         """Вопрос -> ответ. Куда — решает out: чат Telegram (TelegramOut) или вопрос со страницы сайта

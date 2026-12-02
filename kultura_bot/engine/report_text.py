@@ -29,6 +29,7 @@
 проверяет tests/test_kultura_bot.py).
 """
 import json
+import math
 import re
 from typing import Any, Dict, List, Tuple
 
@@ -62,10 +63,9 @@ _BOLD_LINE_RE = re.compile(r'^\s*\*\*([^*\n]{2,160}?)\*\*\s*:?\s*$')
 _MARKUP_RE = re.compile(r'[*_`#>]+')
 
 
-def evidence_messages(history):
-    """Build a fresh writing brief from the user's questions and paired, successful data reads."""
+def _confirmed_results(history):
+    """Yield the call and text only for completed, paired results containing data."""
     calls = {}
-    questions, evidence = [], []
     for msg in history:
         blocks = msg.get('content') or []
         if isinstance(blocks, str):
@@ -76,46 +76,98 @@ def evidence_messages(history):
             kind = block.get('type')
             if msg.get('role') == 'assistant' and kind == 'tool_use':
                 calls[block.get('id')] = block
-            elif msg.get('role') == 'user' and kind == 'text':
-                questions.append(block['text'])
             elif msg.get('role') == 'user' and kind == 'tool_result':
                 call = calls.pop(block.get('tool_use_id'), None)
                 if not call or block.get('is_error'):
                     continue
                 name = call.get('name') or ''
-                if name in ('kultura_find_tools', 'common_instructions', 'common_bars_reference',
+                if not name or name in ('kultura_find_tools', 'common_instructions', 'common_bars_reference', 'common_whoami',
                             'common_report_send', 'common_chart_send') or name.startswith('tool_search'):
                     continue
                 result = '\n'.join(item['text'] for item in (block.get('content') or [])
                                    if isinstance(item, dict) and item.get('type') == 'text' and item.get('text'))
-                if result:
-                    args = json.dumps(call.get('input') or {}, ensure_ascii=False)
-                    evidence.append(f'{name} {args}\n{result}')
+                if result.strip() and result.strip() not in ('(пустой ответ)', 'Агент вернул пустой отчёт.'):
+                    yield call, result
+
+
+def evidence_messages(history):
+    """Build a fresh writing brief from the user's questions and paired, successful data reads."""
+    evidence = []
+    for call, result in _confirmed_results(history):
+        args = json.dumps(call.get('input') or {}, ensure_ascii=False)
+        evidence.append(f'{call["name"]} {args}\n{result}')
     if not evidence:
         return []
+    questions = []
+    for msg in history:
+        if msg.get('role') == 'user':
+            blocks = msg.get('content') or []
+            if isinstance(blocks, str):
+                questions.append(blocks)
+            else:
+                questions.extend(b['text'] for b in blocks if isinstance(b, dict) and b.get('type') == 'text' and b.get('text'))
     return [{'type': 'text', 'text': 'Вопрос и уточнения пользователя\n' + '\n\n'.join(questions)},
             {'type': 'text', 'text': 'Подтверждённые результаты запросов\n' + '\n\n'.join(evidence)}]
 
 
 def prepared_text(history):
     """Only material already written for a reader. Never publish raw tool data or provider state."""
-    agent_calls, reports = set(), []
-    last_text = ''
-    for msg in history:
+    reports = [result for call, result in _confirmed_results(history) if call['name'] == 'ask_agent']
+    for msg in reversed(history):
         blocks = msg.get('content') or []
-        if not isinstance(blocks, list):
+        if msg.get('role') != 'assistant' or not isinstance(blocks, list):
             continue
-        if msg.get('role') == 'assistant':
-            visible = [b['text'] for b in blocks if b.get('type') == 'text' and b.get('text')]
-            if visible:
-                last_text = '\n\n'.join(visible)
-            agent_calls.update(b['id'] for b in blocks if b.get('type') == 'tool_use'
-                               and b.get('name') == 'ask_agent' and b.get('id'))
-        elif msg.get('role') == 'user':
-            for b in blocks:
-                if b.get('type') == 'tool_result' and b.get('tool_use_id') in agent_calls and not b.get('is_error'):
-                    reports.extend(v['text'] for v in b.get('content') or [] if v.get('type') == 'text' and v.get('text'))
-    return '\n\n'.join(dict.fromkeys(filter(None, [*reports, last_text])))
+        visible = [b['text'] for b in blocks if isinstance(b, dict) and b.get('type') == 'text' and b.get('text')]
+        if visible:
+            reports.append('\n\n'.join(visible))
+            break
+    return '\n\n'.join(dict.fromkeys(reports))
+
+
+def _dashboard_totals(call, result):
+    """Only numeric top-level values from the three public dashboard cards; never table_data or other fields."""
+    try:
+        data = json.loads(result)
+    except ValueError:
+        return ''
+    if not isinstance(data, dict):
+        return ''
+    values = []
+    for key, label, unit in [('revenue', 'выручка', ' ₽'), ('checks', 'чеков', ''), ('averageCheck', 'средний чек', ' ₽')]:
+        value = data.get(key)
+        if type(value) is int:
+            number = f'{value:,}'
+        elif type(value) is float and math.isfinite(value):
+            number = f'{value:,.2f}'.rstrip('0').rstrip('.')
+        else:
+            continue
+        values.append(f"{label} {number.replace(',', ' ').replace('.', ',')}{unit}")
+    if not values:
+        return ''
+    args = call.get('input') or {}
+    bar = args.get('bar') or 'вся сеть'
+    scope = [bar] if isinstance(bar, str) and re.fullmatch(r'[\w -]{1,60}', bar) else []
+    dates = [args.get('date_from'), args.get('date_to')]
+    if all(isinstance(d, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', d) for d in dates):
+        scope.append(' — '.join(dates))
+    return ' · '.join(['Дашборд', *scope, ', '.join(values)])
+
+
+def receipt_summary(history, titles):
+    """A local, user-facing record for an outage. Only source titles and approved aggregate metrics are public."""
+    lines = []
+    count = 0
+    for call, result in _confirmed_results(history):
+        count += 1
+        name = call['name']
+        line = _dashboard_totals(call, result) if name == 'analytics_dashboard' else ''
+        line = line or titles.get(name)
+        if line and line not in lines and len(lines) < SECTIONS_MAX:
+            lines.append(line)
+    if not count:
+        return ''
+    lead = f'Сохранено результатов по этому вопросу: {count}.'
+    return '\n'.join([lead, *[f'• {line}' for line in lines]])
 
 
 def _plain_line(line: str) -> str:
