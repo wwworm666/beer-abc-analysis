@@ -91,3 +91,17 @@ def test_no_business_result_returns_empty_without_mutating_history():
         original = copy.deepcopy(history)
         assert report_text.evidence_messages(history) == []
         assert history == original
+
+
+def test_local_source_list_only_includes_successful_reads_and_public_dashboard_numbers():
+    history = _history() + [
+        {'role': 'assistant', 'content': [_use('dash', 'analytics_dashboard', {'bar': 'all'}),
+                                          _use('meta', 'common_whoami', {})]},
+        {'role': 'user', 'content': [_result('dash', '{"revenue":0,"checks":47,"averageCheck":120.50,'
+                                             '"table_data":[{"login":"PRIVATE ROW"}]}'), _result('meta', SECRET)]}]
+    titles = {'analytics_monthly_report': 'Отчёт за месяц'}
+    safe = report_text.receipt_summary(history, titles)
+    assert 'результатов по этому вопросу: 2' in safe and 'Отчёт за месяц' in safe
+    assert 'выручка 0 ₽' in safe and 'чеков 47' in safe and 'средний чек 120,5 ₽' in safe
+    assert all(hidden not in safe for hidden in [REPORT, SECRET, 'PRIVATE ROW', 'common_whoami', '2026-08'])
+    assert report_text.receipt_summary(history[:3], titles) == ''
