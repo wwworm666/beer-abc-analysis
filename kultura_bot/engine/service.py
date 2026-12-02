@@ -202,6 +202,8 @@ NEW_DIALOG_TEXT = 'Начинаю новый диалог.'
 INTERRUPTED_TEXT = 'Ответ на прошлый вопрос прервался: сервер перезапускался. Повторите вопрос, пожалуйста.'
 RESTARTING_TEXT = 'Сервер перезапускается — повторите вопрос через минуту.'
 STOPPED_TEXT = 'Остановил. Уточните вопрос — отвечу заново.'
+RESUME_QUESTION = ('Продолжи тот же вопрос с сохранённого шага. '
+                   'Используй уже полученные результаты и заверши запрос пользователя.')
 GATEWAY_CHECKPOINT = {'role': 'assistant', 'content': [{'type': 'text', 'text': (
     'Шлюз временно не дал завершить ответ. Предыдущие вызовы инструментов уже выполнены. '
     'При продолжении используй их сохранённые результаты, не повторяй выполненные действия.')}]}
@@ -303,6 +305,24 @@ def person_key(actor: Optional[Dict[str, Any]]) -> str:
 def checkpoint_digest(messages):
     encoded = json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(encoded).hexdigest()
+
+
+def checkpoint_question_start(messages):
+    """Find the human question behind this checkpoint, across automatic continuations of that question."""
+    for i in range(len(messages) - 1, -1, -1):
+        message = messages[i]
+        if message.get('role') != 'user':
+            continue
+        blocks = message.get('content') or []
+        if isinstance(blocks, str):
+            return i
+        if any(b.get('type') == 'tool_result' for b in blocks):
+            continue
+        if i and messages[i - 1] == GATEWAY_CHECKPOINT and any(
+                b.get('text', '').endswith(RESUME_QUESTION) for b in blocks):
+            continue
+        return i
+    return len(messages)
 
 
 def checkpoint_model(messages):
@@ -1773,7 +1793,8 @@ class Service:
             иначе      причина, почему страница не собралась (текст уходит сообщением)"""
         if ctx.report_unknown:
             return result, 'unknown'
-        if not ctx.report_only and 'refusal' not in result.notes and self._daily_budget_left(ctx.user):
+        if (not ctx.report_only and 'refusal' not in result.notes and not (ctx.spend and ctx.spend.at_limit())
+                and self._daily_budget_left(ctx.user)):
             ctx.report_only = True
             log.warning('[BOT] отчёт: модель ответила текстом — прошу оформить его страницей')
             try:
@@ -1830,6 +1851,40 @@ class Service:
         except agent.BudgetExceeded:
             return False
         return True
+
+    def write_from_evidence(self, client, ctx, evidence, conversation):
+        """One text-only task on the selected model. Retain the original tool receipts for follow-ups."""
+        ctx.report_only = ctx.report_mode
+        brief = report_text.WRITING_BRIEF if ctx.report_mode else report_text.ANSWER_BRIEF
+        result = agent.run_turn(client, system_text=brief, tool_list=[], history=[], user_content=evidence,
+                                ctx=ctx, store=self.store, on_usage=self.add_usage, text_only=True)
+        agent.check_stop(ctx)
+        result.messages = [*conversation, {'role': 'assistant', 'content': [{'type': 'text', 'text': result.text}]}]
+        return result
+
+    def finish_budget_interruption(self, client, ctx, failure, current):
+        """Finalize the work already paid for. A failure of the writer must preserve the original checkpoint."""
+        agent.check_stop(ctx)
+        evidence = report_text.evidence_messages(current)
+        long_wait = getattr(failure.cause, 'retry_after', 0) > settings.GATEWAY_MAX_RETRY_WAIT_S
+        if evidence and not long_wait and self._daily_budget_left(ctx.user):
+            try:
+                written = self.write_from_evidence(client, ctx, evidence, failure.messages)
+            except agent.Stopped:
+                raise
+            except Exception as exc:
+                log.warning('[BOT] не удалось дописать ответ из сохранённых данных (%s)', type(exc).__name__)
+            else:
+                written.notes.append('question_budget')
+                return written
+        agent.check_stop(ctx)
+        draft = report_text.prepared_text(current)
+        if not draft:
+            raise failure
+        ctx.report_only = ctx.report_mode
+        text = 'Частичный результат. Итоговый вывод по вопросу составить не удалось.\n\n' + draft
+        return agent.TurnResult(text=text, messages=[*failure.messages, {'role': 'assistant', 'content': [
+            {'type': 'text', 'text': text}]}], notes=['question_budget', 'partial'])
 
     def answer(self, chat_id: str, job: Dict[str, Any]) -> None:
         """Вопрос -> ответ. Куда — решает out: чат Telegram (TelegramOut) или вопрос со страницы сайта
@@ -1952,10 +2007,9 @@ class Service:
                         or (job.get('model') or checkpoint_model(dialog['messages'])) != selected.model
                         or (time.time() - dialog['last_ts'] > settings.DIALOG_IDLE_MINUTES * 60 and not recent_review)):
                     raise ValueError('Сохранённый шаг этой беседы уже недоступен. Продолжение остановлено.')
-                if limit and spend.usd >= limit:
+                if spend.at_limit() and not writing:
                     raise agent.BudgetExceeded('Лимит расходов этого вопроса уже исчерпан.')
-                user_content = [{'type': 'text', 'text': f'{header}\nПродолжи тот же вопрос с сохранённого шага. '
-                                 'Используй уже полученные результаты и заверши запрос пользователя.'}]
+                user_content = [{'type': 'text', 'text': f'{header}\n{RESUME_QUESTION}'}]
             if dialog is not None:
                 # Only the explicit continuation of a saved gateway failure can reuse a large
                 # history that was already sent on this question. New topics keep the usual cap.
@@ -1996,22 +2050,28 @@ class Service:
                 finally:
                     tracker.agent_done()
             if writing:
-                evidence = report_text.evidence_messages(history)
+                evidence = report_text.evidence_messages(history[checkpoint_question_start(history):])
                 if not web or not report_mode or not evidence:
                     raise ValueError('В сохранённых шагах нет данных для оформления отчёта.')
-                ctx.report_only = True
-                result = agent.run_turn(client, system_text=report_text.WRITING_BRIEF, tool_list=[], history=[],
-                                        user_content=evidence, ctx=ctx, store=self.store, on_usage=self.add_usage,
-                                        text_only=True)
-                # The writing brief is separate from the conversation. Keep the original question,
-                # its evidence and the completed answer available for the next participant.
-                result.messages = [*history[:-1], {'role': 'assistant', 'content': [{'type': 'text', 'text': result.text}]}]
+                result = self.write_from_evidence(client, ctx, evidence, history[:-1])
             else:
                 ctx.run_agent = run_agent
-                result = agent.run_turn(client, system_text=persona.system, tool_list=persona.toolset.defs,
-                                        history=history, user_content=user_content, ctx=ctx, store=self.store,
-                                        max_rounds=settings.REPORT_MAX_TOOL_ROUNDS if report_mode else None,
-                                        on_usage=self.add_usage, fast=ctx.fast)
+                try:
+                    result = agent.run_turn(client, system_text=persona.system, tool_list=persona.toolset.defs,
+                                            history=history, user_content=user_content, ctx=ctx, store=self.store,
+                                            max_rounds=settings.REPORT_MAX_TOOL_ROUNDS if report_mode else None,
+                                            on_usage=self.add_usage, fast=ctx.fast)
+                except agent.InterruptedGatewayTurn as exc:
+                    if not spend.at_limit():
+                        raise
+                    agent.check_stop(ctx)
+                    if ctx.reports_sent or ctx.charts_sent:
+                        result = agent.TurnResult(text='', messages=exc.messages, notes=['question_budget'])
+                    else:
+                        start = checkpoint_question_start(history) if recovery else len(history)
+                        current = [m for m in exc.messages[start:] if m != GATEWAY_CHECKPOINT]
+                        result = self.finish_budget_interruption(client, ctx, exc, current)
+                        writing = report_mode
             if report_mode and not ctx.reports_sent:
                 result, path = self.finish_report(client, persona, ctx, result, job['text'], saved_data=writing)
                 error = 'report: ' + REPORT_PATHS.get(path, path)
@@ -2022,16 +2082,16 @@ class Service:
             out.deliver(result.text, ctx=ctx, spend=spend, notice=notice, rich_view=rich_view)
             if self.status['claude_error']:             # Claude снова отвечает — ошибку со страницы убрать
                 self.set_status(self.status['state'], self.status['detail'], claude_error='')
-        except agent.BudgetExceeded as exc:
-            status, error, shown = 'error', 'budget', str(exc)
-            out.say(str(exc))
         except agent.Stopped:
             # «Остановить»: диалог не пишется — следующий вопрос продолжает разговор до этого.
             status, error, shown = 'error', 'stopped', STOPPED_TEXT
             out.stopped(stop_notice)
         except agent.InterruptedGatewayTurn as exc:
             status, error = 'error', f'server: {exc}'
-            shown = str(exc).rstrip('.') + '. Шлюз временно недоступен.'
+            if isinstance(exc.cause, agent.BudgetExceeded):
+                error, shown = 'budget', str(exc)
+            else:
+                shown = str(exc).rstrip('.') + '. Шлюз временно недоступен.'
             try:
                 checkpoint = [*exc.messages, GATEWAY_CHECKPOINT]
                 self.store.save_dialog(chat_id, persona.fingerprint, started_at, checkpoint, turns + 1)
@@ -2046,15 +2106,19 @@ class Service:
                     elif (report_mode and (not temporary or exc.cause.retry_after <= settings.GATEWAY_MAX_RETRY_WAIT_S)
                           and report_text.evidence_messages(checkpoint)):
                         out.payload['report_checkpoint'] = checkpoint_digest(checkpoint)
-                if report_mode and web:
-                    followup = 'В режиме «Исследование» напишите «Продолжи» в этой беседе.'
-                elif report_mode:
-                    followup = 'Напишите «/research Продолжи» в этом чате.'
-                else:
-                    followup = 'Напишите «Продолжи» в этой беседе.'
-                shown += (f' Выполненные шаги сохранены. На продолжение есть {settings.DIALOG_IDLE_MINUTES} мин. '
-                          + followup)
-            log.warning('[BOT] вопрос прерван шлюзом: %s', exc)
+                shown += ' Выполненные шаги сохранены.'
+                if error != 'budget':
+                    if report_mode and web:
+                        followup = 'В режиме «Исследование» напишите «Продолжи» в этой беседе.'
+                    elif report_mode:
+                        followup = 'Напишите «/research Продолжи» в этом чате.'
+                    else:
+                        followup = 'Напишите «Продолжи» в этой беседе.'
+                    shown += f' На продолжение есть {settings.DIALOG_IDLE_MINUTES} мин. ' + followup
+            log.warning('[BOT] вопрос прерван: %s', exc)
+            out.say(shown)
+        except agent.BudgetExceeded as exc:
+            status, error, shown = 'error', 'budget', str(exc)
             out.say(shown)
         except Exception as exc:  # noqa: BLE001 — любая беда -> понятный ответ в чат
             kind, text = providers.describe_error(exc, selected, secrets=question_secrets)

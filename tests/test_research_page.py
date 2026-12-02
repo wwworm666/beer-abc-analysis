@@ -259,8 +259,8 @@ def test_page_and_api_are_for_admins_and_json_only(web_app):
     assert page.status_code == 200
     body = page.get_data(as_text=True)
     assert 'kultura.research' in body and 'id="rsInput"' in body and '/static/js/research.js?v=test' in body
-    assert '$2.00 на вопрос' in body and '$5.00' in body and 'до $2<' in body and 'до $5<' in body, \
-        'числа — из настроек бота'
+    assert '$5.00 на вопрос' in body and '$10.00' in body and 'порог $5<' in body and 'порог $10<' in body
+    assert 'сверх порога' in body
     # Снимок владельца (2026-11-09, второй): глубина ответа — оба названия по-русски, меню справа, как выбор
     # усилия у моделей; молния — «до 2,5 раза быстрее, в 2 раза дороже» (FAST_SPEEDUP_UP_TO,
     # FAST_PRICE_MULTIPLIER; владелец написал наоборот — цифры из прайса Anthropic).
@@ -865,6 +865,94 @@ def test_worker_writes_report_only_from_completed_reads(bot, monkeypatch, age):
     result = site.web_finished[-1][1]
     assert result['status'] == 'done' and result['write_report'] and result['steps'] == 9
     assert result['cost_usd'] == pytest.approx(.34)
+
+
+@pytest.mark.parametrize('mode,threshold', [('answer', 5), ('report', 10)])
+@pytest.mark.parametrize('interruption', ['502', 'stream'])
+@pytest.mark.parametrize('origin', ['web', 'telegram'])
+def test_interrupted_final_over_question_budget_writes_from_this_questions_data(bot, monkeypatch, mode,
+                                                                                threshold, interruption, origin):
+    from kultura_bot.engine import gateway, providers
+
+    site = bot.env.site
+    final = 'За выбранный период продано 47 литров.'
+    site.results['analytics_dashboard'] = {'content': [text('Получено 47 литров.')]}
+    site.web_queue.append(web_job(question='Предыдущая тема'))
+    bot.client.script.append(resp(text('Чужая старая цифра 888.')))
+    bot.svc.take_web_job()
+    monkeypatch.setattr(bot_settings, 'QUESTION_BUDGET_USD', 5)
+    monkeypatch.setattr(bot_settings, 'GATEWAY_RETRY_DELAYS_S', ())
+    prices = iter([threshold + .20, .09])
+    monkeypatch.setattr(providers, 'cost_usd', lambda *_: next(prices))
+    failure = (gateway.TemporaryGatewayError('HTTP 502') if interruption == '502'
+               else gateway.IncompleteGatewayStream('partial'))
+    bot.client.script += [resp(use('analytics_dashboard', {}, 'receipt'), stop='tool_use'), failure, resp(text(final))]
+    job = web_job(qid='q' + 'C' * 16, mode=mode, question='Сколько литров продано?')
+    if origin == 'telegram':
+        job.update(origin=origin, delivery={'chat_id': OWNER_TG, 'message_id': 9})
+        job['actor']['tg_user_id'] = OWNER_TG
+    site.web_queue.append(job)
+    assert bot.svc.take_web_job()
+
+    result = site.web_finished[-1][1]
+    assert result['status'] == 'done' and result['steps'] == 2
+    assert result['cost_usd'] == pytest.approx(threshold + .29)
+    assert len(bot.client.calls) == 4 and [n for n, _ in site.calls].count('analytics_dashboard') == 1
+    writer = bot.client.calls[-1]
+    assert writer['tools'] == [] and writer['tool_choice'] == {'type': 'none'}
+    assert 'Получено 47 литров.' in str(writer['messages']) and '888' not in str(writer['messages'])
+    if mode == 'report' and origin == 'telegram':
+        reports = [args for name, args in site.calls if name == tools.REPORT_TOOL]
+        assert len(reports) == len(result['telegram_cards']) == 1
+        assert reports[0]['chat_id'] == OWNER_TG and final in reports[0]['report']['summary']
+    elif mode == 'report':
+        assert len(site.web_cards) == 1 and final in site.web_cards[0][2]['report']['summary']
+    else:
+        assert result['answer'] == final
+        if origin == 'telegram':
+            assert sum(chat == OWNER_TG and final in body for chat, body, _ in bot.tg.sent) == 1
+    dialog = bot.env.store.get_dialog('web:' + TID)
+    assert final in str(dialog['messages'][-1]) and 'receipt' in str(dialog['messages'])
+
+
+@pytest.mark.parametrize('day_exhausted,expected_calls', [(True, 1), (False, 3)])
+def test_unavailable_final_keeps_prepared_text_without_publishing_raw_receipts(bot, monkeypatch, day_exhausted,
+                                                                              expected_calls):
+    from kultura_bot.engine import gateway, providers
+
+    site = bot.env.site
+    draft = 'По одному из двух баров подтверждено 47 литров.'
+    site.results['analytics_dashboard'] = {'content': [text('internal rows 987')]}
+    monkeypatch.setattr(bot_settings, 'GATEWAY_RETRY_DELAYS_S', ())
+    monkeypatch.setattr(providers, 'cost_usd', lambda *_: 15.20 if day_exhausted else 10.20)
+    bot.client.script += [resp(text(draft), use('analytics_dashboard', {}, 'receipt'), stop='tool_use'),
+                          gateway.TemporaryGatewayError('HTTP 502'), gateway.TemporaryGatewayError('HTTP 502')]
+    site.web_queue.append(web_job(mode='report'))
+    assert bot.svc.take_web_job()
+    result = site.web_finished[-1][1]
+    assert result['status'] == 'done' and result['steps'] == 1 and len(bot.client.calls) == expected_calls
+    assert len(site.web_cards) == 1
+    summary = site.web_cards[0][2]['report']['summary']
+    assert draft in summary and 'Частичный результат' in summary and '987' not in str(site.web_cards)
+    assert 'internal rows 987' in str(bot.env.store.get_dialog('web:' + TID)['messages'])
+
+
+def test_permanent_outage_without_a_draft_retains_receipt_without_claiming_success(bot, monkeypatch):
+    from kultura_bot.engine import gateway, providers
+
+    site = bot.env.site
+    monkeypatch.setattr(bot_settings, 'GATEWAY_RETRY_DELAYS_S', ())
+    monkeypatch.setattr(providers, 'cost_usd', lambda *_: 5.20)
+    site.results['analytics_dashboard'] = {'content': [text('confirmed value 47')]}
+    bot.client.script += [resp(use('analytics_dashboard', {}, 'receipt'), stop='tool_use'),
+                          gateway.IncompleteGatewayStream('partial'), gateway.TemporaryGatewayError('HTTP 502')]
+    site.web_queue.append(web_job())
+    assert bot.svc.take_web_job()
+    result = site.web_finished[-1][1]
+    assert result['status'] == 'error' and not result.get('answer') and result['steps'] == 1
+    assert 'retry_checkpoint' not in result and len(bot.client.calls) == 3
+    history = bot.env.store.get_dialog('web:' + TID)['messages']
+    assert history[-1] == service.GATEWAY_CHECKPOINT and 'confirmed value 47' in str(history)
 
 
 def test_retained_evidence_requires_a_fresh_operator_review(site_db):

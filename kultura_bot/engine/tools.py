@@ -315,6 +315,8 @@ def _run_ask_agent(tool_use_id: str, args: Dict[str, Any], ctx: ToolContext) -> 
     task = args.get('task')
     if ctx.run_agent is None or ctx.is_agent:
         return tool_result(tool_use_id, 'Агент не может поручать задачи другим агентам.', is_error=True)
+    if ctx.spend is not None and ctx.spend.at_limit():
+        return tool_result(tool_use_id, 'Порог вопроса достигнут. Заверши ответ по собранным данным.', is_error=True)
     if agent_name not in config.load_agents():
         return tool_result(tool_use_id, f'Нет агента {agent_name}.', is_error=True)
     if not isinstance(task, str) or len(task.strip()) < 10:

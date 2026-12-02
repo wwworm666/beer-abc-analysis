@@ -152,14 +152,14 @@
                                     data-mode="answer" data-label="Ответ">
                                 <span class="rx-bars" data-level="1" aria-hidden="true"><i></i><i></i><i></i></span>
                                 <span class="rx-effort-text"><b>Ответ</b><small>Коротко, по данным сети
-                                    · до ${{ '%g'|format(question_budget) }}</small></span>
+                                    · порог ${{ '%g'|format(question_budget) }}</small></span>
                                 <svg class="rx-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
                             </button>
                             <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1"
                                     data-mode="report" data-label="Исследование">
                                 <span class="rx-bars" data-level="3" aria-hidden="true"><i></i><i></i><i></i></span>
                                 <span class="rx-effort-text"><b>Исследование</b><small>Полный разбор: выводы, графики,
-                                    таблицы · несколько минут · до ${{ '%g'|format(report_budget) }}</small></span>
+                                    таблицы · несколько минут · порог ${{ '%g'|format(report_budget) }}</small></span>
                                 <svg class="rx-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
                             </button>
                         </div>
@@ -201,10 +201,11 @@
     </div>
     <div class="rx-info-body">
         <p><b>Ответ</b> — коротко, по данным сайта: те же инструкции, инструменты и агенты, что у бота
-           @MCPkulturabot в Telegram. Предел — ${{ '%.2f'|format(question_budget) }} на вопрос.</p>
-        <p><b>Исследование</b> — полный разбор: выводы, разделы, интерактивные графики и таблицы. Предел —
+           @MCPkulturabot в Telegram. Порог сбора данных — ${{ '%.2f'|format(question_budget) }} на вопрос.</p>
+        <p><b>Исследование</b> включает выводы, интерактивные графики и таблицы. Порог сбора данных —
            ${{ '%.2f'|format(report_budget) }}, собирается несколько минут. Глубина ответа выбирается справа в поле
-           вопроса.</p>
+           вопроса. В обоих режимах стоимость шага учитывается по его завершении. Итоговый ответ или
+           оформление отчёта могут увеличить сумму сверх порога.</p>
         {% if fast_mode %}
         {% if model_choices %}<p>Быстрый режим для этого подключения недоступен.</p>{% else %}
         <p><b>Быстро</b> (молния слева в поле) — {% if openai_mode %}ускоренный режим той же модели{% else %}та же модель отвечает до {{ fast_speedup }} раза быстрее{% endif %}, но в

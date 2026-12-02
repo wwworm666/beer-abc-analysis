@@ -51,6 +51,11 @@ WRITING_BRIEF = (
     'Оформи ответ по-русски в Markdown: заголовок, краткий вывод, разделы, источники и периоды. '
     'Этап сбора завершён. Ты пишешь только текст для страницы исследования.'
 )
+ANSWER_BRIEF = (
+    'Закончи ответ на исходный вопрос по-русски. Приведи полученный результат, единицы и период, '
+    'если они известны. Опирайся на подтверждённые данные. Если их недостаточно, укажи, '
+    'какую часть вопроса удалось проверить. Сбор данных завершён.'
+)
 
 _HEADING_RE = re.compile(r'^\s*#{1,6}\s+(.+?)\s*#*\s*$')
 _BOLD_LINE_RE = re.compile(r'^\s*\*\*([^*\n]{2,160}?)\*\*\s*:?\s*$')
@@ -90,6 +95,27 @@ def evidence_messages(history):
         return []
     return [{'type': 'text', 'text': 'Вопрос и уточнения пользователя\n' + '\n\n'.join(questions)},
             {'type': 'text', 'text': 'Подтверждённые результаты запросов\n' + '\n\n'.join(evidence)}]
+
+
+def prepared_text(history):
+    """Only material already written for a reader. Never publish raw tool data or provider state."""
+    agent_calls, reports = set(), []
+    last_text = ''
+    for msg in history:
+        blocks = msg.get('content') or []
+        if not isinstance(blocks, list):
+            continue
+        if msg.get('role') == 'assistant':
+            visible = [b['text'] for b in blocks if b.get('type') == 'text' and b.get('text')]
+            if visible:
+                last_text = '\n\n'.join(visible)
+            agent_calls.update(b['id'] for b in blocks if b.get('type') == 'tool_use'
+                               and b.get('name') == 'ask_agent' and b.get('id'))
+        elif msg.get('role') == 'user':
+            for b in blocks:
+                if b.get('type') == 'tool_result' and b.get('tool_use_id') in agent_calls and not b.get('is_error'):
+                    reports.extend(v['text'] for v in b.get('content') or [] if v.get('type') == 'text' and v.get('text'))
+    return '\n\n'.join(dict.fromkeys(filter(None, [*reports, last_text])))
 
 
 def _plain_line(line: str) -> str:

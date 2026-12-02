@@ -75,6 +75,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+import requests
+
 from kultura_bot import settings
 from kultura_bot.engine import claude, gateway, providers, tools
 
@@ -135,6 +137,10 @@ class InterruptedGatewayTurn(Exception):
         self.messages = messages
 
 
+class InterruptedBudgetTurn(InterruptedGatewayTurn, BudgetExceeded):
+    """The daily cap stopped a paid turn. Callers handling budget stops can still catch BudgetExceeded."""
+
+
 def check_stop(ctx: tools.ToolContext) -> None:
     """Нажали «Остановить» (ctx.stop — общий у бота и его агентов) — Stopped. Проверка — перед каждым
     запросом к модели и перед вызовами инструментов: идущий шаг доходит до конца, следующего нет."""
@@ -154,6 +160,10 @@ class Spend:
 
     def budget(self) -> float:
         return settings.QUESTION_BUDGET_USD if self.limit is None else self.limit
+
+    def at_limit(self) -> bool:
+        limit = self.budget()
+        return bool(limit and self.usd >= limit)
 
 
 @dataclass
@@ -368,8 +378,13 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
     final = text_only
     finish_left = -1          # режим отчёта, предел исчерпан: сколько ещё шагов «только отчёт» (-1 — не начаты)
     while True:
-        check_budget(store, ctx.user)
         check_stop(ctx)
+        try:
+            check_budget(store, ctx.user)
+        except BudgetExceeded as exc:
+            if result.rounds and not ctx.is_agent and spend.at_limit():
+                raise InterruptedBudgetTurn(exc, messages) from exc
+            raise
         if ctx.progress is not None:
             ctx.progress.model_start()
         sender = create_message
@@ -399,6 +414,13 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
         except gateway.IncompleteGatewayStream as exc:
             if result.rounds and not ctx.is_agent:
                 raise InterruptedGatewayTurn(exc, messages) from exc
+            raise
+        except Exception as exc:
+            connection_lost = isinstance(exc, (requests.ConnectionError, requests.Timeout))
+            status = getattr(exc, 'status_code', 0)
+            if result.rounds and not ctx.is_agent and spend.at_limit() and (connection_lost or status in (502, 503, 504)):
+                message = 'Связь с моделью прервалась' if connection_lost else f'Сервер модели вернул HTTP {status}'
+                raise InterruptedGatewayTurn(gateway.GatewayError(message), messages) from exc
             raise
         usage = _usage_dict(response.usage)
         served_by = getattr(response, 'model', None) or model
@@ -431,6 +453,14 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
             if response.stop_reason != 'end_turn' or tool_uses or not text:
                 raise gateway.GatewayError('Модель не завершила текст отчёта. Данные и прошлые шаги сохранены.')
             break
+        if final and tool_uses:
+            # Some gateways ignore tool_choice=none. Pair the calls without running them.
+            messages.append({'role': 'user', 'content': [
+                tools.tool_result(b['id'], 'Сбор данных завершён.', is_error=True) for b in tool_uses]})
+            error = gateway.GatewayError('Модель запросила инструмент во время оформления ответа.')
+            if not ctx.is_agent and spend.at_limit():
+                raise InterruptedGatewayTurn(error, messages)
+            raise error
         if response.stop_reason == 'pause_turn':
             pauses += 1
             if pauses > MAX_PAUSE_RESUMES:
