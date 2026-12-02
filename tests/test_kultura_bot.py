@@ -1479,6 +1479,125 @@ def test_report_finish_rounds_run_out_then_page_from_text(bot):
     assert len(bot.tg.sent) == 1 and 'остановился на пределе' in bot.tg.sent[0][1], 'текст — на странице'
 
 
+# Вход Opus 5.5 — $4 за млн токенов: ровно $4.90, $9.90 и $0.30, без выхода и кэша.
+USD_4_90 = (1_225_000, 0, 0, 0)
+USD_9_90 = (2_475_000, 0, 0, 0)
+USD_0_30 = (75_000, 0, 0, 0)
+
+
+def _opus_cost(usage):
+    return claude.cost_usd('claude-opus-5-5', {
+        'input_tokens': usage[0], 'output_tokens': usage[1],
+        'cache_read_input_tokens': usage[2], 'cache_creation_input_tokens': usage[3]})
+
+
+def _usage_row(bot):
+    bot.svc.report(force=True)
+    rows = [item for item in bot.env.site.reports[-1]['usage']]
+    return {'cost_usd': sum(item['cost_usd'] for item in rows),
+            'requests': sum(item['requests'] for item in rows),
+            'input_tokens': sum(item['input_tokens'] for item in rows)}
+
+
+def test_question_ceiling_of_five_dollars_ends_with_text_and_no_tools(bot):
+    """Штатный предел вопроса $5: расход $4.90 ещё позволяет инструмент, шаг $0.30 его закрывает.
+    Следующий запрос — финальный текст, инструменты запрещены."""
+    bot.env.monkeypatch.setattr(settings, 'QUESTION_BUDGET_USD', 5.0)
+    limit = bot.svc.question_limit(False, 'user:1')
+    assert limit == 5.0 and _opus_cost(USD_4_90) == pytest.approx(4.90) and _opus_cost(USD_0_30) == pytest.approx(0.30)
+    bot.client.script += [resp(use('common_whoami', {}, 't1'), stop='tool_use', usage=USD_4_90),
+                          resp(use('common_whoami', {}, 't2'), stop='tool_use', usage=USD_0_30),
+                          resp(text('Кеги: 42.'), usage=USD_0_30)]
+    bot.svc.handle_update(message('сколько кег?'))
+    assert len(bot.client.calls) == 3
+    assert 'tool_choice' not in bot.client.calls[0] and 'tool_choice' not in bot.client.calls[1], \
+        '$4.90 ещё ниже $5: оба шага с инструментами'
+    assert bot.client.calls[2]['tool_choice'] == {'type': 'none'}
+    closing = bot.client.calls[2]['messages'][-1]['content']
+    assert [block['type'] for block in closing] == ['tool_result', 'text'] and 'Предел расхода' in closing[1]['text']
+    assert [name for name, _ in bot.env.site.calls if name == 'common_whoami'] == ['common_whoami', 'common_whoami']
+    expected = _opus_cost(USD_4_90) + 2 * _opus_cost(USD_0_30)
+    assert bot.tg.sent[-1][1] == 'Кеги: 42.\n\n' + service.cost_line(agent.Spend(usd=expected, steps=3, limit=limit))
+    assert bot.env.store.spent_on() == pytest.approx(expected)
+    assert bot.env.store.spent_by('user:1') == pytest.approx(expected)
+    assert _usage_row(bot) == {'cost_usd': pytest.approx(expected), 'requests': 3,
+                               'input_tokens': USD_4_90[0] + 2 * USD_0_30[0]}
+
+
+def test_report_ceiling_of_ten_dollars_stops_collection_and_builds_page(bot):
+    """Штатный предел отчёта $10: $9.90 ещё собирает данные, шаг $0.30 сбор прекращает.
+    Попытки оформить страницу кончаются — страницу по уже собранному тексту собирает бот."""
+    bot.env.monkeypatch.setattr(settings, 'REPORT_BUDGET_USD', 10.0)
+    limit = bot.svc.question_limit(True, 'user:1')
+    assert limit == 10.0 and _opus_cost(USD_9_90) == pytest.approx(9.90)
+    bot.client.script += [resp(use('common_whoami', {}, 't1'), stop='tool_use', usage=USD_9_90),
+                          resp(use('common_whoami', {}, 't2'), stop='tool_use', usage=USD_0_30),
+                          resp(use('common_whoami', {}, 't3'), stop='tool_use', usage=USD_0_30),
+                          resp(use('common_whoami', {}, 't4'), stop='tool_use', usage=USD_0_30),
+                          resp(use('common_whoami', {}, 't5'), stop='tool_use', usage=USD_0_30),
+                          resp(use('common_whoami', {}, 't6'), stop='tool_use', usage=USD_0_30),
+                          resp(text(LONG_ANSWER), usage=USD_0_30)]
+    bot.svc.handle_update(message('/research сентябрь'))
+    assert len(bot.client.calls) == 2 + settings.REPORT_FINISH_ROUNDS + 2
+    assert 'tool_choice' not in bot.client.calls[1], '$9.90 ещё ниже $10: сбор продолжается'
+    assert bot.client.calls[2]['messages'][-1]['content'][-1] == {'type': 'text', 'text': tools.REPORT_ONLY_TEXT}
+    refused = [bot.client.calls[i]['messages'][-1]['content'][0] for i in (3, 4, 5)]
+    assert [block['content'][0]['text'] for block in refused] == [tools.REPORT_ONLY_TEXT] * 3
+    assert all(block['is_error'] for block in refused), 'после предела данные больше не запрашиваются'
+    assert bot.client.calls[-1]['tool_choice'] == {'type': 'none'}
+    assert bot.client.calls[-1]['messages'][-1]['content'][0]['content'][0]['text'] == agent.REPORT_FINISH_OVER
+    assert [name for name, _ in bot.env.site.calls if name == 'common_whoami'] == ['common_whoami', 'common_whoami']
+    sent = [item for item in bot.env.site.calls if item[0] == tools.REPORT_TOOL]
+    assert len(sent) == 1 and sent[0][1]['chat_id'] == OWNER_TG
+    assert sent[0][1]['report']['title'] == 'Сентябрь, все бары: 15 820 тыс. ₽ — 97% плана, +6,1% к августу.'
+    expected = _opus_cost(USD_9_90) + 6 * _opus_cost(USD_0_30)
+    assert bot.tg.sent == [(OWNER_TG, service.cost_line(agent.Spend(usd=expected, steps=7, limit=limit)), None)]
+    assert 'Дневной предел' not in bot.tg.sent[0][1]
+    assert tuple(bot.env.store._conn.execute(
+        'SELECT status, error FROM jobs ORDER BY id DESC LIMIT 1').fetchone()) == ('done', 'report: страница собрана из текста')
+    assert bot.env.store.spent_on() == pytest.approx(expected) and bot.env.store.spent_by('user:1') == pytest.approx(expected)
+    counted = _usage_row(bot)
+    assert counted['cost_usd'] == pytest.approx(expected) and counted['requests'] == 7
+
+
+def test_ready_text_on_the_crossing_step_is_kept(bot):
+    """Текст шага, который сам перешагнул предел, остаётся ответом: нового запроса нет.
+    У отчёта просьбы оформить страницу тоже нет — предел уже взят, страница собирается из этого текста."""
+    mp = bot.env.monkeypatch
+    mp.setattr(settings, 'QUESTION_BUDGET_USD', 5.0)
+    mp.setattr(settings, 'REPORT_BUDGET_USD', 10.0)
+    mp.setattr(settings, 'DAILY_BUDGET_USD', 40.0)
+    mp.setattr(settings, 'USER_DAILY_BUDGET_USD', 40.0)
+    ready = 'Кеги нашлись: 42.'
+    bot.client.script += [resp(use('common_whoami', {}, 'q1'), stop='tool_use', usage=USD_4_90),
+                          resp(text(ready), usage=USD_0_30)]
+    bot.svc.handle_update(message('сколько кег?'))
+    question = _opus_cost(USD_4_90) + _opus_cost(USD_0_30)
+    assert len(bot.client.calls) == 2 and 'tool_choice' not in bot.client.calls[1]
+    assert bot.tg.sent[-1][1] == ready + '\n\n' + service.cost_line(agent.Spend(usd=question, steps=2, limit=5.0))
+    assert 'Предел расхода' not in bot.tg.sent[-1][1], 'готовый текст не заменён пометкой предела'
+
+    assert bot.svc.question_limit(True, 'user:1') == 10.0, '$9.90 следующего отчёта ещё ниже потолка'
+    bot.client.script += [resp(use('common_whoami', {}, 'r1'), stop='tool_use', usage=USD_9_90),
+                          resp(text(LONG_ANSWER), usage=USD_0_30)]
+    bot.svc.handle_update(message('/research сентябрь'))
+    assert len(bot.client.calls) == 4, 'дорогой текст не выбрасывается и не переспрашивается'
+    assert 'tool_choice' not in bot.client.calls[3]
+    assert all(service.REPORT_NUDGE not in json.dumps(call, ensure_ascii=False) for call in bot.client.calls)
+    page = [item for item in bot.env.site.calls if item[0] == tools.REPORT_TOOL][-1][1]['report']
+    assert page['title'] == 'Сентябрь, все бары: 15 820 тыс. ₽ — 97% плана, +6,1% к августу.'
+    report = _opus_cost(USD_9_90) + _opus_cost(USD_0_30)
+    assert bot.tg.sent[-1][1] == service.cost_line(agent.Spend(usd=report, steps=2, limit=10.0))
+    assert tuple(bot.env.store._conn.execute(
+        'SELECT status, error FROM jobs ORDER BY id DESC LIMIT 1').fetchone()) == ('done', 'report: страница собрана из текста')
+    assert bot.env.store.spent_on() == pytest.approx(question + report)
+    assert bot.env.store.spent_by('user:1') == pytest.approx(question + report)
+    counted = _usage_row(bot)
+    assert counted['requests'] == 4 and counted['cost_usd'] == pytest.approx(question + report)
+    saved = json.dumps(bot.env.store.get_dialog(OWNER_TG)['messages'], ensure_ascii=False)
+    assert LONG_ANSWER.split('\n', 1)[0] in saved, 'текст дорогого шага остаётся в диалоге'
+
+
 def test_report_mode_sends_no_separate_chart_cards(bot):
     bot.client.script += [resp(use(tools.CHART_TOOL, {'chart': {}, 'caption': 'Итог'}, 'c1'), stop='tool_use'),
                           resp(use(tools.REPORT_TOOL, report_args(), 'r1'), stop='tool_use'), resp(text(''))]
