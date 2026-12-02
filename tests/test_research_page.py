@@ -1019,8 +1019,10 @@ def test_page_in_browser(web_app, monkeypatch):
             engine.post(f'/api/bot/web/{job["id"]}/card', headers=ENGINE,
                         json={'tool': tools.CHART_TOOL, 'args': {'chart': BELGIUM, 'caption': '**Бельгия:** +58% к '
                                                                   'августу.', 'how': 'Литры по чекам.'}})
+            report = copy.deepcopy(REPORT)
+            report['sections'][0]['text'] += '\n\n```\n' + '2026 | ' * 60 + '\n```'
             engine.post(f'/api/bot/web/{job["id"]}/card', headers=ENGINE,
-                        json={'tool': tools.REPORT_TOOL, 'args': {'report': copy.deepcopy(REPORT)}})
+                        json={'tool': tools.REPORT_TOOL, 'args': {'report': report}})
             engine.post(f'/api/bot/web/{job["id"]}/finish', headers=ENGINE,
                         json={'status': 'done', 'answer': '', 'how': '', 'ask': ['Разбей по барам'],
                               'cost_usd': 1.84, 'steps': 14, 'fast_steps': 0})
@@ -1060,6 +1062,13 @@ def test_page_in_browser(web_app, monkeypatch):
             phone.goto(url)
             phone.wait_for_selector('.rx-report .rep h1')
             assert phone.evaluate('document.documentElement.scrollWidth') <= 390 + 1, 'страница не шире телефона'
+            direct = phone.locator('.rx-report-foot a').get_attribute('href')
+            phone.goto(base + direct)
+            phone.wait_for_selector('.rep-sec pre')
+            assert phone.evaluate('document.documentElement.scrollWidth') <= 391
+            assert phone.locator('.rep-sec pre').first.evaluate('el => el.scrollWidth > el.clientWidth')
+            phone.goto(url)
+            phone.wait_for_selector('.rx-report .rep h1')
             assert not phone.is_visible('.rx-side .rx-new') or phone.evaluate(
                 "document.querySelector('.rx-side').getBoundingClientRect().right <= 0"), 'беседы — за краем'
             if SHOTS:
