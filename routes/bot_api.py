@@ -246,7 +246,8 @@ def web_next():
     if _engine() is None:
         return _denied()
     from kultura_bot import web
-    return _no_store(jsonify({'job': web.claim(shared=request.args.get('shared') == '1')}))
+    return _no_store(jsonify({'job': web.claim(shared=request.args.get('shared') == '1',
+                                               recovery=request.args.get('resume') == '1')}))
 
 
 @bot_api_bp.route('/api/bot/history/<action>', methods=['POST'])

@@ -164,7 +164,7 @@ class Site:
 
     def web_next(self, shared: bool = False) -> Optional[Dict[str, Any]]:
         """Claim a turn. An older site or worker keeps using the web-only queue."""
-        job = self._request('GET', '/api/bot/web/next' + ('?shared=1' if shared else '')).get('job')
+        job = self._request('GET', '/api/bot/web/next' + ('?shared=1&resume=1' if shared else '')).get('job')
         return job if isinstance(job, dict) and job.get('id') else None
 
     def web_beat(self, qid: str, progress: str) -> Dict[str, Any]:

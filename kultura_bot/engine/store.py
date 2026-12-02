@@ -203,15 +203,18 @@ class Store:
         return int(self._rows('SELECT COUNT(*) AS n FROM journal_outbox')[0]['n'])
 
     def save_research_result(self, qid, body):
-        self._exec('INSERT OR IGNORE INTO research_results VALUES (?,?,?)',
+        self._exec('INSERT INTO research_results VALUES (?,?,?) ON CONFLICT(qid) DO UPDATE SET '
+                   'payload=excluded.payload,queued_ts=excluded.queued_ts '
+                   "WHERE json_extract(excluded.payload,'$.recovery_attempt') IS NOT NULL AND "
+                   "json_extract(research_results.payload,'$.recovery_attempt') IS NULL",
                    (qid, json.dumps(body, ensure_ascii=False), time.time()))
 
     def pending_research_results(self, before):
         return [(row['qid'], json.loads(row['payload'])) for row in self._rows(
             'SELECT qid,payload FROM research_results WHERE queued_ts<=? ORDER BY queued_ts LIMIT 20', (before,))]
 
-    def drop_research_result(self, qid):
-        self._exec('DELETE FROM research_results WHERE qid=?', (qid,))
+    def drop_research_result(self, qid, body):
+        self._exec('DELETE FROM research_results WHERE qid=? AND payload=?', (qid, json.dumps(body, ensure_ascii=False)))
 
     # ---------------------------------------------------------------- ответы богатыми сообщениями
 

@@ -20,6 +20,14 @@ MODELS = {
 }
 
 
+class GatewayError(RuntimeError):
+    """A gateway response that cannot be used to execute a model step."""
+
+
+class IncompleteGatewayStream(GatewayError):
+    """An incomplete stream may already have incurred usage. Never replay it automatically."""
+
+
 class TemporaryGatewayError(ValueError):
     """The gateway returned a transient error with no visible model output or usage."""
 

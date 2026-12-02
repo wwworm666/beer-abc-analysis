@@ -131,6 +131,7 @@ class InterruptedGatewayTurn(Exception):
 
     def __init__(self, cause: Exception, messages: List[Dict[str, Any]]):
         super().__init__(str(cause))
+        self.cause = cause
         self.messages = messages
 
 
@@ -353,9 +354,13 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
     discovery = None
     if getattr(client, 'provider', '') == 'claudehub':
         from kultura_bot.engine.local_search import Catalogue
-        discovery = Catalogue(tool_list)
-        discovery.load(b.get('name') for m in history for b in (m.get('content') or [])
-                       if isinstance(b, dict) and b.get('type') == 'tool_use')
+        native = gateway.connection(model).protocol == 'anthropic'
+        discovery = Catalogue(tool_list, compact=native)
+        if native:
+            messages = discovery.restore(history) + [{'role': 'user', 'content': user_content}]
+        else:
+            discovery.load(b.get('name') for m in history for b in (m.get('content') or [])
+                           if isinstance(b, dict) and b.get('type') == 'tool_use')
         ctx.local_search = discovery
     result = TurnResult(text='', messages=messages)
     final_texts: List[str] = []
@@ -391,6 +396,10 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
             elif ctx.stop.wait(delay):
                 raise Stopped() from exc
             continue  # Completed tool results are already paired in messages. Only inference repeats.
+        except gateway.IncompleteGatewayStream as exc:
+            if result.rounds and not ctx.is_agent:
+                raise InterruptedGatewayTurn(exc, messages) from exc
+            raise
         usage = _usage_dict(response.usage)
         served_by = getattr(response, 'model', None) or model
         speed = getattr(response.usage, 'speed', None)

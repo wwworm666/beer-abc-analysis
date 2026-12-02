@@ -685,6 +685,116 @@ def test_web_gateway_interruption_keeps_confirmed_results(bot, monkeypatch, foll
     assert ('confirmed value 47' in str(observed[-1])) is should_resume
 
 
+def test_gateway_resume_keeps_one_question_and_rejects_late_first_result(site_db):
+    from kultura_bot import web
+    now = int(time.time())
+    question = web.ask(ADMIN, 'Составь отчёт', mode='report', now=now)
+    qid = question['id']
+    assert web.claim(now)['id'] == qid
+    digest = '5' * 64
+    failure = {'status': 'error', 'error': 'server: HTTP 502', 'retry_checkpoint': digest,
+               'cost_usd': .04, 'steps': 2, 'fast_steps': 0}
+    assert web.finish(qid, failure, now)['status'] == 'queued'
+    assert web.finish(qid, failure, now) == {'ok': False, 'status': 'queued'}
+    following = web.ask(ANNA, 'Что дальше?', thread_id=question['thread_id'], now=now)
+    assert web.claim(now + 59, shared=True, recovery=True) is None
+    assert web.claim(now + 61, shared=True) is None
+    claimed = web.claim(now + 61, shared=True, recovery=True)
+    assert claimed['id'] == qid and claimed['recovery'] == {
+        'checkpoint': digest, 'cost_usd': .04, 'steps': 2, 'fast_steps': 0}
+    assert web.finish(qid, failure, now + 62) == {'ok': False, 'status': 'taken'}
+    assert web.finish(qid, dict(failure, recovery_attempt=digest), now + 63)['status'] == 'error'
+    assert web.claim(now + 64, shared=True, recovery=True)['id'] == following['id']
+    assert len(web.thread(ADMIN, question['thread_id'])['questions']) == 2
+
+
+@pytest.mark.parametrize('newer', [False, True])
+def test_operator_can_resume_only_the_latest_confirmed_failure_once(site_db, newer):
+    from kultura_bot import web
+    now = int(time.time())
+    q = web.ask(ADMIN, 'Проверь отчёт', mode='report', now=now)
+    web.claim(now)
+    web.finish(q['id'], {'status': 'error', 'error': 'server: ClaudeHub отклонил запрос: HTTP 502',
+                         'steps': 2, 'cost_usd': .03, 'shown': 'Выполненные шаги сохранены.'}, now)
+    digest = '6' * 64
+    assert not web.resume_failed_gateway_question(q['id'], digest, finished_ts=now - 1)
+    if newer:
+        web.ask(ADMIN, 'Следующий вопрос', thread_id=q['thread_id'], now=now)
+        assert not web.resume_failed_gateway_question(q['id'], digest, finished_ts=now)
+        return
+    assert web.resume_failed_gateway_question(q['id'], digest, finished_ts=now)
+    assert not web.resume_failed_gateway_question(q['id'], digest, finished_ts=now)
+    assert web.claim(now + 2, recovery=True)['recovery']['steps'] == 2
+
+
+def test_worker_resumes_only_matching_checkpoint_with_original_budget(bot, monkeypatch):
+    from kultura_bot.engine import agent, gateway
+    bot.svc.config['claudehub_key'] = 'test-hub'
+    site = bot.env.site
+    seen = []
+
+    def model_turn(client, *, history, user_content, ctx, **kwargs):
+        seen.append(history)
+        if len(seen) == 1:
+            ctx.spend.usd, ctx.spend.steps = .04, 2
+            saved = [{'role': 'user', 'content': user_content},
+                     {'role': 'assistant', 'content': [use('analytics_dashboard', {}, 'receipt-1')]},
+                     {'role': 'user', 'content': [tools.tool_result('receipt-1', 'confirmed value 47')]}]
+            raise agent.InterruptedGatewayTurn(gateway.TemporaryGatewayError('HTTP 502'), saved)
+        assert ctx.spend.usd == .04 and ctx.spend.steps == 2
+        assert 'confirmed value 47' in str(history) and 'Продолжи тот же вопрос' in str(user_content)
+        ctx.spend.usd += .02
+        ctx.spend.steps += 1
+        return agent.TurnResult(text='Готово', messages=history)
+
+    monkeypatch.setattr(agent, 'run_turn', model_turn)
+    site.web_queue.append(web_job(model='claude-opus-5-5'))
+    assert bot.svc.take_web_job()
+    first = site.web_finished[-1][1]
+    recovery = dict(checkpoint=first['retry_checkpoint'], cost_usd=.04, steps=2, fast_steps=0)
+    site.web_queue.append(web_job(model='claude-opus-5-5', recovery=dict(recovery, checkpoint='0' * 64)))
+    assert bot.svc.take_web_job()
+    assert len(seen) == 1 and site.web_finished[-1][1]['cost_usd'] == .04
+    site.web_queue.append(web_job(model='claude-opus-5-5', recovery=recovery))
+    assert bot.svc.take_web_job()
+    final = site.web_finished[-1][1]
+    assert len(seen) == 2 and final['status'] == 'done' and final['steps'] == 3 and final['cost_usd'] == .06
+    assert final['recovery_attempt'] == recovery['checkpoint']
+
+
+def test_old_ack_cannot_drop_saved_response_from_resumed_question(tmp_path):
+    from kultura_bot.engine.store import Store
+    store = Store(str(tmp_path / 'worker.db'))
+    try:
+        old = {'status': 'error', 'retry_checkpoint': '1' * 64}
+        new = {'status': 'done', 'recovery_attempt': '1' * 64}
+        store.save_research_result(QID, old)
+        store.save_research_result(QID, new)
+        store.drop_research_result(QID, old)
+        store.save_research_result(QID, old)
+        assert store.pending_research_results(time.time() + 1) == [(QID, new)]
+    finally:
+        store.close()
+
+
+def test_partial_stream_saves_previous_results_without_queueing_replay(bot, monkeypatch):
+    from kultura_bot.engine import agent, gateway
+    bot.svc.config['claudehub_key'] = 'test-hub'
+
+    def incomplete(client, *, user_content, **kwargs):
+        steps = [{'role': 'user', 'content': user_content},
+                 {'role': 'assistant', 'content': [use('analytics_dashboard', {}, 'receipt')]},
+                 {'role': 'user', 'content': [tools.tool_result('receipt', 'value 47')]}]
+        raise agent.InterruptedGatewayTurn(gateway.IncompleteGatewayStream('partial'), steps)
+
+    monkeypatch.setattr(agent, 'run_turn', incomplete)
+    bot.env.site.web_queue.append(web_job(model='claude-opus-5-5'))
+    assert bot.svc.take_web_job()
+    result = bot.env.site.web_finished[-1][1]
+    assert result['status'] == 'error' and 'retry_checkpoint' not in result
+    assert 'value 47' in str(bot.env.store.get_dialog('web:' + TID)['messages'])
+
+
 def test_web_jobs_wait_for_a_free_slot_and_bad_jobs_are_closed(bot, monkeypatch):
     site = bot.env.site
     monkeypatch.setattr(bot_settings, 'MAX_PARALLEL_DIALOGS', 2)
