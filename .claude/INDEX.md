@@ -163,6 +163,7 @@ Beer ABC/XYZ Analysis (Flask + iiko + ЧЗ)
 
 ## Changelog (по версиям документации)
 
+- **2026-12-06** — оформление таблиц в тексте отчёта на сайте и в мини-приложении Telegram. [Страница Research](../docs/research-page.md)
 - **2026-12-06** — графики из таблиц восстановленных отчётов в архиве и Telegram. [Страница Research](../docs/research-page.md)
 
 - **2026-11-09 (8):** **Лиговский и Варшавская — по 24 крана (было по 12)**: `TapsManager.BARS_CONFIG`, `venues_config.VENUES` (итог сети — сумма, 84), MCP (`TAP_COUNTS`, номера кранов), дашборд (`/api/venues` → `taps`) — [taps.md](../docs/taps.md) (бары, формулы активности, Changelog), [venues-plans.md](../docs/venues-plans.md), [content-plan.md](../docs/content-plan.md). Запись CHANGELOG 2026-11-09 (8).

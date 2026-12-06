@@ -151,7 +151,7 @@
     return e;
   }
   function html(tag, cls, markup) {
-    // Только HTML, собранный сервером (formatting.to_html): ссылки — в новой вкладке.
+    // Только HTML, собранный сервером (formatting.to_page_html): ссылки — в новой вкладке.
     const e = el(tag, cls);
     e.innerHTML = (markup || '').replace(/(<\/blockquote>|<\/pre>)\n/g, '$1');
     for (const a of e.querySelectorAll('a[href]')) { a.target = '_blank'; a.rel = 'noopener noreferrer'; }

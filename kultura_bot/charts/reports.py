@@ -312,7 +312,7 @@ def view(record: Dict[str, Any], *, shared: bool = False) -> Dict[str, Any]:
     shared — страница по ссылке для браузера (/r/<код>): без id записи."""
     from kultura_bot.engine import formatting
     body = record['body']
-    html = formatting.to_html
+    html = formatting.to_page_html
     nb = formatting.nbsp
     out: Dict[str, Any] = {'id': '' if shared else record['id'], 'kind': body['kind'], 'title': nb(body['title']),
                            'data_at': body.get('data_at') if body['kind'] == 'report' else None,

@@ -47,6 +47,7 @@ split_how вырезает этот блок; сервер бота сохран
 в ответе свёрнутой цитатой.
 """
 import html
+import logging
 import re
 from typing import List
 
@@ -83,6 +84,8 @@ NBSP = '\u00a0'
 _NB_GROUP_RE = re.compile(r'(\d) (?=\d{3}(?!\d))')
 _NB_UNIT_RE = re.compile(r'(\d) (?=(?:тыс\.|млн|млрд|₽|руб|%|л(?![а-яё])|шт|ч(?![а-яё])))')
 _NB_SCALE_RE = re.compile(r'(тыс\.|млн|млрд) (?=(?:₽|руб|л(?![а-яё])|шт))')
+# В узкой ячейке знак «≈» и начало сравнения «(было 12%)» переносятся вместе с числом.
+_TABLE_VALUE_SPACE_RE = re.compile(r'([≈~≤≥]|\(\w{1,8}) (?=[+−–-]?\d)')
 _HOW_HEAD_RE = re.compile(r'^[\s#*_«"]*как\s+считается[\s*_»"]*(?:[:.—–-][\s*_»"]*)?', re.I)
 
 
@@ -109,7 +112,7 @@ def nbsp(text: str) -> str:
     return _NB_SCALE_RE.sub('\\1' + NBSP, text)
 
 
-def _inline(text: str) -> str:
+def _inline(text: str, *, table_cell: bool = False) -> str:
     """Экранировать и перевести разметку внутри строки (код — первым: внутри него не трогаем)."""
     parts = _INLINE_CODE_RE.split(text)
     out = []
@@ -124,6 +127,8 @@ def _inline(text: str) -> str:
             return f'\x00{len(links) - 1}\x00'
 
         piece = nbsp(_LINK_RE.sub(keep_link, part))
+        if table_cell:
+            piece = _TABLE_VALUE_SPACE_RE.sub(r'\1' + NBSP, piece)
         piece = html.escape(piece, quote=False)
         piece = _BOLD_RE.sub(r'<b>\1</b>', piece)
         piece = _MARK_RE.sub(r'<b>\1</b>', piece)
@@ -217,6 +222,101 @@ def to_html(markdown: str) -> str:
         pos = match.end()
     out.append(_text_block(markdown[pos:]))
     return re.sub(r'\n{3,}', '\n\n', ''.join(out)).strip()
+
+
+def _pipe_cells(line: str) -> List[str]:
+    parts = re.split(r'(?<!\\)\|', line.strip())
+    if len(parts) < 2:
+        return []
+    if parts[0] == '':
+        parts = parts[1:]
+    if parts and parts[-1] == '':
+        parts = parts[:-1]
+    return [cell.strip().replace(r'\|', '|') for cell in parts]
+
+
+def _column_class(rule, values, first):
+    if rule.startswith(':'):
+        return ' class="center"' if rule.endswith(':') else ''
+    if rule.endswith(':'):
+        return ' class="num"'
+    # A numerical column can also contain missing values or comments after a number.
+    bare = (v.strip('*_=` ') for v in values)
+    present = [v for v in bare if v not in ('', '—', '–', '-')]
+    numeric = sum(bool(re.match(r'^[≈~<>≤≥]?\s*[+−–-]?\s*\d', v)) for v in present)
+    return ' class="num"' if not first and numeric > len(present) / 2 else ''
+
+
+def _page_table(header, rules, rows):
+    columns = [[] for _ in header]
+    for row in rows:
+        for column, cell in zip(columns, row):
+            column.append(cell)
+    classes = [_column_class(rule, columns[i], i == 0) for i, rule in enumerate(rules)]
+    head = ''.join(f'<th scope="col"{cls}>{_inline(label)}</th>' for label, cls in zip(header, classes))
+    body = []
+    for row in rows:
+        cells = ''.join(f'<td{cls}>{_inline(cell, table_cell=True)}</td>' for cell, cls in zip(row, classes))
+        missing = len(header) - len(row)
+        if missing:
+            cells += f'<td colspan="{missing}"></td>'
+        body.append(f'<tr>{cells}</tr>')
+    return ('<div class="rep-tbl rep-md-table"><div class="tbl-wrap" tabindex="0"><table>'
+            f'<thead><tr>{head}</tr></thead><tbody>{"".join(body)}</tbody></table></div></div>')
+
+
+def to_page_html(markdown: str) -> str:
+    """Render pipe tables in place on the website. Telegram messages use to_html."""
+    if '|' not in markdown:
+        return to_html(markdown)
+    lines = markdown.splitlines(keepends=True)
+    parts = []
+    start = pos = 0
+    fence = ''
+
+    def append_prose(end):
+        prose = to_html(''.join(lines[start:end]))
+        if prose:
+            parts.append(f'<div>{prose}</div>')
+
+    while pos + 1 < len(lines):
+        line = lines[pos].strip()
+        marker = re.match(r'^(`{3,}|~{3,})', line)
+        if marker:
+            if not fence:
+                # Inline code surrounded by backticks ends on the same line.
+                if marker[1] not in line[marker.end():]:
+                    fence = marker[1]
+            elif line.startswith(fence) and not line.strip(fence[0]):
+                fence = ''
+        if fence or marker or not _TABLE_RULE_RE.fullmatch(lines[pos + 1]):
+            pos += 1
+            continue
+        header, rules = _pipe_cells(line), _pipe_cells(lines[pos + 1])
+        if not header or len(rules) != len(header):
+            pos += 1
+            continue
+        end = pos + 2
+        rows = []
+        while end < len(lines):
+            cells = _pipe_cells(lines[end])
+            if not cells or len(cells) > len(header):
+                break
+            rows.append(cells)
+            end += 1
+        append_prose(pos)
+        try:
+            parts.append(_page_table(header, rules, rows))
+        except Exception:
+            # Keep the original cells and continue rendering the report if one table fails.
+            logging.getLogger(__name__).exception('Could not format a report table')
+            original = ''.join(lines[pos:end]).rstrip()
+            parts.append(f'<pre>{html.escape(original, quote=False)}</pre>')
+        start = pos = end
+    if not parts:
+        return to_html(markdown)
+    append_prose(len(lines))
+    return ''.join(parts)
 
 
 def plain(markdown: str) -> str:
