@@ -375,6 +375,21 @@ html.is-report .app { max-width: 720px; }
 .rep-tbl th, .rep-tbl td { padding: 7px 6px; border-bottom: 1px solid var(--grid); text-align: left; vertical-align: top; }
 .rep-tbl th { font-weight: 600; color: var(--ink-2); }   /* без своего фона: тень у края видна и в шапке */
 .rep-tbl .num { text-align: right; white-space: nowrap; }
+.rep-md-table { margin-block: 0.8em; max-width: 100%; white-space: normal; overflow-wrap: normal; }
+.rep-md-table:first-child { margin-block-start: 0; }
+.rep-md-table:last-child { margin-block-end: 0; }
+.rep-md-table .tbl-wrap { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; overscroll-behavior-x: contain; }
+.rep-md-table .tbl-wrap:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.rep-md-table table { font: 14px/1.45 var(--font-ui); font-variant-numeric: tabular-nums; }
+.rep-md-table th, .rep-md-table td { min-width: 6em; padding: 8px 11px; }
+.rep-md-table th { background-color: var(--band); font-weight: 600; vertical-align: bottom; }
+.rep-md-table .num { white-space: normal; }
+.rep-md-table .center { text-align: center; }
+.rep-md-table tbody tr:last-child td { border-bottom: 0; }
+@media (max-width: 600px) {
+  .rep-md-table table { font-size: 13.5px; }
+  .rep-md-table th, .rep-md-table td { min-width: 4.75em; padding-inline: 6px; }
+}
 .rep-tbl-note { margin: 0; font-size: 11.5px; color: var(--muted); }
 details.rep-how summary { font-size: 12.5px; color: var(--ink-2); cursor: pointer; width: max-content; max-width: 100%; padding-block: 2px; }
 details.rep-how[open] summary { margin-bottom: 8px; }

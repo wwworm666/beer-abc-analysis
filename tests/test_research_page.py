@@ -253,6 +253,48 @@ def web_app(site_db, monkeypatch):
 ENGINE = {'Authorization': 'Bearer kmcp_engine'}
 
 
+def test_page_tables_preserve_cells_markup_and_surrounding_text():
+    from xml.etree import ElementTree
+    from kultura_bot.engine import formatting
+    md = ('До таблицы.\n\n| Категория | Доля | Примечание |\n| :--- | --- | :---: |\n'
+          '| **Север** | **26%** | [план](https://example.org/plan) |\n'
+          '| Юг | 13% | <сводка> \\| план |\n| **Итого** | 39% | |\n\n'
+          'По дням.\nДень | Выручка | Доля\n--- | ---: | ---\n'
+          'Пн | ≈ 300 ₽ (вечернее событие) | 21%\nОстальные дни | —\n\nПосле таблицы.')
+    content = ElementTree.fromstring('<main>' + formatting.to_page_html(md) + '</main>')
+    before, first, middle, second, after = list(content)
+    assert [el.text for el in (before, middle, after)] == ['До таблицы.', 'По дням.', 'После таблицы.']
+    heads = first.findall('.//thead/tr/th')
+    assert [(h.text, h.get('scope'), h.get('class')) for h in heads] == [
+        ('Категория', 'col', None), ('Доля', 'col', 'num'), ('Примечание', 'col', 'center')]
+    rows = first.findall('.//tbody/tr')
+    assert [c.text for c in rows[0].iter('b')] == ['Север', '26%']
+    assert rows[0].find('td/a').get('href') == 'https://example.org/plan'
+    assert rows[1].findall('td')[2].text == '<сводка> | план'
+    assert rows[2].find('td/b').text == 'Итого' and rows[2].findall('td')[2].text is None
+    days = [[(c.text or '').replace('\xa0', ' ') for c in row] for row in second.findall('.//tbody/tr')]
+    assert days == [['Пн', '≈ 300 ₽ (вечернее событие)', '21%'], ['Остальные дни', '—', '']]
+    assert '≈\xa0300\xa0₽' in second.find('.//tbody/tr/td[2]').text
+    assert '<table>' not in formatting.to_html(md), 'обычное сообщение Telegram использует свой формат'
+    for other in ('Север | Юг', 'Литерал:\n```\n| x | y |\n|--|--|\n| 1 | 2 |\n```', '| x | y |\n|---|'):
+        assert formatting.to_page_html(other) == formatting.to_html(other)
+
+
+def test_failed_table_keeps_answer_and_next_table(monkeypatch):
+    from kultura_bot.engine import formatting
+    render = formatting._page_table
+
+    def fail_first(header, rules, rows):
+        if header[0] == 'Первая':
+            raise ValueError('table unavailable')
+        return render(header, rules, rows)
+
+    monkeypatch.setattr(formatting, '_page_table', fail_first)
+    out = formatting.to_page_html('| Первая | Цена |\n|---|---|\n| <Юг> | 10 |\n\n'
+                                  'Текст доступен.\n\n| Вторая | Цена |\n|---|---|\n| Север | 15 |')
+    assert '&lt;Юг&gt; | 10' in out and 'Текст доступен.' in out and '<td>Север</td>' in out
+
+
 def test_page_and_api_are_for_admins_and_json_only(web_app):
     c = web_app.client
     page = c.get('/research')
@@ -444,10 +486,11 @@ def test_engine_api_needs_the_engine_key(web_app):
                   headers=ENGINE).status_code == 400
     assert c.post('/api/bot/web/bad/finish', json={'status': 'done'}, headers=ENGINE).status_code == 400
     assert c.post(f'/api/bot/web/{q["id"]}/finish', json={'status': 'weird'}, headers=ENGINE).status_code == 400
-    assert c.post(f'/api/bot/web/{q["id"]}/finish', json={'status': 'done', 'answer': 'Ок', 'steps': 2},
+    answer = '| Бар | Выручка |\n|---|---|\n| Север | 123 ₽ |'
+    assert c.post(f'/api/bot/web/{q["id"]}/finish', json={'status': 'done', 'answer': answer, 'steps': 2},
                   headers=ENGINE).get_json() == {'ok': True, 'status': 'done'}
     page = c.get(f'/api/research/questions/{q["id"]}').get_json()['question']
-    assert page['answer_html'] == 'Ок' and page['cards'][0]['spec']['title'] == BELGIUM['title']
+    assert '<td>Север</td>' in page['answer_html'] and page['cards'][0]['spec']['title'] == BELGIUM['title']
 
 
 def test_file_routes_share_originals_and_recheck_research_access(web_app):
@@ -1142,6 +1185,9 @@ def test_page_in_browser(web_app, monkeypatch):
                                                                   'августу.', 'how': 'Литры по чекам.'}})
             report = copy.deepcopy(REPORT)
             report['sections'][0]['text'] += '\n\n```\n' + '2026 | ' * 60 + '\n```'
+            report['sections'][0]['text'] += ('\n\n| День | Пн | Вт | Ср | Чт | Пт | Сб | Вс |\n'
+                                              '|---|---|---|---|---|---|---|---|\n'
+                                              '| **Итого** | 1 | 2 | 3 | 4 | 5 | 6 | 7 |')
             engine.post(f'/api/bot/web/{job["id"]}/card', headers=ENGINE,
                         json={'tool': tools.REPORT_TOOL, 'args': {'report': report}})
             engine.post(f'/api/bot/web/{job["id"]}/finish', headers=ENGINE,
@@ -1154,6 +1200,10 @@ def test_page_in_browser(web_app, monkeypatch):
             assert 'Разбей по барам' not in answer, 'кнопок следующего шага нет (решение владельца)'
             assert page.locator('.rx-turn .rx-a details[open]').count() == 0, '«Как считается» — свёрнуто'
             assert page.get_attribute('.rx-report-foot a', 'href').startswith('/tg/report/')
+            table = page.locator('.rx-report .rep-text table')
+            assert table.locator('th[scope="col"]').count() == 8
+            assert table.locator('td b').inner_text() == 'Итого'
+            assert table.locator('td').last.inner_text() == '7'
             assert page.get_attribute('#rsSend', 'aria-label') == 'Спросить'
             listed = page.text_content('#rsThreads')            # панель закрыта — текст разметки
             assert 'Как бельгийское пиво' in listed and 'сегодня' in listed.lower(), 'беседы — по дням'
@@ -1183,11 +1233,15 @@ def test_page_in_browser(web_app, monkeypatch):
             phone.goto(url)
             phone.wait_for_selector('.rx-report .rep h1')
             assert phone.evaluate('document.documentElement.scrollWidth') <= 390 + 1, 'страница не шире телефона'
+            scrolls = 'el => el.scrollWidth > el.clientWidth'
+            assert phone.locator('.rep-text .tbl-wrap').evaluate(scrolls)
             direct = phone.locator('.rx-report-foot a').get_attribute('href')
             phone.goto(base + direct)
             phone.wait_for_selector('.rep-sec pre')
             assert phone.evaluate('document.documentElement.scrollWidth') <= 391
-            assert phone.locator('.rep-sec pre').first.evaluate('el => el.scrollWidth > el.clientWidth')
+            assert phone.locator('.rep-sec pre').first.evaluate(scrolls)
+            assert phone.locator('.rep-text .tbl-wrap').evaluate(scrolls)
+            assert phone.locator('.rep-text table td').last.inner_text() == '7'
             phone.goto(url)
             phone.wait_for_selector('.rx-report .rep h1')
             assert not phone.is_visible('.rx-side .rx-new') or phone.evaluate(

@@ -582,8 +582,8 @@ def _card_view(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     from kultura_bot.engine import formatting
     if card.get('kind') == 'chart' and isinstance(card.get('spec'), dict):
         return {'kind': 'chart', 'id': card.get('id'), 'spec': card['spec'],
-                'caption_html': formatting.to_html(card.get('caption') or ''),
-                'how_html': formatting.to_html(card['how']) if card.get('how') else '',
+                'caption_html': formatting.to_page_html(card.get('caption') or ''),
+                'how_html': formatting.to_page_html(card['how']) if card.get('how') else '',
                 'ask': list(card.get('ask') or [])}
     if card.get('kind') == 'report' and isinstance(card.get('body'), dict):
         record = {'id': card.get('id') or '', 'body': card['body'], 'created_at': card.get('created_at') or ''}
@@ -622,8 +622,8 @@ def view(row: Dict[str, Any], actor=None) -> Dict[str, Any]:
         'fast': bool(row['fast']), 'status': row['status'], 'active': active,
         'asked_at': _iso(row['asked_ts']), 'finished_at': _iso(row.get('finished_ts')),
         'progress': row['progress'] if active else '', 'stopping': bool(row['stop']) and active,
-        'answer_html': formatting.to_html(row['answer']) if row['answer'] else '',
-        'how_html': formatting.to_html(row['how']) if row['how'] else '',
+        'answer_html': formatting.to_page_html(row['answer']) if row['answer'] else '',
+        'how_html': formatting.to_page_html(row['how']) if row['how'] else '',
         'notice': row['notice'], 'ask': row['ask'], 'cards': cards, 'shown': row['shown'],
         'files': _file_views(row),
         'cost': ({'usd': round(float(row['cost_usd']), 4), 'steps': int(row['steps']),

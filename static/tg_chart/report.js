@@ -38,7 +38,7 @@
   }
   function markup(tag, cls, html) {
     const e = h(tag, cls);
-    // HTML от сервера: formatting.to_html, всё экранировано. Перевод строки сразу после цитаты
+    // HTML от сервера: formatting.to_page_html, всё экранировано. Перевод строки сразу после цитаты
     // или кода в white-space: pre-wrap дал бы лишнюю пустую строку под блоком — убираем один.
     e.innerHTML = (html || '').replace(/(<\/blockquote>|<\/pre>)\n/g, '$1');
     for (const a of e.querySelectorAll('a[href]')) {
