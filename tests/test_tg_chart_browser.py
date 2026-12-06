@@ -214,6 +214,30 @@ def test_report_chart_without_subtitle_has_no_empty_head(server, browser):
     assert not errors, errors
 
 
+def test_one_failed_chart_does_not_hide_recovered_report(server, browser):
+    from kultura_bot.charts import reports
+    from kultura_bot.engine import report_text
+    table = '| Бар | Продано, л |\n|---|---|\n| Север | 12 |\n| Юг | 18 |'
+    raw = report_text.build(f'# Отчёт\n\nВывод.\n\n## Первый\n{table}\n\n## Второй\n{table}', saved_data=True)
+    rid = reports.create(reports.normalize_report(raw), chat_id=str(OWNER))['id']
+    page, errors = _page(browser, TG_STUB % {'init': json.dumps(init_data()), 'start': json.dumps(rid)})
+
+    def fail_first_chart(route):
+        response = route.fetch()
+        route.fulfill(response=response, body=response.text() + """
+        const realMount = window.TgChart.mount;
+        window.TgChart.mount = (box, spec, opts) => {
+          if (opts.id === 'chart-1') throw Error('simulated chart failure');
+          return realMount(box, spec, opts);
+        };""")
+
+    page.route('**/charts.js*', fail_first_chart)
+    page.goto(f'{server["base"]}/tg/chart')
+    page.wait_for_selector('#s2 .rep-chart svg', timeout=15000)
+    assert 'График не загрузился.' in page.inner_text('#s1')
+    assert 'Север' in page.inner_text('#s1 .rep-text') and not errors
+
+
 def test_report_and_how_note_open_in_mini_app(server, browser):
     """Отчёт (id rep_…) открывается тем же мини-приложением: выжимка, разделы, интерактивный
     график, таблица, свёрнутое «Как считается»; записка — одним блоком. Ошибок на странице нет."""

@@ -208,15 +208,20 @@
     container.append(art);
 
     const mounted = [];
-    if (root.TgChart) {
-      for (const c of charts) {
-        mounted.push(root.TgChart.mount(c.box, c.spec, {
-          mode: 'app', id: 'chart-' + c.n, toast: opts.toast, onSelect: opts.onSelect,
-          hideTitle: true, howNode: c.howNode,
-        }));
+    for (const c of charts) {
+      if (root.TgChart) {
+        try {
+          mounted.push(root.TgChart.mount(c.box, c.spec, {
+            mode: 'app', id: 'chart-' + c.n, toast: opts.toast, onSelect: opts.onSelect,
+            hideTitle: true, howNode: c.howNode,
+          }));
+          continue;
+        } catch {
+          // A chart can fail to initialize after inserting part of its UI.
+        }
       }
-    } else {
-      for (const c of charts) c.box.append(h('p', 'rep-meta', 'График не загрузился.'));
+      c.box.replaceChildren(h('p', 'rep-meta', 'График не загрузился.'));
+      if (c.howNode) c.box.append(how(c.howNode.innerHTML));
     }
     return {
       el: art,

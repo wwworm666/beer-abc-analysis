@@ -824,6 +824,7 @@ def test_report_writing_is_claimed_once_and_fences_prior_attempts(site_db):
 
 @pytest.mark.parametrize('age', [0, 14 * 3600])
 def test_worker_writes_report_only_from_completed_reads(bot, monkeypatch, age):
+    from kultura_bot.charts import reports
     from kultura_bot.engine import agent, gateway
     site = bot.env.site
     bot.svc.config['claudehub_key'] = 'test-hub'
@@ -835,13 +836,14 @@ def test_worker_writes_report_only_from_completed_reads(bot, monkeypatch, age):
             ctx.spend.usd, ctx.spend.steps = .29, 8
             data = [{'role': 'user', 'content': user_content},
                     {'role': 'assistant', 'content': [use('analytics_dashboard', {}, 'receipt')]},
-                    {'role': 'user', 'content': [tools.tool_result('receipt', 'value 47')]}]
+                    {'role': 'user', 'content': [tools.tool_result('receipt', 'Север 47 л, Юг 23 л')]}]
             raise agent.InterruptedGatewayTurn(gateway.IncompleteGatewayStream('partial'), data)
         assert ctx.report_only and history == [] and tool_list == [] and ctx.spend.steps == 8
-        assert 'value 47' in str(user_content)
+        assert 'Север 47 л, Юг 23 л' in str(user_content)
         ctx.spend.steps += 1
         ctx.spend.usd += .05
-        return agent.TurnResult(text='# Итоги\n\nПолученное значение — 47.', messages=[])
+        return agent.TurnResult(text='# Итоги\n\nПродажи по барам.\n\n## Объём\n'
+                                     '| Бар | Продано, л |\n|---|---|\n| Север | 47 |\n| Юг | 23 |', messages=[])
 
     monkeypatch.setattr(agent, 'run_turn', run)
     site.web_queue.append(web_job(model='claude-opus-5-5', mode='report'))
@@ -865,6 +867,9 @@ def test_worker_writes_report_only_from_completed_reads(bot, monkeypatch, age):
     result = site.web_finished[-1][1]
     assert result['status'] == 'done' and result['write_report'] and result['steps'] == 9
     assert result['cost_usd'] == pytest.approx(.34)
+    body = reports.normalize_report(site.web_cards[0][2]['report'])
+    chart = reports.view({'id': 'test', 'body': body, 'created_at': ''})['sections'][0]['chart']
+    assert chart['series'][0]['data'] == [47, 23] and chart['unit'] == 'л'
 
 
 @pytest.mark.parametrize('mode,threshold', [('answer', 5), ('report', 10)])

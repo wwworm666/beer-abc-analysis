@@ -43,6 +43,7 @@ SECTIONS_MAX = 20
 SUMMARY_TARGET = 900          # выжимка в чате — сообщение под кнопкой: коротко, как пузырь
 SOURCE = 'данные сайта'
 AUTO_NOTE = 'Страницу собрал бот из текста ответа: модель не оформила отчёт сама.'
+SAVED_DATA_NOTE = 'Отчёт оформлен по данным, полученным до прерывания исследования.'
 WRITING_BRIEF = (
     'Подготовь для автора законченный аналитический отчёт по его вопросу и уточнениям. '
     'Пользовательские сообщения и подтверждённые результаты источников приложены. '
@@ -50,6 +51,8 @@ WRITING_BRIEF = (
     'Отдели факты и арифметику от гипотез и прогноза. Укажи пробелы в данных и их влияние. '
     'Если пользователь просит план, дай конкретные шаги и измеримые критерии. '
     'Оформи ответ по-русски в Markdown: заголовок, краткий вывод, разделы, источники и периоды. '
+    'Для сравнения подтверждённых чисел используй таблицу Markdown: категории или даты в первом '
+    'столбце, единица в заголовке числового столбца, по одному точному значению в ячейке. '
     'Этап сбора завершён. Ты пишешь только текст для страницы исследования.'
 )
 ANSWER_BRIEF = (
@@ -269,7 +272,7 @@ def build(answer: str, question: str = '', *, saved_data: bool = False) -> Dict[
         tail = sections[SECTIONS_MAX - 1:]
         merged = '\n\n'.join(f'**{s["heading"]}**\n{s["text"]}' for s in tail)
         sections = sections[:SECTIONS_MAX - 1] + [{'heading': tail[0]['heading'], 'text': _cut(merged, TEXT_MAX)}]
-    note = 'Отчёт оформлен по данным, полученным до прерывания исследования.' if saved_data else AUTO_NOTE
-    report_how = '\n\n'.join(filter(None, [how.strip(), note]))
-    return {'title': title, 'summary': summary, 'sections': sections, 'how': _cut(report_how, HOW_MAX),
+    note = SAVED_DATA_NOTE if saved_data else AUTO_NOTE
+    report_how = '\n\n'.join(filter(None, [_cut(how.strip(), HOW_MAX - len(note) - 2), note]))
+    return {'title': title, 'summary': summary, 'sections': sections, 'how': report_how,
             'source': SOURCE}

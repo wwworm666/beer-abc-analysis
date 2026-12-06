@@ -202,6 +202,16 @@ def test_report_with_chart_goes_as_cover_photo(setup):
     assert result['url'] == f'https://beerkultura.ru/tg/report/{result["report_id"]}' and result['cover'] is True
 
 
+def test_recovered_report_delivers_one_message_before_drawing_charts(setup, monkeypatch):
+    from kultura_bot.engine import report_text
+    raw = report_text.build('# Итог\n\nДва бара.\n\n## Расход\n| Бар | Расход, л |\n'
+                            '|---|---|\n| Север | 12 |\n| Юг | 18 |', saved_data=True)
+    monkeypatch.setattr(tg_send, '_render', lambda *_: pytest.fail('Доставка не должна ждать обложку'))
+    result = tg_send.send_report(raw, chat_id=CHAT, rich=False)
+    assert [kind for kind, _ in setup['tg'].calls] == ['message'] and not result['cover']
+    assert reports.view(reports.get(result['report_id']))['sections'][0]['chart']['series'][0]['data'] == [12, 18]
+
+
 def test_report_without_chart_is_a_message_and_group_buttons(setup):
     mp = setup['monkeypatch']
     plain = dict(REPORT, sections=[REPORT['sections'][1]])
