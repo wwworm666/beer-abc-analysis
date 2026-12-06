@@ -163,6 +163,8 @@ Beer ABC/XYZ Analysis (Flask + iiko + ЧЗ)
 
 ## Changelog (по версиям документации)
 
+- **2026-12-06** — графики из таблиц восстановленных отчётов в архиве и Telegram. [Страница Research](../docs/research-page.md)
+
 - **2026-11-09 (8):** **Лиговский и Варшавская — по 24 крана (было по 12)**: `TapsManager.BARS_CONFIG`, `venues_config.VENUES` (итог сети — сумма, 84), MCP (`TAP_COUNTS`, номера кранов), дашборд (`/api/venues` → `taps`) — [taps.md](../docs/taps.md) (бары, формулы активности, Changelog), [venues-plans.md](../docs/venues-plans.md), [content-plan.md](../docs/content-plan.md). Запись CHANGELOG 2026-11-09 (8).
 - **2026-11-09 (7):** **Журнал бота: владелец сайта видит вопросы всех** (первый действующий администратор, `core/auth_manager.owner_id`), остальные — только свои — [kultura-bot.md](../docs/kultura-bot.md), [research-page.md](../docs/research-page.md), раздел 7. Запись CHANGELOG 2026-11-09 (7).
 - **2026-11-09 (6):** **kultura.research — история у каждого своя, файлы, 13 вопросов**: журнал бота — каждому только свои записи, у бота нет журналов, отчёт беседы — только хозяину; файлы к вопросу (картинки, PDF, Excel, CSV, текст — `kultura_bot/web_files.py`); три случайных из 13 готовых вопросов — [research-page.md](../docs/research-page.md), разделы 7, 10, 12. Запись CHANGELOG 2026-11-09 (6).

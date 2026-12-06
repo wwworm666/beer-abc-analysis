@@ -328,6 +328,8 @@ def view(record: Dict[str, Any], *, shared: bool = False) -> Dict[str, Any]:
         'how_html': html(body['how']) if body['how'] else '',
         'source': body['source'],
     })
+    from kultura_bot.charts import recovered
+    recovered.add_to_view(body, out['sections'], CHARTS_MAX)
     return out
 
 
