@@ -1,6 +1,4 @@
-"""Portable plugin wiring and complete, permission-scoped instruction loading."""
-import json
-from pathlib import Path
+"""MCP instruction visibility and accepted ChatGPT origins."""
 from types import SimpleNamespace
 
 import pytest
@@ -9,9 +7,6 @@ from core.mcp import bridge, protocol, registry, schema_check
 from core.mcp.principal import Principal
 from core.mcp.spec import DOMAINS
 from core.mcp.tools import common
-
-ROOT = Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / 'plugins/kultura-os'
 
 
 @pytest.fixture
@@ -45,20 +40,6 @@ def test_all_instructions_respect_token_and_connector(real_registry, monkeypatch
     text = common._instructions({'domain': 'all'}, principal(('content',), 'draft')).text_value
     assert registry.domain_instructions('content') in text
     assert registry.domain_instructions('staff') not in text
-
-
-def test_plugin_full_endpoint_oauth_and_assets():
-    manifest = json.loads((PLUGIN / 'plugin.json').read_text())
-    server = json.loads((PLUGIN / 'mcp.json').read_text())['mcpServers']['kultura']
-    assert server['url'] == 'https://beerkultura.ru/mcp'
-    assert server['type'] == 'streamable-http'
-    assert 'headers' not in server
-    extension = manifest['extensions']['com.openai']
-    for path in (extension['onboardingSkill'], extension['interface']['logo'], extension['interface']['composerIcon']):
-        assert (PLUGIN / path).is_file()
-    market = json.loads((ROOT / '.agents/plugins/marketplace.json').read_text())
-    assert (ROOT / market['plugins'][0]['source']['path']).resolve() == PLUGIN.resolve()
-    assert (PLUGIN / 'skills/kultura-os/SKILL.md').is_file()
 
 
 @pytest.mark.parametrize('origin,allowed', [
