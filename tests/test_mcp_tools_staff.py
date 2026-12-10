@@ -71,6 +71,14 @@ READ_ONLY_POST = {
 # Маршруты, которые зовут тяжёлый view в процессе (core/salary_payload._call_view), а не
 # IikoAPI напрямую: тяжесть — у вызываемого view, его исходник проверяется вместе с ними.
 HEAVY_VIA_VIEW = {'staff_shift_plan_weekdays': 'bonus_calculate'}
+# Маршруты, которые ходят в iiko через общие помощники routes/employee.py (карточка
+# сотрудника и сравнение — один расчёт): исходник помощника проверяется вместе с view.
+HEAVY_VIA_HELPER = {
+    'staff_employee_analytics': ('_cards_data', '_analytics_olap', '_iiko_staff_and_shifts',
+                                 '_kpi_by_employee', '_kpi_employee_results'),
+    'staff_employee_compare': ('_cards_data', '_analytics_olap', '_iiko_staff_and_shifts',
+                               '_kpi_by_employee', '_kpi_employee_results'),
+}
 DESTRUCTIVE = {
     'staff_kpi_targets_save', 'staff_salary_handover_penalty', 'staff_salary_export_gsheet',
     'staff_salary_sync_gsheet', 'staff_schedule_employees_sync',
@@ -376,6 +384,11 @@ def test_heavy_matches_iiko_usage():
         if inner:
             assert '_call_view(' in src and inner in src, spec.name
             src += inspect.getsource(_app().view_functions['employee.' + inner])
+        for helper in HEAVY_VIA_HELPER.get(spec.name, ()):
+            import routes.employee as employee_routes
+            # вызов или передача в поток (executor.submit(_analytics_olap, ...))
+            assert helper + '(' in src or helper + ',' in src, spec.name
+            src += inspect.getsource(getattr(employee_routes, helper))
         hits = [m for m in HEAVY_MARKERS if m in src]
         if hits:
             assert spec.heavy, '%s ходит в iiko (%s), а heavy=False' % (spec.name, hits)

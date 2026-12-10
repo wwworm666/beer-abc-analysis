@@ -90,10 +90,12 @@ class EmployeePageTest(PageRender):
         for needle in ('id="analyze-btn"', 'id="compare-btn"', 'Анализировать</button>',
                        'Сравнить</button>', 'cdn.jsdelivr.net'):
             self.assertNotIn(needle, html)
-        self.assertIn('/static/libs/chart.umd.min.js', html, 'Chart.js — своя копия, не CDN')
+        # С 2026-12-10 графиков Chart.js на странице нет: доли и шкалы — полосы, как на /draft.
+        self.assertNotIn('chart.umd', html)
 
     def test_wiring(self):
-        src = _read('templates/employee.html')
+        # Логика страницы — в static/js/employee/employee.js (с 2026-12-10), шаблон тонкий.
+        src = _read('templates/employee.html') + _read('static/js/employee/employee.js')
         self.assertIn('/static/js/shared/strip_runner.js', src)
         self.assertIn('strip.onChange(', src)
         self.assertIn('strip.barInfo(s.bar)', src, 'бар в API — имя iiko из таблицы баров')

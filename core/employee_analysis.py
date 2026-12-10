@@ -2,7 +2,61 @@
 Модуль для детального анализа эффективности сотрудника
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, Iterable, List, Optional, Tuple
+
+
+def name_words(name) -> frozenset:
+    """Слова имени без регистра, лишних пробелов и разницы «ё»/«е»."""
+    return frozenset(str(name or '').lower().replace('ё', 'е').split())
+
+
+def match_name(name, candidates: Iterable) -> Tuple[Optional[str], Optional[str]]:
+    """Найти среди имён `candidates` того же человека, что `name`.
+
+    Единое правило для всех отчётов страницы «Сотрудник» (OLAP по AuthUser, список
+    сотрудников iiko, карты лояльности) — до 2026-12-10 сводный отчёт искал имя по
+    словам, а розлив, фасовка, кухня и отмены — только точным совпадением, и
+    «Петров Иван» вместо «Иван Петров» давал выручку без долей и топа.
+
+    Порядок:
+      1. точное совпадение;
+      2. те же слова в любом порядке («Иван Петров» = «Петров Иван»);
+      3. все слова `name` (не меньше двух) входят в имя-кандидат
+         («Иван Петров» -> «Петров Иван Сергеевич»).
+    На шагах 2-3 подходящее имя должно быть одно: двое похожих — это два разных
+    человека, и подставить любого значит показать чужие цифры.
+
+    Возвращает (имя-кандидат, как найдено): how — 'exact' | 'words' | 'subset';
+    (None, 'ambiguous') — похожих несколько; (None, None) — не найдено.
+    """
+    if not name:
+        return None, None
+    cands = [c for c in dict.fromkeys(candidates) if c]
+    if name in cands:
+        return name, 'exact'
+    words = name_words(name)
+    if not words:
+        return None, None
+    same = [c for c in cands if name_words(c) == words]
+    if len(same) == 1:
+        return same[0], 'words'
+    if len(same) > 1:
+        return None, 'ambiguous'
+    if len(words) >= 2:
+        wider = [c for c in cands if words < name_words(c)]
+        if len(wider) == 1:
+            return wider[0], 'subset'
+        if len(wider) > 1:
+            return None, 'ambiguous'
+    return None, None
+
+
+def lookup_by_name(mapping: Optional[dict], name, default=0):
+    """Значение словаря «имя -> число» для `name` по правилу match_name."""
+    if not mapping:
+        return default
+    key, _how = match_name(name, mapping.keys())
+    return mapping[key] if key is not None else default
 
 
 class EmployeeMetricsCalculator:
@@ -31,7 +85,8 @@ class EmployeeMetricsCalculator:
         total_hours_override: float = None,
         late_count_override: int = 0,
         loyalty_cards_count: int = 0,
-        total_revenue_override: float = None
+        total_revenue_override: float = None,
+        shift_revenue: float = None
     ) -> dict:
         """
         Рассчитать все метрики для сотрудника
@@ -49,25 +104,26 @@ class EmployeeMetricsCalculator:
             date_to: Дата окончания периода (YYYY-MM-DD)
             shifts_count_override: Количество смен из кассовых смен
             total_hours_override: Часы работы из кассовых смен
+            late_count_override: Опоздания — смены, открытые позже 14:30
+            shift_revenue: Выручка кассовых смен, которые открыл сотрудник
+                (для shift_plan_percent — так план считает «Расчёт ЗП»)
 
         Returns:
             dict с метриками
         """
         # Получаем агрегированные данные для сотрудника
         # aggregated_data теперь keyed по AuthUser ("Авторизовал") — формат может отличаться от employee_name
+        # Имя ищется одним правилом во всех отчётах (match_name): точно, те же слова
+        # в любом порядке, или все слова внутри более длинного имени — но только
+        # если похожее имя одно. Несколько похожих — предупреждение, а не чужие цифры.
+        warnings = []
+        ambiguous = False
         emp_aggregated = {}
         if aggregated_data:
-            # 1. Точное совпадение
-            if employee_name in aggregated_data:
-                emp_aggregated = aggregated_data[employee_name]
-            else:
-                # 2. Поиск по словам (Артемий Новаев ↔ Новаев Артемий)
-                emp_words = set(employee_name.lower().split())
-                for auth_name, data in aggregated_data.items():
-                    auth_words = set(auth_name.lower().split())
-                    if emp_words == auth_words or (len(emp_words) >= 2 and emp_words.issubset(auth_words)):
-                        emp_aggregated = data
-                        break
+            agg_name, how = match_name(employee_name, aggregated_data.keys())
+            if agg_name is not None:
+                emp_aggregated = aggregated_data[agg_name] or {}
+            ambiguous = ambiguous or how == 'ambiguous'
 
         # Количество чеков — уникальные заказы из OLAP
         total_checks = int(emp_aggregated.get('UniqOrderId.OrdersCount', 0) or 0)
@@ -85,9 +141,11 @@ class EmployeeMetricsCalculator:
         # Фильтруем записи по сотруднику для расчёта по категориям.
         # kitchen_data содержит всё кроме напитков (OLAP ExcludeValues);
         # кухня = строго группа «ЕДА», остальное (НАБОРЫ, Чай/Кофе, Газ и Пэт) — «Прочее»
-        draft_records = self._filter_by_employee(draft_data, employee_name)
-        bottles_records = self._filter_by_employee(bottles_data, employee_name)
-        non_drink_records = self._filter_by_employee(kitchen_data, employee_name)
+        draft_records, how_d = self._records_of(draft_data, employee_name)
+        bottles_records, how_b = self._records_of(bottles_data, employee_name)
+        non_drink_records, how_k = self._records_of(kitchen_data, employee_name)
+        cancelled_records, how_c = self._records_of(cancelled_data, employee_name)
+        ambiguous = ambiguous or 'ambiguous' in (how_d, how_b, how_k, how_c)
         kitchen_records = [r for r in non_drink_records if r.get('DishGroup.TopParent', '') == 'ЕДА']
         other_records = [r for r in non_drink_records if r.get('DishGroup.TopParent', '') != 'ЕДА']
 
@@ -147,15 +205,21 @@ class EmployeeMetricsCalculator:
         discount_percent = (discount_sum / gross_revenue * 100) if gross_revenue > 0 else 0
 
         # 9. Отмены/возвраты - количество удалённых чеков (напрямую из cancelled_data)
-        cancelled_count = 0
-        if cancelled_data and cancelled_data.get('data'):
-            for record in cancelled_data['data']:
-                if record.get('WaiterName') == employee_name:
-                    cancelled_count = int(record.get('OrderNum', 0) or 0)
-                    break
+        cancelled_count = int(self._sum_field(cancelled_records, 'OrderNum'))
 
-        # 10. План/факт выручки в процентах
+        # 10. План/факт выручки в процентах. Две разные доли, обе от одного плана —
+        # суммы дневных планов бара в дни смен сотрудника (core/employee_plans):
+        #   plan_fact_percent  — ЛИЧНЫЕ продажи (OLAP по «Авторизовал») / план:
+        #                        вклад человека, в смену вдвоём каждый даст меньше 100%;
+        #   shift_plan_percent — выручка кассовых смен, которые он открыл / план:
+        #                        выполнение плана сменой — так считает «Расчёт ЗП».
         plan_fact_percent = (total_revenue / plan_revenue * 100) if plan_revenue > 0 else 0
+        shift_plan_percent = ((shift_revenue or 0) / plan_revenue * 100) if plan_revenue > 0 else 0
+
+        if ambiguous:
+            warnings.append(
+                f'В отчётах iiko несколько похожих имён на «{employee_name}»: продажи не '
+                'сопоставлены, чтобы не показать чужие. Выберите имя из списка.')
 
         return {
             'employee_name': employee_name,
@@ -194,22 +258,40 @@ class EmployeeMetricsCalculator:
             # Отмены - количество удалённых чеков
             'cancelled_count': cancelled_count,
 
-            # План/факт
+            # План/факт: план — дневные планы бара в дни смен; личные продажи и
+            # выручка кассовых смен — две разные доли (см. п. 10 выше)
             'plan_revenue': round(plan_revenue, 2),
             'plan_fact_percent': round(plan_fact_percent, 1),
+            'shift_revenue': round(shift_revenue or 0, 2),
+            'shift_plan_percent': round(shift_plan_percent, 1),
 
-            # Опоздания (смены открытые позже 14:35)
+            # Опоздания (смены, открытые позже 14:30 — core/iiko_api)
             'late_count': late_count_override,
 
             # Новые карты лояльности
-            'loyalty_cards_count': loyalty_cards_count
+            'loyalty_cards_count': loyalty_cards_count,
+
+            # Что не удалось сопоставить — показывается на странице, а не молча нулём
+            'warnings': warnings,
         }
 
-    def _filter_by_employee(self, data: Optional[dict], employee_name: str) -> List[dict]:
-        """Фильтрация записей по имени сотрудника"""
+    def _records_of(self, data: Optional[dict], employee_name: str) -> Tuple[List[dict], Optional[str]]:
+        """Строки OLAP-отчёта сотрудника и как найдено имя (match_name).
+
+        Имя в строках — WaiterName (это «Авторизовал», core/olap_reports
+        ._alias_auth_to_waiter). Имя ищется тем же правилом, что в сводном отчёте.
+        """
         if not data or not data.get('data'):
-            return []
-        return [r for r in data['data'] if r.get('WaiterName') == employee_name]
+            return [], None
+        rows = data['data']
+        name, how = match_name(employee_name, (r.get('WaiterName') for r in rows))
+        if name is None:
+            return [], how
+        return [r for r in rows if r.get('WaiterName') == name], how
+
+    def _filter_by_employee(self, data: Optional[dict], employee_name: str) -> List[dict]:
+        """Записи сотрудника (см. _records_of)."""
+        return self._records_of(data, employee_name)[0]
 
     def _sum_revenue(self, records: List[dict]) -> float:
         """

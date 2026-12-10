@@ -261,10 +261,12 @@ def build_payload_for_month(app, month: str) -> dict:
         for r in (h or {}).get('roles') or []:
             hours_by_role[r['role_name']] = r.get('hours')
             pay_by_role[r['role_name']] = r.get('pay')
-        # «Количество смен» = дневные смены графика (база такси); фоллбэк —
-        # кассовые смены iiko, если сотрудника нет в графике
-        shifts_count = (h or {}).get('day_shifts') or 0 if h \
-            else ((b or {}).get('shifts_count') or 0)
+        # «Количество смен» = дневные смены графика — база такси. Человека нет в
+        # графике — 0, как такси на странице ЗП и в /me. До 2026-12-10 здесь
+        # был фоллбэк на кассовые смены iiko: лист умножал их на 700 и включал
+        # в ИТОГО, и итог такого человека в файле был больше, чем на сайте
+        # (а кассовые смены — ещё и вечерние, за которые такси не платится).
+        shifts_count = (h.get('day_shifts') or 0) if h else 0
         koef = (k or {}).get('koef') or 0
         kpis = (k or {}).get('kpis') or {}
         kpi_premiums = [((kpis.get(key) or {}).get('intermediate_premium') or 0) * koef

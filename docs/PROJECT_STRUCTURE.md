@@ -113,7 +113,7 @@ beer-abc-analysis/
 ### Сотрудники, ЗП и планы (11)
 | Файл | Что делает |
 |---|---|
-| `employee_analysis.py` | Метрики по AuthUser, word-set matching имён |
+| `employee_analysis.py` | Метрики по AuthUser; `match_name` — одно правило имён во всех отчётах |
 | `employee_plans.py` | KPI-каталог, **BAR_NAME_MAPPING** (cashshifts vs OLAP) |
 | `kpi_calculator.py` | KPI бонусы |
 | `plans_manager.py` | CRUD планов + **portalocker** cross-worker; `PLAN_DEFAULTS` (cardChecksShare 70%), `fill_missing_defaults`, `BUDGET_METRICS`/`plan_score`; `PeriodCommentsStore` — комментарии к периодам дашборда отдельно от планов (`period_comments.json`, с 2026-09-28) |
@@ -335,7 +335,7 @@ static/
 │   ├── kitchen/         # kitchen.js — «Кухня — ABC/XYZ и потери», клон packaging.js
 │   ├── explorer/        # конструктор OLAP: page.js (поля, зоны, фильтры, сохранение), grid.js (сводная), cube.js (3D-куб — схема раскладки)
 │   ├── shared/          # общие блоки страниц: kpi_breakdown.js, abc_view.js (вкладки /draft, /packaging, /kitchen и связка с полосой «Бар и период»)
-│   ├── employee/
+│   ├── employee/        # employee.js — «Дашборд сотрудника» (/employee): вкладки, карточки, сравнение, скидки по чекам
 │   ├── guests/          # «Маркетинг»; views-guest.js подставляет ?q= в поиск гостя
 │   ├── guest_hub/       # раздел «Гости»: common.js (window.GH, полоса), content_plan.js, reviews.js
 │   ├── admin_mcp.js     # страница «Доступ агентов» (/admin/mcp)
@@ -346,8 +346,9 @@ static/
 │   └── stocks/
 ├── draft/               # draft.css — оформление /draft по макету (токены --dr-*)
 ├── packaging/           # packaging.css — оформление /packaging как /draft (токены --pk-*)
+├── employee/            # employee.css — оформление /employee как /draft (токены --em-*)
 ├── explorer/            # explorer.css — конструктор отчётов (токены --ex-*, тёмная тема)
-├── shared/              # kpi_breakdown.css, abc_view.css (цвета — токены страницы)
+├── shared/              # kpi_breakdown.css, abc_view.css (цвета — токены страницы; /draft, /packaging, /employee)
 ├── me/                  # me.css — оформление /me по макету (токены --me-*)
 ├── guest_hub/           # hub.css (токены --gh-* на .gh-scope, тёмная тема), content_plan.css, reviews.css
 ├── admin_mcp.css        # стили страницы «Доступ агентов» (только токены цвета)

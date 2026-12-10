@@ -56,6 +56,14 @@
         /* Error */
         .error { background: var(--danger); color: white; padding: 16px 20px; border-radius: 12px; margin-bottom: 20px; display: none; font-weight: 500; font-size: 1rem; }
         .error.active { display: block; }
+        /* Предупреждение: расчёт показан, но неполный (например, нет целей KPI месяца) */
+        .notice { display: none; border: 1px solid var(--warning); color: var(--warning); padding: 12px 16px; border-radius: 12px; margin-bottom: 16px; font-size: 0.9rem; }
+        .notice.active { display: block; }
+        /* «Как считается» у сводки — свёрнуто по умолчанию (CLAUDE.md, решение владельца 2026-09-27) */
+        .calc-help { margin: -8px 0 20px; font-size: 0.85rem; color: var(--text-secondary); }
+        .calc-help summary { cursor: pointer; color: var(--text-tertiary); width: max-content; }
+        .calc-help summary:hover { color: var(--text-secondary); }
+        .calc-help .formula-card { margin: 8px 0 0; }
 
         /* Summary cards */
         .summary-row {
@@ -302,7 +310,7 @@
         .dish-option.is-empty { cursor: default; color: var(--text-tertiary); }
         .dish-option.is-empty:hover { background: none; color: var(--text-tertiary); }
 
-        /* ====== Сворачиваемые секции (KPI-цели, ставки, описание расчёта) ====== */
+        /* ====== Сворачиваемые секции (KPI-цели, ставки) ====== */
         /* Единый вертикальный ритм: секции идут друг за другом с одинаковым
            зазором, последняя отделена от результатов */
         /* Настройки под расчётом: отступ от карточек сотрудников. */
@@ -497,16 +505,35 @@
         </div>
 
         <!-- Results -->
+        <div class="notice" id="kpi-notice" role="status"></div>
+
         <div class="results" id="results">
             <!-- Summary -->
             <div class="summary-row" id="summary"></div>
+
+            {#- Пояснение — у сводки, которую объясняет, и свёрнуто по умолчанию (CLAUDE.md,
+                «Пояснения расчётов — свёрнуты»): на экране числа, формулы — в один клик. -#}
+            <details class="calc-help">
+                <summary>Как считается</summary>
+                <div class="formula-card">
+                    <strong>Итого:</strong> <code>премия за план + за передачу смены − штраф за опоздания + KPI-премия + оплата часов + такси</code>. Штраф вычитается из всей суммы, а не только из премии за план; отпуск, доп доход, вычеты и «мосты» бухгалтер вносит в Excel<br>
+                    <strong>Премия за план:</strong> за каждую смену, где выручка выше плана ТТ, <code>1 000 + перевыполнение x 5%</code>; выручка ровно в план — премии нет<br>
+                    <strong>За передачу смены:</strong> <code>500 x дни смен</code> — премия за день не платится, если не сдана касса (наличные в сейфе; правило с 11.07.2026, дни до неё оплачиваются как раньше) либо если на день проставлен ручной штраф. Две кассовые смены в одном дне = одна премия, за первую открытую<br>
+                    <strong>Штраф за опоздания:</strong> 1-е <code>250</code>, 2-е <code>500</code>, 3-е <code>750</code> и т.д.<br>
+                    <strong>KPI-премия:</strong> <code>множитель x Коэффициент x (Фонд / кол-во KPI)</code>, где Коэффициент = <span title="Учитываются только смены на точках, где для месяца заданы KPI-цели">смены с целями</span> / норму смен. У штучных показателей (карты, чеки, выручка, отмены, опоздания, часы) с августа 2026 цель зависит от смен: задаётся за норму смен и пересчитывается на смены сотрудника — <code>цель x смены / норму</code> (цель 30 при норме 15: 5 смен = 10, 25 смен = 50); цель 0 / мин 0 = показатель на точке не задан. Нет целей на месяц — KPI-премия 0<br>
+                    <strong>Оплата часов:</strong> сумма по сменам — <code>часы из графика x ставка роли</code> (часы = факт из графика смен; ставки ролей — в разделе «Ставки за час по ролям» ниже)<br>
+                    <strong>Такси:</strong> <code>700 x полноценная дневная смена</code> из графика (вечер и «второй бармен» не считаются; нет в графике — такси нет); зачёт официальной оплаты и «мосты» — в Excel-таблице у бухгалтера<br>
+                    <strong>Штраф кассы (ручной):</strong> кнопка «штраф» в таблице смен сотрудника снимает премию за передачу смены (<code>-500</code>) за конкретный день — если сумма кассы указана неверно или забыты траты; с днями «нет кассы» не задваивается
+                </div>
+            </details>
 
             <!-- Employee cards -->
             <div class="emp-cards" id="emp-cards"></div>
         </div>
 
-        {#- Настройки и справка — под расчётом (владелец 2026-11-01: «кнопки КПИ и т. д. вниз
-            перенести»): сначала результат месяца, ниже — цели KPI, ставки ролей и описание. -#}
+        {#- Настройки — под расчётом (владелец 2026-11-01: «кнопки КПИ и т. д. вниз
+            перенести»): сначала результат месяца, ниже — цели KPI и ставки ролей. Описание
+            расчёта — «Как считается» у сводки (с 2026-12-10). -#}
         <div class="salary-settings">
             <!-- KPI Targets editor (доступно без расчёта) -->
             <div class="targets-section">
@@ -584,21 +611,6 @@
                 </div>
             </div>
 
-            <!-- Описание расчёта — статичная справка, доступна и без расчёта -->
-            <div class="targets-section">
-                <button class="targets-toggle-btn" onclick="toggleFormula()">Описание расчёта</button>
-                <div class="targets-content" id="formula-content">
-                    <div class="formula-card">
-                        <strong>Премия за план:</strong> за каждую смену где выручка >= плана ТТ <code>1 000 + перевыполнение x 5%</code><br>
-                        <strong>За передачу смены:</strong> <code>500 x дни смен</code> — премия за день не платится, если не сдана касса (наличные в сейфе; правило с 11.07.2026, дни до неё оплачиваются как раньше) либо если на день проставлен ручной штраф. Две кассовые смены в одном дне = одна премия, за первую открытую<br>
-                        <strong>Штраф за опоздания:</strong> 1-е <code>250</code>, 2-е <code>500</code>, 3-е <code>750</code> и т.д.<br>
-                        <strong>KPI-премия:</strong> <code>множитель x Коэффициент x (Фонд / кол-во KPI)</code>, где Коэффициент = <span title="Учитываются только смены на точках, где для месяца заданы KPI-цели">смены с целями</span> / норму смен. У штучных показателей (карты, чеки, выручка, отмены, опоздания, часы) с августа 2026 цель зависит от смен: задаётся за норму смен и пересчитывается на смены сотрудника — <code>цель x смены / норму</code> (цель 30 при норме 15: 5 смен = 10, 25 смен = 50); цель 0 / мин 0 = показатель на точке не задан<br>
-                        <strong>Оплата часов:</strong> сумма по сменам — <code>часы из графика x ставка роли</code> (часы = факт из графика смен; ставки ролей настраиваются выше)<br>
-                        <strong>Такси:</strong> <code>700 x полноценная дневная смена</code> из графика (вечер и «второй бармен» не считаются); зачёт официальной оплаты и «мосты» — в Excel-таблице у бухгалтера<br>
-                        <strong>Штраф кассы (ручной):</strong> кнопка «штраф» в таблице смен сотрудника снимает премию за передачу смены (<code>-500</code>) за конкретный день — если сумма кассы указана неверно или забыты траты; с днями «нет кассы» не задваивается
-                    </div>
-                </div>
-            </div>
         </div>
     </div>
 
@@ -761,7 +773,7 @@
                 ]);
 
                 const bData = await readJson(bonusRes);
-                const kData = await readJson(kpiRes);
+                let kData = await readJson(kpiRes);
                 const hData = await readJson(hoursRes);
 
                 if (bonusRes.status === 404) {
@@ -771,14 +783,25 @@
                     throw empty;
                 }
                 if (!bonusRes.ok) throw new Error(bData.error || 'Ошибка bonus API');
-                if (!kpiRes.ok) throw new Error(kData.error || 'Ошибка KPI API');
+                // Целей KPI на месяц нет — это не сбой расчёта: зарплата считается
+                // с KPI = 0 и предупреждением, как ночная выгрузка (salary_payload)
+                // и кабинет /me. Раньше страница из-за этого не показывала ничего.
+                // Другой 404 KPI (iiko не вернул смен) — по-прежнему ошибка.
+                let kpiMissing = false;
+                if (kpiRes.status === 404 && kData.reason === 'no_targets') {
+                    kpiMissing = true;
+                    kData = { employees: [] };
+                } else if (!kpiRes.ok) {
+                    throw new Error(kData.error || 'Ошибка KPI API');
+                }
                 if (!hoursRes.ok) throw new Error(hData.error || 'Ошибка часов из графика');
-                return { m, bData, kData, hData };
+                return { m, bData, kData, hData, kpiMissing };
             },
             onStart: () => {
                 const m = pageMonth();
                 hideError();
                 hideEmpty();
+                hideKpiNotice();
                 setExportEnabled(false);
                 document.getElementById('results').classList.remove('active');
                 document.getElementById('loading-title').textContent = 'Считаю зарплату за ' + m.phrase + '…';
@@ -793,6 +816,8 @@
                 periodTo = r.m.to;
 
                 mergeAndRender();
+                if (r.kpiMissing) showKpiNotice('Нет KPI-целей за ' + r.m.phrase
+                    + ': KPI-премия в расчёте — 0. Цели задаются ниже, в «Настройка KPI-целей».');
                 setExportEnabled(true);
             },
             onError: (error) => {
@@ -829,6 +854,14 @@
             el.classList.add('active');
         }
         function hideEmpty() { document.getElementById('empty-message').classList.remove('active'); }
+
+        // Предупреждение над расчётом (не ошибка): расчёт показан, но в нём чего-то нет
+        function showKpiNotice(text) {
+            const el = document.getElementById('kpi-notice');
+            el.textContent = text;
+            el.classList.add('active');
+        }
+        function hideKpiNotice() { document.getElementById('kpi-notice').classList.remove('active'); }
 
         // Лист выгрузки на телефоне (как у дашборда): пункт нажимает кнопку компьютера.
         function initExportMenu() {
@@ -1181,7 +1214,7 @@
                 // сумму, которой в расчёте нет, и это вскрылось бы только после F5.
                 if (data.changed === false) {
                     showError('Штраф не изменился — данные на странице устарели. '
-                        + 'Нажмите «Рассчитать» ещё раз.');
+                        + 'Обновите страницу: расчёт пересчитается.');
                     return;
                 }
 
@@ -1268,10 +1301,11 @@
                     payByRole[r.role_name] = r.pay;
                 });
                 // «Количество смен» в эталонной таблице = полноценные ДНЕВНЫЕ
-                // смены (такси в файле = смены x тариф, как на странице);
-                // фоллбэк для сотрудника без графика — кассовые смены iiko
-                const shiftsCount = h ? (h.day_shifts || 0)
-                    : (emp.bonus ? emp.bonus.shifts_count : 0);
+                // смены графика (такси в файле = смены x тариф). Ровно emp.dayShifts —
+                // то, из чего страница считает такси: человека нет в графике — 0.
+                // Фоллбэк на кассовые смены iiko давал в файле такси, которого
+                // нет на странице (до 2026-12-10; зеркало — core/salary_payload.py)
+                const shiftsCount = emp.dayShifts || 0;
                 const k = emp.kpi;
                 const kpiPremiums = kpiKeys.map(key => {
                     const kpi = k && k.kpis && k.kpis[key];
@@ -1627,9 +1661,6 @@
             content.classList.toggle('active');
         }
 
-        function toggleFormula() {
-            document.getElementById('formula-content').classList.toggle('active');
-        }
 
         async function loadTargets() {
             try {
