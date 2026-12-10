@@ -4,7 +4,8 @@ from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from core.olap_reports import OlapReports
 from core.iiko_api import IikoAPI
-from core.employee_analysis import EmployeeMetricsCalculator, get_employees_from_waiter_data
+from core.employee_analysis import (EmployeeMetricsCalculator, get_employees_from_waiter_data,
+                                   lookup_by_name, match_name)
 from core.employee_plans import get_employee_plan_by_shifts
 from core.daily_plans_generator import get_daily_plan_for_date, regenerate_daily_plans
 from core.kpi_calculator import (KpiCalculator, KpiTargetsReader, clear_kpi_cache,
@@ -113,164 +114,227 @@ def get_employees_list():
         return jsonify({'error': str(e)}), 500
 
 
+# Отчёты iiko, которые нужны карточке сотрудника, и что без каждого не посчитать —
+# для предупреждения на странице вместо молчаливого нуля.
+_ANALYTICS_REPORTS = {
+    'aggregated': 'выручка, чеки, средний чек и скидки',
+    'draft': 'розлив и топ позиций',
+    'bottles': 'фасовка',
+    'kitchen': 'кухня и прочее',
+    'cancelled': 'отмены',
+    'loyalty_cards': 'новые карты',
+}
+
+
+def _analytics_olap(date_from, olap_date_to, bar_name):
+    """Шесть OLAP-отчётов карточки сотрудника параллельно — общие для всех людей.
+
+    Возвращает (отчёты, предупреждения). Отчёт, который не ответил, — None, и о нём
+    предупреждение: «Отчёт iiko не ответил: фасовка — показано нулём». None, если
+    к iiko не подключиться вовсе.
+    """
+    olap = OlapReports()
+    if not olap.connect():
+        return None, []
+    try:
+        calls = {
+            'aggregated': olap.get_employee_aggregated_metrics,
+            'draft': olap.get_draft_sales_by_waiter_report,
+            'bottles': olap.get_bottles_sales_by_waiter_report,
+            'kitchen': olap.get_kitchen_sales_by_waiter_report,
+            'cancelled': olap.get_cancelled_orders_by_waiter,
+            'loyalty_cards': olap.get_new_loyalty_cards_by_waiter,
+        }
+        results = {}
+        with ThreadPoolExecutor(max_workers=len(calls)) as executor:
+            futures = {executor.submit(fn, date_from, olap_date_to, bar_name): key
+                       for key, fn in calls.items()}
+            for future in as_completed(futures):
+                key = futures[future]
+                try:
+                    results[key] = future.result()
+                except Exception as e:
+                    print(f"   [ERROR] OLAP {key}: {e}")
+                    results[key] = None
+    finally:
+        olap.disconnect()
+    failed = [_ANALYTICS_REPORTS[k] for k in _ANALYTICS_REPORTS if results.get(k) is None]
+    warnings = []
+    if failed:
+        warnings.append('Отчёт iiko не ответил: ' + ', '.join(failed) + ' — показано нулём.')
+    return results, warnings
+
+
+def _iiko_staff_and_shifts(date_from, date_to):
+    """Список сотрудников iiko (кэш EMPLOYEES_CACHE) и кассовые смены всех за период.
+
+    Возвращает (employees_list, metrics_by_id, ok); ok=False — к iiko не подключиться.
+    """
+    iiko = IikoAPI()
+    if not iiko.authenticate():
+        print("   [ERROR] Failed to authenticate to iiko")
+        return [], {}, False
+    try:
+        now = time.time()
+        if EMPLOYEES_CACHE['data'] and (now - EMPLOYEES_CACHE['timestamp']) < EMPLOYEES_CACHE_TTL:
+            employees_list = EMPLOYEES_CACHE['data']
+        else:
+            employees_list = iiko.get_employees()
+            if employees_list:
+                EMPLOYEES_CACHE['data'] = employees_list
+                EMPLOYEES_CACHE['timestamp'] = now
+        metrics_by_id = iiko.get_employee_metrics_from_shifts(date_from, date_to) or {}
+        print(f"   [SHIFTS] {len(employees_list or [])} employees, shifts for {len(metrics_by_id)}")
+        return employees_list or [], metrics_by_id, True
+    finally:
+        iiko.logout()
+
+
+def _find_employee_id(employees_list, employee_name, metrics_by_id=None):
+    """id сотрудника iiko по имени из отчётов: (id или None, причина или None).
+
+    Имя — по правилу match_name (core/employee_analysis): точно, те же слова в любом
+    порядке, все слова внутри более длинного имени; похожих несколько — 'ambiguous'.
+    У одного имени может быть несколько карточек iiko (уволен и принят снова): берём
+    ту, у которой есть кассовые смены за период; таких несколько — 'ambiguous'.
+    Причины: 'no_list' (iiko не отдал список), 'not_found', 'ambiguous'.
+    """
+    if not employees_list:
+        return None, 'no_list'
+    match, how = match_name(employee_name, (e.get('name') for e in employees_list))
+    if match is None:
+        return None, ('ambiguous' if how == 'ambiguous' else 'not_found')
+    ids = [e.get('id') for e in employees_list if e.get('name') == match and e.get('id')]
+    with_shifts = [i for i in ids if i in (metrics_by_id or {})]
+    if len(with_shifts) > 1:
+        return None, 'ambiguous'
+    if with_shifts:
+        return with_shifts[0], None
+    return (ids[0], None) if ids else (None, 'not_found')
+
+
+def _shifts_for_bar(emp_metrics, venue):
+    """Смены сотрудника из кассовых смен iiko — при выбранном баре только на нём.
+
+    `venue` — ключ точки (_canon_venue) или None для всей сети. До 2026-12-10 смены,
+    часы, опоздания и план брались по всей сети, а выручка — по бару: «выручка в час»
+    и «% плана» на одном баре делились на смены всех баров.
+    Смены — кассовые смены, которые сотрудник открыл (responsibleUserId).
+    """
+    m = emp_metrics or {}
+    if not venue:
+        return {
+            'shifts_count': m.get('shifts_count', 0) or 0,
+            'total_hours': float(m.get('total_hours', 0.0) or 0.0),
+            'late_count': m.get('late_count', 0) or 0,
+            'shift_locations': dict(m.get('shift_locations') or {}),
+            'shift_revenue': float(m.get('total_revenue', 0.0) or 0.0),
+            'other_bar_shifts': 0,
+        }
+    every = m.get('shifts') or []
+    own = [sh for sh in every if _canon_venue(sh.get('location') or '') == venue]
+    return {
+        'shifts_count': len(own),
+        'total_hours': sum(float(sh.get('hours') or 0) for sh in own),
+        'late_count': sum(1 for sh in own if sh.get('is_late')),
+        'shift_locations': {sh['date']: sh.get('location') for sh in own if sh.get('date')},
+        'shift_revenue': sum(float(sh.get('revenue') or 0) for sh in own),
+        'other_bar_shifts': len(every) - len(own),
+    }
+
+
+_ID_PROBLEMS = {
+    'no_list': 'Список сотрудников iiko не загрузился',
+    'not_found': 'Сотрудника «{name}» нет в списке сотрудников iiko',
+    'ambiguous': 'В iiko несколько сотрудников с похожим на «{name}» именем',
+}
+
+
+def _employee_card(name, olap, staff, bar_name, date_from, date_to):
+    """Метрики одного сотрудника — общий расчёт /api/employee-analytics и -compare.
+
+    olap — отчёты _analytics_olap; staff — (employees_list, metrics_by_id, ok) из
+    _iiko_staff_and_shifts. Выручка, доли, чеки, скидки — OLAP по бару; смены, часы,
+    опоздания, план и выручка смен — кассовые смены этого же бара (_shifts_for_bar).
+    Сверху к метрикам калькулятора: bar, employee_found, other_bar_shifts и
+    warnings — что не удалось посчитать, человеческим текстом.
+    """
+    employees_list, metrics_by_id, iiko_ok = staff
+    warnings = []
+    employee_id, problem = _find_employee_id(employees_list if iiko_ok else [], name, metrics_by_id)
+    if problem:
+        warnings.append(_ID_PROBLEMS[problem].format(name=name)
+                        + ': смены, часы, опоздания и план не посчитаны.')
+    venue = _canon_venue(bar_name) if bar_name else None
+    shifts = _shifts_for_bar(metrics_by_id.get(employee_id) if employee_id else None, venue)
+    plan_revenue = get_employee_plan_by_shifts(shifts['shift_locations'])
+
+    metrics = EmployeeMetricsCalculator().calculate(
+        employee_name=name,
+        aggregated_data=olap.get('aggregated'),
+        draft_data=olap.get('draft'),
+        bottles_data=olap.get('bottles'),
+        kitchen_data=olap.get('kitchen'),
+        cancelled_data=olap.get('cancelled'),
+        plan_revenue=plan_revenue,
+        date_from=date_from,
+        date_to=date_to,
+        shifts_count_override=shifts['shifts_count'],
+        total_hours_override=shifts['total_hours'],
+        late_count_override=shifts['late_count'],
+        loyalty_cards_count=lookup_by_name(olap.get('loyalty_cards'), name, 0),
+        total_revenue_override=None,  # выручка — OLAP, как на дашборде
+        shift_revenue=shifts['shift_revenue'],
+    )
+    metrics['bar'] = bar_name
+    metrics['employee_found'] = employee_id is not None
+    metrics['other_bar_shifts'] = shifts['other_bar_shifts']
+    metrics['warnings'] = warnings + metrics.get('warnings', [])
+    return metrics
+
+
+def _analytics_period(data):
+    """(date_from, date_to, olap_date_to) из тела запроса; OLAP-конец — исключающий.
+
+    +1 день: бар работает до 2-4 ночи, чеки после полуночи — на следующую дату.
+    """
+    date_from = data.get('date_from')
+    date_to = data.get('date_to')
+    olap_date_to = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
+    return date_from, date_to, olap_date_to
+
+
 @employee_bp.route('/api/employee-analytics', methods=['POST'])
 def employee_analytics():
-    """API endpoint для детальной аналитики по одному сотруднику"""
+    """Карточка одного сотрудника за бар и период (страница «Сотрудник», /employee).
+
+    Тело: employee_name, date_from, date_to (включительно), bar (необязательно: имя
+    iiko или ключ заведения; без него — вся сеть). Выручка, доли категорий, чеки,
+    скидки, наценка, отмены, новые карты — OLAP по «Авторизовал» на этом баре; смены,
+    часы, опоздания (открыл смену позже 14:30), план и выручка смен — кассовые смены
+    iiko, которые сотрудник открыл на этом же баре. Что не посчиталось — в warnings.
+    """
     try:
-        data = request.json
+        data = request.json or {}
         employee_name = data.get('employee_name')
         bar_name = _iiko_bar(data.get('bar'))  # None для всех баров; ключ заведения — синоним
-        date_from = data.get('date_from')
-        date_to = data.get('date_to')
 
-        if not employee_name or not date_from or not date_to:
+        if not employee_name or not data.get('date_from') or not data.get('date_to'):
             return jsonify({'error': 'Требуются параметры: employee_name, date_from, date_to'}), 400
         err = _period_error(data)
         if err:
             return jsonify({'error': err}), 400
+        date_from, date_to, olap_date_to = _analytics_period(data)
 
-        print(f"\n[EMPLOYEE] Analiz sotrudnika: {employee_name}")
-        print(f"   Bar: {bar_name if bar_name else 'VSE'}")
-        print(f"   Period: {date_from} - {date_to}")
+        print(f"\n[EMPLOYEE] {employee_name} | bar: {bar_name or 'VSE'} | {date_from} - {date_to}")
 
-        # OLAP трактует to-дату как exclusive → добавляем +1 день чтобы включить весь последний день
-        # (бар работает до 2-4 ночи, чеки после полуночи попадают на следующий календарный день)
-        olap_date_to = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
-
-        # 1. Получаем данные через OLAP (ПАРАЛЛЕЛЬНО для скорости)
-        olap = OlapReports()
-        if not olap.connect():
+        olap, olap_warnings = _analytics_olap(date_from, olap_date_to, bar_name)
+        if olap is None:
             return jsonify({'error': 'Не удалось подключиться к iiko API'}), 500
+        staff = _iiko_staff_and_shifts(date_from, date_to)
 
-        try:
-            # Запускаем все OLAP запросы параллельно
-            with ThreadPoolExecutor(max_workers=6) as executor:
-                futures = {
-                    executor.submit(olap.get_employee_aggregated_metrics, date_from, olap_date_to, bar_name): 'aggregated',
-                    executor.submit(olap.get_draft_sales_by_waiter_report, date_from, olap_date_to, bar_name): 'draft',
-                    executor.submit(olap.get_bottles_sales_by_waiter_report, date_from, olap_date_to, bar_name): 'bottles',
-                    executor.submit(olap.get_kitchen_sales_by_waiter_report, date_from, olap_date_to, bar_name): 'kitchen',
-                    executor.submit(olap.get_cancelled_orders_by_waiter, date_from, olap_date_to, bar_name): 'cancelled',
-                    executor.submit(olap.get_new_loyalty_cards_by_waiter, date_from, olap_date_to, bar_name): 'loyalty_cards',
-                }
-
-                results = {}
-                for future in as_completed(futures):
-                    key = futures[future]
-                    try:
-                        results[key] = future.result()
-                    except Exception as e:
-                        print(f"   [ERROR] OLAP {key}: {e}")
-                        results[key] = None
-
-            aggregated_data = results.get('aggregated')
-            draft_data = results.get('draft')
-            bottles_data = results.get('bottles')
-            kitchen_data = results.get('kitchen')
-            cancelled_data = results.get('cancelled')
-            loyalty_cards_data = results.get('loyalty_cards', {})
-        finally:
-            olap.disconnect()
-
-        # 2. Данные из кассовых смен (сотрудник, локация, выручка, часы - всё из одного API)
-        shifts_count = 0
-        shift_locations = {}
-        shifts_revenue = 0.0
-        total_hours = 0.0
-        late_count = 0
-        try:
-            # Проверяем кэш сотрудников
-            now = time.time()
-            if EMPLOYEES_CACHE['data'] and (now - EMPLOYEES_CACHE['timestamp']) < EMPLOYEES_CACHE_TTL:
-                employees_list = EMPLOYEES_CACHE['data']
-                print(f"   [CACHE] Using cached employees list ({len(employees_list)} employees)")
-            else:
-                # Загружаем свежий список
-                iiko_emp = IikoAPI()
-                if iiko_emp.authenticate():
-                    try:
-                        employees_list = iiko_emp.get_employees()
-                        EMPLOYEES_CACHE['data'] = employees_list
-                        EMPLOYEES_CACHE['timestamp'] = now
-                        print(f"   [CACHE] Loaded fresh employees list ({len(employees_list)} employees)")
-                    finally:
-                        iiko_emp.logout()
-                else:
-                    employees_list = []
-
-            # Ищем ID сотрудника (с нормализацией имени)
-            def normalize_name(name):
-                if not name:
-                    return set()
-                return set(name.lower().strip().split())
-
-            employee_id = None
-            employee_name_normalized = normalize_name(employee_name)
-            for emp in employees_list:
-                iiko_name = emp.get('name')
-                if not iiko_name:
-                    continue
-                # Сначала точное совпадение
-                if iiko_name == employee_name:
-                    employee_id = emp.get('id')
-                    break
-                iiko_normalized = normalize_name(iiko_name)
-                # Потом нормализованное (те же слова в любом порядке)
-                if iiko_normalized == employee_name_normalized:
-                    employee_id = emp.get('id')
-                    print(f"   [MATCH] '{employee_name}' -> '{iiko_name}' (exact set)")
-                    break
-                # OLAP даёт "Имя Отчество", iiko — "Фамилия Имя Отчество"
-                if employee_name_normalized and employee_name_normalized.issubset(iiko_normalized) and len(employee_name_normalized) >= 2:
-                    employee_id = emp.get('id')
-                    print(f"   [MATCH] '{employee_name}' -> '{iiko_name}' (subset)")
-                    break
-
-            # Получаем метрики из кассовых смен (unified метод)
-            if employee_id:
-                print(f"   Found employee_id: {employee_id}")
-                iiko = IikoAPI()
-                if iiko.authenticate():
-                    try:
-                        all_metrics = iiko.get_employee_metrics_from_shifts(date_from, date_to)
-                        emp_metrics = all_metrics.get(employee_id, {})
-                        shifts_count = emp_metrics.get('shifts_count', 0)
-                        shift_locations = emp_metrics.get('shift_locations', {})
-                        shifts_revenue = emp_metrics.get('total_revenue', 0.0)
-                        total_hours = emp_metrics.get('total_hours', 0.0)
-                        late_count = emp_metrics.get('late_count', 0)
-                        print(f"   Loaded {shifts_count} cash shifts, {total_hours:.1f} hours, revenue: {shifts_revenue:.0f}, late: {late_count}")
-                    finally:
-                        iiko.logout()
-            else:
-                print(f"   [WARN] Employee ID not found for: {employee_name}")
-        except Exception as shift_error:
-            print(f"   [WARN] Error getting cash shifts: {shift_error}")
-
-        # 3. Рассчитываем план на основе кассовых смен
-        plan_revenue = get_employee_plan_by_shifts(shift_locations)
-        print(f"   Plan calculated from {len(shift_locations)} cash shifts: {plan_revenue:.0f}")
-
-        # 4. Рассчитываем все метрики (используем OLAP для консистентности с dashboard)
-        # Кассовые смены используем только для смен/часов/опозданий/локаций/плана
-        calculator = EmployeeMetricsCalculator()
-        metrics = calculator.calculate(
-            employee_name=employee_name,
-            aggregated_data=aggregated_data,
-            draft_data=draft_data,
-            bottles_data=bottles_data,
-            kitchen_data=kitchen_data,
-            cancelled_data=cancelled_data,
-            plan_revenue=plan_revenue,
-            date_from=date_from,
-            date_to=date_to,
-            shifts_count_override=shifts_count,
-            total_hours_override=total_hours,
-            late_count_override=late_count,
-            loyalty_cards_count=loyalty_cards_data.get(employee_name, 0),
-            total_revenue_override=None  # Используем OLAP выручку для консистентности
-        )
-
+        metrics = _employee_card(employee_name, olap, staff, bar_name, date_from, date_to)
+        metrics['warnings'] = olap_warnings + metrics['warnings']
         return jsonify(metrics)
 
     except Exception as e:
@@ -282,179 +346,41 @@ def employee_analytics():
 
 @employee_bp.route('/api/employee-compare', methods=['POST'])
 def employee_compare():
-    """API endpoint для сравнения нескольких сотрудников"""
+    """Сравнение сотрудников за бар и период — тот же расчёт, что у одного (_employee_card).
+
+    Тело: employee_names (от двух), date_from, date_to, bar. Отчёты iiko и кассовые
+    смены грузятся один раз на всех. Ответ: employees — метрики каждого с полем name,
+    period, warnings — общие предупреждения (отчёт iiko не ответил).
+    """
     try:
-        data = request.json
+        data = request.json or {}
         employee_names = data.get('employee_names', [])
         bar_name = _iiko_bar(data.get('bar'))  # ключ заведения — синоним имени iiko
-        date_from = data.get('date_from')
-        date_to = data.get('date_to')
 
-        if not employee_names or not date_from or not date_to:
+        if not employee_names or not data.get('date_from') or not data.get('date_to'):
             return jsonify({'error': 'Требуются параметры: employee_names, date_from, date_to'}), 400
         err = _period_error(data)
         if err:
             return jsonify({'error': err}), 400
-
         if len(employee_names) < 2:
             return jsonify({'error': 'Выберите минимум 2 сотрудников для сравнения'}), 400
+        date_from, date_to, olap_date_to = _analytics_period(data)
 
-        print(f"\n[COMPARE] Sravnenie sotrudnikov: {len(employee_names)} chelovek")
-        print(f"   Bar: {bar_name if bar_name else 'VSE'}")
-        print(f"   Period: {date_from} - {date_to}")
+        print(f"\n[COMPARE] {len(employee_names)} | bar: {bar_name or 'VSE'} | {date_from} - {date_to}")
 
-        # OLAP трактует to-дату как exclusive → +1 день
-        olap_date_to = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
-
-        # Загружаем данные ОДИН раз для всех (оптимизация)
-        olap = OlapReports()
-        if not olap.connect():
+        olap, olap_warnings = _analytics_olap(date_from, olap_date_to, bar_name)
+        if olap is None:
             return jsonify({'error': 'Не удалось подключиться к iiko API'}), 500
+        staff = _iiko_staff_and_shifts(date_from, date_to)
 
-        try:
-            with ThreadPoolExecutor(max_workers=6) as executor:
-                futures = {
-                    executor.submit(olap.get_employee_aggregated_metrics, date_from, olap_date_to, bar_name): 'aggregated',
-                    executor.submit(olap.get_draft_sales_by_waiter_report, date_from, olap_date_to, bar_name): 'draft',
-                    executor.submit(olap.get_bottles_sales_by_waiter_report, date_from, olap_date_to, bar_name): 'bottles',
-                    executor.submit(olap.get_kitchen_sales_by_waiter_report, date_from, olap_date_to, bar_name): 'kitchen',
-                    executor.submit(olap.get_cancelled_orders_by_waiter, date_from, olap_date_to, bar_name): 'cancelled',
-                    executor.submit(olap.get_new_loyalty_cards_by_waiter, date_from, olap_date_to, bar_name): 'loyalty_cards',
-                }
-
-                all_data = {}
-                for future in as_completed(futures):
-                    key = futures[future]
-                    try:
-                        all_data[key] = future.result()
-                    except Exception as e:
-                        print(f"   [ERROR] OLAP {key}: {e}")
-                        all_data[key] = None
-        finally:
-            olap.disconnect()
-
-        # Получаем список сотрудников и метрики из кассовых смен ОДНИМ запросом (оптимизация)
-        now = time.time()
-        all_employee_metrics = {}
-
-        iiko = IikoAPI()
-        if iiko.authenticate():
-            try:
-                # Список сотрудников (с кэшем)
-                if EMPLOYEES_CACHE['data'] and (now - EMPLOYEES_CACHE['timestamp']) < EMPLOYEES_CACHE_TTL:
-                    employees_list = EMPLOYEES_CACHE['data']
-                    print(f"   [CACHE] Using cached employees ({len(employees_list)})")
-                else:
-                    employees_list = iiko.get_employees()
-                    EMPLOYEES_CACHE['data'] = employees_list
-                    EMPLOYEES_CACHE['timestamp'] = now
-                    print(f"   [CACHE] Fresh employees loaded ({len(employees_list)})")
-
-                # Получаем метрики из кассовых смен для ВСЕХ сотрудников (unified метод)
-                all_employee_metrics = iiko.get_employee_metrics_from_shifts(date_from, date_to)
-                print(f"   [SHIFTS] Loaded metrics for {len(all_employee_metrics)} employees from cash shifts")
-            finally:
-                iiko.logout()
-        else:
-            employees_list = []
-            all_employee_metrics = {}
-            print("   [ERROR] Failed to authenticate to iiko")
-
-        # Хелпер для нормализации имен (игнорируем порядок слов)
-        def normalize_name(name):
-            if not name:
-                return set()
-            return set(name.lower().strip().split())
-
-        # Создаём маппинг employee_id -> employee для быстрого поиска
-        emp_id_to_name = {emp.get('id'): emp.get('name') for emp in employees_list}
-
-        # DEBUG: показываем имена для сопоставления
-        print(f"   [DEBUG] OLAP names to compare: {employee_names}")
-        iiko_names = [emp.get('name') for emp in employees_list]
-        print(f"   [DEBUG] iiko employee names: {iiko_names[:10]}...")  # первые 10
-
-        # Рассчитываем метрики для каждого сотрудника
-        calculator = EmployeeMetricsCalculator()
-        results = []
-
-        for emp_name in employee_names:
-            # Находим ID сотрудника с нормализацией имени
-            employee_id = None
-            emp_name_normalized = normalize_name(emp_name)
-
-            for emp in employees_list:
-                iiko_name = emp.get('name')
-                if not iiko_name:
-                    continue
-                # Сначала пробуем точное совпадение
-                if iiko_name == emp_name:
-                    employee_id = emp.get('id')
-                    break
-                iiko_normalized = normalize_name(iiko_name)
-                # Потом пробуем нормализованное (те же слова в любом порядке)
-                if iiko_normalized == emp_name_normalized:
-                    employee_id = emp.get('id')
-                    print(f"   [MATCH] '{emp_name}' -> '{iiko_name}' (exact set)")
-                    break
-                # OLAP даёт "Имя Отчество", iiko — "Фамилия Имя Отчество"
-                # Проверяем что OLAP-имя является подмножеством iiko-имени
-                if emp_name_normalized and emp_name_normalized.issubset(iiko_normalized) and len(emp_name_normalized) >= 2:
-                    employee_id = emp.get('id')
-                    print(f"   [MATCH] '{emp_name}' -> '{iiko_name}' (subset)")
-                    break
-
-            # Получаем метрики из кассовых смен по employee_id
-            emp_metrics = {}
-            shifts_count = 0
-            shift_locations = {}
-            total_hours = 0.0
-            late_count = 0
-            cash_revenue = 0.0
-            if employee_id:
-                emp_metrics = all_employee_metrics.get(employee_id, {})
-                shifts_count = emp_metrics.get('shifts_count', 0)
-                shift_locations = emp_metrics.get('shift_locations', {})
-                total_hours = emp_metrics.get('total_hours', 0.0)
-                late_count = emp_metrics.get('late_count', 0)
-                cash_revenue = emp_metrics.get('total_revenue', 0.0)
-                print(f"   [SHIFTS] {emp_name}: {shifts_count} shifts, {total_hours:.1f}h, revenue: {cash_revenue:.0f}, late: {late_count} (employee_id: {employee_id[:8]}...)")
-            else:
-                print(f"   [WARNING] {emp_name}: employee_id NOT FOUND in iiko!")
-
-            # Рассчитываем план на основе кассовых смен
-            plan_revenue = get_employee_plan_by_shifts(shift_locations)
-
-            # Рассчитываем метрики (используем OLAP для консистентности с dashboard)
-            # Кассовые смены используем только для смен/часов/опозданий/локаций
-            loyalty_cards_data = all_data.get('loyalty_cards', {})
-            metrics = calculator.calculate(
-                employee_name=emp_name,
-                aggregated_data=all_data.get('aggregated'),
-                draft_data=all_data.get('draft'),
-                bottles_data=all_data.get('bottles'),
-                kitchen_data=all_data.get('kitchen'),
-                cancelled_data=all_data.get('cancelled'),
-                plan_revenue=plan_revenue,
-                date_from=date_from,
-                date_to=date_to,
-                shifts_count_override=shifts_count,
-                total_hours_override=total_hours,
-                late_count_override=late_count,
-                loyalty_cards_count=loyalty_cards_data.get(emp_name, 0),
-                total_revenue_override=None  # Используем OLAP выручку для консистентности
-            )
-
-            results.append({
-                'name': emp_name,
-                **metrics
-            })
-
-        print(f"[OK] Sravnenie zaversheno dlya {len(results)} sotrudnikov")
+        results = [{'name': name, **_employee_card(name, olap, staff, bar_name, date_from, date_to)}
+                   for name in employee_names]
 
         return jsonify({
             'employees': results,
-            'period': {'from': date_from, 'to': date_to}
+            'period': {'from': date_from, 'to': date_to},
+            'bar': bar_name,
+            'warnings': olap_warnings,
         })
 
     except Exception as e:

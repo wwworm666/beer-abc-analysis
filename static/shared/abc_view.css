@@ -1,9 +1,10 @@
 /* Общая раскладка «Розлива» и «Фасовки» (static/js/shared/abc_view.js): вкладки,
-   «Обзор», «Цены», бармены, бары, свёрнутые пояснения.
+   «Обзор», «Цены», бармены, бары, свёрнутые пояснения. С 2026-12-10 те же вкладки,
+   карточки, строки и «Как считается» — у «Дашборда сотрудника» (/employee).
 
-   Своих цветов нет: токены страницы (--dr-* на /draft, --pk-* на /packaging)
-   переводятся в общие имена --av-*, поэтому тёмная тема и палитра сервиса
-   подхватываются сами. Префикс классов — av-. Без эмодзи. */
+   Своих цветов нет: токены страницы (--dr-* на /draft, --pk-* на /packaging,
+   --em-* на /employee) переводятся в общие имена --av-*, поэтому тёмная тема и
+   палитра сервиса подхватываются сами. Префикс классов — av-. Без эмодзи. */
 body.draft-page {
     --av-bg: var(--dr-bg); --av-card: var(--dr-card); --av-line: var(--dr-line); --av-hair: var(--dr-hair);
     --av-rule: var(--dr-rule); --av-dot: var(--dr-dot); --av-hover: var(--dr-hover); --av-soft: var(--dr-soft);
@@ -27,6 +28,18 @@ body.packaging-page {
     --av-shadow: var(--pk-shadow); --av-shadow-menu: var(--pk-shadow-menu);
     --av-r-card: var(--pk-r-card); --av-r-in: var(--pk-r-in); --av-r-tile: var(--pk-r-tile); --av-r-badge: var(--pk-r-badge);
     --av-sans: var(--pk-sans); --av-mono: var(--pk-mono);
+}
+body.employee-page {
+    --av-bg: var(--em-bg); --av-card: var(--em-card); --av-line: var(--em-line); --av-hair: var(--em-hair);
+    --av-rule: var(--em-rule); --av-dot: var(--em-dot); --av-hover: var(--em-hover); --av-soft: var(--em-soft);
+    --av-track: var(--em-track); --av-ink: var(--em-ink); --av-ink2: var(--em-ink2); --av-ink3: var(--em-ink3);
+    --av-ink4: var(--em-ink4); --av-ink5: var(--em-ink5); --av-ink6: var(--em-ink6); --av-faint: var(--em-faint);
+    --av-accent: var(--em-accent); --av-on-accent: var(--em-on-accent); --av-on-status: var(--em-on-status);
+    --av-ok: var(--em-ok); --av-ok-ink: var(--em-ok-ink); --av-warn: var(--em-warn); --av-warn-ink: var(--em-warn-ink);
+    --av-bad: var(--em-bad); --av-bad-ink: var(--em-bad-ink); --av-neutral: var(--em-neutral);
+    --av-shadow: var(--em-shadow); --av-shadow-menu: var(--em-shadow-menu);
+    --av-r-card: var(--em-r-card); --av-r-in: var(--em-r-in); --av-r-tile: var(--em-r-tile); --av-r-badge: var(--em-r-badge);
+    --av-sans: var(--em-sans); --av-mono: var(--em-mono);
 }
 
 /* ==================== Вкладки ==================== */

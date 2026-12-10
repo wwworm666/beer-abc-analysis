@@ -426,7 +426,16 @@ class IikoAPI:
                 'total_revenue': float,        # Выручка (salesCard + salesCash)
                 'revenue_card': float,         # Выручка картой
                 'revenue_cash': float,         # Выручка наличными
-                'total_hours': float           # Часы работы (из openDate/closeDate)
+                'total_hours': float,          # Часы работы (из openDate/closeDate)
+                'late_count': int,             # Смен, открытых позже 14:30
+                'late_dates': [str],           # Даты таких смен
+                'shifts': [{                   # Каждая кассовая смена отдельно — чтобы
+                    'date': str,               # страница «Сотрудник» могла считать смены,
+                    'location': str,           # часы и опоздания только выбранного бара
+                    'hours': float,            # (routes/employee._shifts_for_bar)
+                    'is_late': bool,
+                    'revenue': float,
+                }],
             }}
         """
         if not self.token:
@@ -506,7 +515,8 @@ class IikoAPI:
                     'revenue_cash': 0.0,
                     'total_hours': 0.0,
                     'late_count': 0,
-                    'late_dates': set()
+                    'late_dates': set(),
+                    'shifts': []
                 }
 
             emp = employee_data[emp_id]
@@ -528,6 +538,13 @@ class IikoAPI:
                     emp['shift_locations'][open_date] = location
 
             shift_revenue = sales_card + sales_cash
+            emp['shifts'].append({
+                'date': open_date,
+                'location': location,
+                'hours': shift_hours,
+                'is_late': is_late,
+                'revenue': shift_revenue,
+            })
             emp['total_revenue'] += shift_revenue
             emp['revenue_card'] += sales_card
             emp['revenue_cash'] += sales_cash
