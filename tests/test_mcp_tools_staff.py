@@ -74,8 +74,10 @@ HEAVY_VIA_VIEW = {'staff_shift_plan_weekdays': 'bonus_calculate'}
 # Маршруты, которые ходят в iiko через общие помощники routes/employee.py (карточка
 # сотрудника и сравнение — один расчёт): исходник помощника проверяется вместе с view.
 HEAVY_VIA_HELPER = {
-    'staff_employee_analytics': ('_analytics_olap', '_iiko_staff_and_shifts'),
-    'staff_employee_compare': ('_analytics_olap', '_iiko_staff_and_shifts'),
+    'staff_employee_analytics': ('_cards_data', '_analytics_olap', '_iiko_staff_and_shifts',
+                                 '_kpi_by_employee', '_kpi_employee_results'),
+    'staff_employee_compare': ('_cards_data', '_analytics_olap', '_iiko_staff_and_shifts',
+                               '_kpi_by_employee', '_kpi_employee_results'),
 }
 DESTRUCTIVE = {
     'staff_kpi_targets_save', 'staff_salary_handover_penalty', 'staff_salary_export_gsheet',
@@ -384,7 +386,8 @@ def test_heavy_matches_iiko_usage():
             src += inspect.getsource(_app().view_functions['employee.' + inner])
         for helper in HEAVY_VIA_HELPER.get(spec.name, ()):
             import routes.employee as employee_routes
-            assert helper + '(' in src, spec.name
+            # вызов или передача в поток (executor.submit(_analytics_olap, ...))
+            assert helper + '(' in src or helper + ',' in src, spec.name
             src += inspect.getsource(getattr(employee_routes, helper))
         hits = [m for m in HEAVY_MARKERS if m in src]
         if hits:

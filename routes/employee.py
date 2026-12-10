@@ -250,21 +250,23 @@ _ID_PROBLEMS = {
 }
 
 
-def _employee_card(name, olap, staff, bar_name, date_from, date_to):
+def _employee_card(name, olap, staff, bar_name, date_from, date_to, kpi_by_id=None):
     """Метрики одного сотрудника — общий расчёт /api/employee-analytics и -compare.
 
     olap — отчёты _analytics_olap; staff — (employees_list, metrics_by_id, ok) из
     _iiko_staff_and_shifts. Выручка, доли, чеки, скидки — OLAP по бару; смены, часы,
     опоздания, план и выручка смен — кассовые смены этого же бара (_shifts_for_bar).
-    Сверху к метрикам калькулятора: bar, employee_found, other_bar_shifts и
-    warnings — что не удалось посчитать, человеческим текстом.
+    kpi_by_id — KPI по всей сети из _kpi_by_employee (бар на него не влияет).
+    Сверху к метрикам калькулятора: bar, employee_found, other_bar_shifts, kpi
+    (None — не нашли в iiko или KPI не считался) и warnings — что не удалось
+    посчитать, человеческим текстом.
     """
     employees_list, metrics_by_id, iiko_ok = staff
     warnings = []
     employee_id, problem = _find_employee_id(employees_list if iiko_ok else [], name, metrics_by_id)
     if problem:
         warnings.append(_ID_PROBLEMS[problem].format(name=name)
-                        + ': смены, часы, опоздания и план не посчитаны.')
+                        + ': смены, часы, опоздания, план и KPI не посчитаны.')
     venue = _canon_venue(bar_name) if bar_name else None
     shifts = _shifts_for_bar(metrics_by_id.get(employee_id) if employee_id else None, venue)
     plan_revenue = get_employee_plan_by_shifts(shifts['shift_locations'])
@@ -289,8 +291,33 @@ def _employee_card(name, olap, staff, bar_name, date_from, date_to):
     metrics['bar'] = bar_name
     metrics['employee_found'] = employee_id is not None
     metrics['other_bar_shifts'] = shifts['other_bar_shifts']
+    metrics['kpi'] = (kpi_by_id or {}).get(employee_id) if employee_id else None
     metrics['warnings'] = warnings + metrics.get('warnings', [])
     return metrics
+
+
+def _cards_data(names, date_from, date_to, olap_date_to, bar_name, kpi_detail=False):
+    """Всё, что нужно карточкам: отчёты OLAP по бару, смены сети и KPI сети.
+
+    Отчёты карточки (по бару) идут в отдельном потоке параллельно со сменами и KPI —
+    это два независимых набора запросов iiko. Возвращает (olap, staff, kpi_by_id,
+    kpi_meta, warnings); olap None — к iiko OLAP не подключиться. Сбой KPI не
+    роняет карточку: KPI пустой, причина — в warnings.
+    """
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        olap_future = executor.submit(_analytics_olap, date_from, olap_date_to, bar_name)
+        staff = _iiko_staff_and_shifts(date_from, date_to)
+        kpi_by_id, kpi_meta, kpi_warnings = {}, {'scope': 'network', 'months': []}, []
+        if staff[2]:
+            ids = [_find_employee_id(staff[0], name, staff[1])[0] for name in names]
+            try:
+                kpi_by_id, kpi_meta, kpi_warnings = _kpi_by_employee(
+                    date_from, date_to, staff, ids, detail=kpi_detail)
+            except Exception as e:
+                print(f"   [ERROR] KPI: {e}")
+                kpi_warnings = [f'KPI не посчитан: {e}']
+        olap, olap_warnings = olap_future.result()
+    return olap, staff, kpi_by_id, kpi_meta, olap_warnings + kpi_warnings
 
 
 def _analytics_period(data):
@@ -328,13 +355,15 @@ def employee_analytics():
 
         print(f"\n[EMPLOYEE] {employee_name} | bar: {bar_name or 'VSE'} | {date_from} - {date_to}")
 
-        olap, olap_warnings = _analytics_olap(date_from, olap_date_to, bar_name)
+        olap, staff, kpi_by_id, kpi_meta, common_warnings = _cards_data(
+            [employee_name], date_from, date_to, olap_date_to, bar_name, kpi_detail=True)
         if olap is None:
             return jsonify({'error': 'Не удалось подключиться к iiko API'}), 500
-        staff = _iiko_staff_and_shifts(date_from, date_to)
 
-        metrics = _employee_card(employee_name, olap, staff, bar_name, date_from, date_to)
-        metrics['warnings'] = olap_warnings + metrics['warnings']
+        metrics = _employee_card(employee_name, olap, staff, bar_name, date_from, date_to,
+                                 kpi_by_id)
+        metrics['kpi_meta'] = kpi_meta
+        metrics['warnings'] = common_warnings + metrics['warnings']
         return jsonify(metrics)
 
     except Exception as e:
@@ -368,19 +397,21 @@ def employee_compare():
 
         print(f"\n[COMPARE] {len(employee_names)} | bar: {bar_name or 'VSE'} | {date_from} - {date_to}")
 
-        olap, olap_warnings = _analytics_olap(date_from, olap_date_to, bar_name)
+        olap, staff, kpi_by_id, kpi_meta, common_warnings = _cards_data(
+            employee_names, date_from, date_to, olap_date_to, bar_name)
         if olap is None:
             return jsonify({'error': 'Не удалось подключиться к iiko API'}), 500
-        staff = _iiko_staff_and_shifts(date_from, date_to)
 
-        results = [{'name': name, **_employee_card(name, olap, staff, bar_name, date_from, date_to)}
+        results = [{'name': name, **_employee_card(name, olap, staff, bar_name, date_from, date_to,
+                                                   kpi_by_id)}
                    for name in employee_names]
 
         return jsonify({
             'employees': results,
             'period': {'from': date_from, 'to': date_to},
             'bar': bar_name,
-            'warnings': olap_warnings,
+            'kpi_meta': kpi_meta,
+            'warnings': common_warnings,
         })
 
     except Exception as e:
@@ -1029,6 +1060,338 @@ def _configured_dishes(kpi_config):
     return names
 
 
+class _KpiDataError(Exception):
+    """OLAP не отдал данные для KPI: ошибка с текстом для человека, а не нули."""
+
+
+def _kpi_employee_results(kpi_calc, month, kpi_config, date_from, date_to,
+                          employees_list, all_employee_metrics, log=print, only_ids=None):
+    """KPI каждого сотрудника за период внутри одного месяца — единственное место расчёта.
+
+    Зовут /api/kpi-calculate («Расчёт ЗП») и «Дашборд сотрудника» (_kpi_by_employee):
+    множители и премии на обеих страницах — одни и те же. Данные — по всей сети:
+    OLAP без фильтра бара, кассовые смены всех баров (цели взвешены по сменам на точках).
+
+    all_employee_metrics — {employee_id: метрики кассовых смен} за этот же период;
+    only_ids — посчитать только этих (None — всех). Возвращает
+    (результаты calculate_employee с total_hours и employee_id, блюда KPI, которых
+    не продал никто, скидки KPI, которых не провёл никто). Сбой OLAP — _KpiDataError.
+    """
+    wanted_dishes = _configured_dishes(kpi_config)
+    wanted_discounts = _configured_discounts(kpi_config)
+
+    # OLAP: легковесные запросы параллельно
+    # - kpi_olap (2 внутренних запроса): summary + categories
+    # - cancelled: отмены/возвраты по официантам
+    # - loyalty: новые карты лояльности по официантам (уникальные телефоны)
+    # - dishes: продажи выбранных блюд по официантам (только если настроены)
+    # - discounts: чеки со скидками по официантам (только если есть KPI на скидку)
+    olap_date_to = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
+
+    olap = OlapReports()
+    if not olap.connect():
+        raise _KpiDataError('Не удалось подключиться к iiko OLAP')
+
+    try:
+        log("Stage OLAP started (kpi summary/categories + cancelled + loyalty"
+                + (" + dishes" if wanted_dishes else "")
+                + (" + discounts" if wanted_discounts else "") + ")")
+        with ThreadPoolExecutor(max_workers=4) as olap_executor:
+            future_kpi = olap_executor.submit(olap.get_kpi_olap_data, date_from, olap_date_to)
+            future_cancelled = olap_executor.submit(olap.get_cancelled_orders_by_waiter, date_from, olap_date_to)
+            future_loyalty = olap_executor.submit(olap.get_new_loyalty_cards_by_waiter, date_from, olap_date_to)
+            future_dishes = (olap_executor.submit(olap.get_dish_sales_by_waiter,
+                                                  date_from, olap_date_to, wanted_dishes)
+                             if wanted_dishes else None)
+            future_discounts = (olap_executor.submit(olap.get_discount_checks_by_waiter,
+                                                     date_from, olap_date_to)
+                                if wanted_discounts else None)
+
+            kpi_olap = future_kpi.result()
+            cancelled_raw = future_cancelled.result()
+            loyalty_cards_data = future_loyalty.result() or {}
+            dish_sales_data = (future_dishes.result() or {}) if future_dishes else {}
+            discount_data = future_discounts.result() if future_discounts else {}
+    finally:
+        olap.disconnect()
+
+    log("Stage OLAP complete")
+
+    if kpi_olap is None:
+        raise _KpiDataError('OLAP не вернул данные (таймаут или ошибка). Попробуйте ещё раз или уменьшите период.')
+    if discount_data is None:
+        # Без ответа по скидкам KPI «ЯндексКарты Лагер» молча стал бы ×0 у
+        # всех — частичный сбой показываем ошибкой, а не нулями
+        raise _KpiDataError('OLAP не вернул чеки со скидками (таймаут или ошибка). Попробуйте ещё раз.')
+
+    # Сворачиваем cancelled OLAP {data: [...]} → {waiter_name: count}
+    cancelled_by_waiter = {}
+    if cancelled_raw and cancelled_raw.get('data'):
+        for record in cancelled_raw['data']:
+            waiter = record.get('WaiterName', '')
+            if waiter:
+                try:
+                    cancelled_by_waiter[waiter] = cancelled_by_waiter.get(waiter, 0) + int(record.get('OrderNum', 0) or 0)
+                except (ValueError, TypeError):
+                    continue
+
+    # 4. Маппинг employee_id -> имя
+    emp_id_to_name = {emp.get('id'): emp.get('name') for emp in employees_list}
+    system_users = EmployeeMetricsCalculator.SYSTEM_USERS + ['']
+
+    # 5. Расчёт KPI для каждого сотрудника
+    results = []
+    processed_employees = 0
+
+    for emp_id, emp_shifts in all_employee_metrics.items():
+        if only_ids is not None and emp_id not in only_ids:
+            continue
+        emp_name = emp_id_to_name.get(emp_id, '')
+        if not emp_name or emp_name in system_users:
+            continue
+
+        shift_locations = emp_shifts.get('shift_locations', {})
+        shifts_count = emp_shifts.get('shifts_count', 0)
+        total_hours = emp_shifts.get('total_hours', 0.0)
+        late_count = emp_shifts.get('late_count', 0)
+
+        if shifts_count == 0:
+            continue
+
+        # План сотрудника = сумма дневных планов ТТ по локациям из смен
+        plan_revenue = get_employee_plan_by_shifts(shift_locations)
+
+        # Новые карты лояльности, отмены, продажи блюд и чеки со скидками —
+        # fuzzy-матч имени (порядок слов может различаться)
+        loyalty_cards = _find_employee_in_olap(loyalty_cards_data, emp_name) or 0
+        cancelled_count = _find_employee_in_olap(cancelled_by_waiter, emp_name) or 0
+        dish_sales = _find_employee_in_olap(dish_sales_data, emp_name) or {}
+        discount_checks = _find_employee_in_olap(discount_data, emp_name) or {}
+
+        # Собираем метрики из OLAP данных + смен (без EmployeeMetricsCalculator)
+        metrics = _build_kpi_metrics(
+            emp_name,
+            kpi_olap,
+            shifts_count,
+            total_hours,
+            late_count=late_count,
+            loyalty_cards=loyalty_cards,
+            cancelled_count=cancelled_count,
+            plan_revenue=plan_revenue,
+            dish_sales=dish_sales,
+            discount_checks=discount_checks,
+        )
+
+        # Рассчитываем KPI-бонус
+        kpi_result = kpi_calc.calculate_employee(
+            employee_name=emp_name,
+            metrics=metrics,
+            shift_locations=shift_locations,
+            month=month,
+        )
+
+        if kpi_result:
+            kpi_result['total_hours'] = round(total_hours, 1)
+            # Стабильный ключ iiko — для мёржа на странице ЗП (см.
+            # bonus_calculate: по имени-снимку переименованный сотрудник
+            # разрывался на двух)
+            kpi_result['employee_id'] = emp_id
+            results.append(kpi_result)
+
+        processed_employees += 1
+        if processed_employees == 1 or processed_employees % 3 == 0:
+            log(
+                f"Stage employee loop: processed={processed_employees}, "
+                f"results={len(results)}, current={emp_name}"
+            )
+
+    # Блюда, которых за период не оказалось НИ У КОГО: обычно переименовали
+    # позицию в iiko, и настройка KPI показывает на несуществующее имя —
+    # молча считать такой KPI нулём нельзя, страница про это предупреждает
+    sold_dishes = {normalize_dish_name(d)
+                   for rows in dish_sales_data.values() for d in (rows or {})}
+    dishes_not_found = [d for d in wanted_dishes
+                        if normalize_dish_name(d) not in sold_dishes]
+    if dishes_not_found:
+        log(f"Stage dishes: ne nadeno v prodazhakh: {dishes_not_found}")
+
+    # Скидки KPI, которых за период не провёл НИКТО: либо скидку ещё не
+    # проводили, либо в iiko она называется иначе, чем в каталоге метрик, —
+    # страница предупреждает, а не показывает молча ноль
+    applied_discounts = {normalize_discount_name(d)
+                         for rows in discount_data.values() for d in (rows or {})}
+    discounts_not_found = [d for d in wanted_discounts
+                           if normalize_discount_name(d) not in applied_discounts]
+    if discounts_not_found:
+        log(f"Stage discounts: ne provodilis' za period: {discounts_not_found}")
+
+    return results, dishes_not_found, discounts_not_found
+
+
+# «Дашборд сотрудника»: KPI — по всей сети и помесячно, как на «Расчёт ЗП».
+# Цели KPI задаются на месяц, поэтому период полосы режется по календарным месяцам;
+# каждый месяц — отдельный расчёт _kpi_employee_results (свои цели и свои OLAP-запросы).
+# Больше трёх месяцев не считаем: это три набора тяжёлых запросов iiko на один экран.
+KPI_MAX_MONTHS = 3
+
+_MONTHS_GEN = ('январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август',
+               'сентябрь', 'октябрь', 'ноябрь', 'декабрь')
+
+
+def _month_label(month):
+    """'2026-12' -> 'декабрь 2026'."""
+    return f"{_MONTHS_GEN[int(month[5:7]) - 1]} {month[:4]}"
+
+
+def _month_segments(date_from, date_to):
+    """Период по календарным месяцам: [(начало, конец, 'YYYY-MM')], даты включительно.
+
+    2026-11-28 .. 2026-12-03 -> [('2026-11-28', '2026-11-30', '2026-11'),
+                                ('2026-12-01', '2026-12-03', '2026-12')].
+    """
+    cur = datetime.strptime(date_from, '%Y-%m-%d').date()
+    end = datetime.strptime(date_to, '%Y-%m-%d').date()
+    segments = []
+    while cur <= end:
+        next_month = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
+        seg_end = min(next_month - timedelta(days=1), end)
+        segments.append((cur.isoformat(), seg_end.isoformat(), cur.strftime('%Y-%m')))
+        cur = seg_end + timedelta(days=1)
+    return segments
+
+
+def _shifts_in_dates(emp_metrics, date_from, date_to):
+    """Кассовые смены сотрудника внутри дат (включительно) — в том же виде, что у
+    IikoAPI.get_employee_metrics_from_shifts: shifts_count, total_hours, late_count и
+    shift_locations {дата открытия: точка} (две смены в один день — точка последней)."""
+    own = [sh for sh in (emp_metrics or {}).get('shifts') or []
+           if date_from <= (sh.get('date') or '') <= date_to]
+    return {
+        'shifts_count': len(own),
+        'total_hours': sum(float(sh.get('hours') or 0) for sh in own),
+        'late_count': sum(1 for sh in own if sh.get('is_late')),
+        'shift_locations': {sh['date']: sh.get('location') for sh in own if sh.get('date')},
+    }
+
+
+def kpi_percent(result):
+    """Выполнение KPI в процентах — множитель ЗП: среднее capped_ratio всех KPI × 100.
+
+    capped_ratio KPI = (факт − мин) / (цель − мин), зажатый в [0; max_ratio] (2): мин = 0 %,
+    цель = 100 %, потолок 200 %. KPI без цели на точках сотрудника — 0 %, как 0 ₽ в премии.
+    Это и есть Σ промежуточных премий / фонд KPI. Округление — до 0,1 п.п. None — нет KPI.
+    """
+    rows = list(((result or {}).get('kpis') or {}).values())
+    if not rows:
+        return None
+    total = sum(float(r.get('capped_ratio') or 0) for r in rows)
+    return round(total / len(rows) * 100, 1)
+
+
+def _kpi_by_employee(date_from, date_to, staff, wanted_ids, detail=False):
+    """KPI выбранных сотрудников за период — для «Дашборда сотрудника».
+
+    Всегда по всей сети (решение владельца 2026-12-10): бар полосы на KPI не влияет,
+    цифры те же, что на «Расчёт ЗП» за тот же месяц. Период режется по месяцам
+    (_month_segments), каждый месяц — _kpi_employee_results с целями этого месяца.
+    Процент нескольких месяцев — среднее процентов месяцев, взвешенное по сменам на
+    точках с целями (total_shifts: те же смены, что в коэффициенте премии).
+
+    staff — (employees_list, metrics_by_id, ok) из _iiko_staff_and_shifts: все смены
+    сети. wanted_ids — id сотрудников iiko. Возвращает (kpi_by_id, meta, warnings):
+    kpi_by_id[id] = {status, percent, premium, months: [...]}; status — 'ok',
+    'no_shifts' (нет кассовых смен), 'no_target_shifts' (смены только на точках без
+    целей), 'no_targets' (целей за месяц нет). detail=True добавляет в каждый месяц
+    полный расчёт (result) — для блока «Как считается» карточки одного человека.
+    """
+    employees_list, metrics_by_id, iiko_ok = staff
+    wanted = {i for i in wanted_ids if i}
+    meta = {'scope': 'network', 'months': []}
+    if not iiko_ok or not wanted:
+        return {}, meta, []
+    segments = _month_segments(date_from, date_to)
+    if len(segments) > KPI_MAX_MONTHS:
+        return {}, meta, [f'KPI считается помесячно: период длиннее {KPI_MAX_MONTHS} месяцев '
+                          'не считаем — выберите период короче.']
+
+    clear_kpi_cache()
+    kpi_calc = KpiCalculator()
+    meta['defaults'] = kpi_calc.reader.get_defaults()
+    if detail:
+        meta['available_metrics'] = AVAILABLE_METRICS
+    warnings = []
+    per_emp = {i: [] for i in wanted}
+
+    for seg_from, seg_to, month in segments:
+        whole = len(segments) == 1
+        seg_metrics = {}
+        for emp_id in wanted:
+            if emp_id not in metrics_by_id:
+                continue
+            # Период в одном месяце — смены как есть (ровно то же, что видит «Расчёт ЗП»)
+            seg_metrics[emp_id] = (metrics_by_id[emp_id] if whole
+                                   else _shifts_in_dates(metrics_by_id[emp_id], seg_from, seg_to))
+        month_meta = {'month': month, 'label': _month_label(month), 'from': seg_from, 'to': seg_to}
+        meta['months'].append(month_meta)
+        if not kpi_calc.reader.get_targets_for_month(month):
+            month_meta['has_targets'] = False
+            warnings.append(f'Нет KPI-целей за {_month_label(month)}: KPI за эти дни не посчитан.')
+            for emp_id in wanted:
+                per_emp[emp_id].append({'month': month, 'status': 'no_targets'})
+            continue
+        month_meta['has_targets'] = True
+        kpi_config = kpi_calc.reader.get_kpi_config_for_month(month)
+        with_shifts = {i: m for i, m in seg_metrics.items() if (m.get('shifts_count') or 0) > 0}
+        results = []
+        if with_shifts:
+            try:
+                results, dishes_nf, discounts_nf = _kpi_employee_results(
+                    kpi_calc, month, kpi_config, seg_from, seg_to,
+                    employees_list, with_shifts,
+                    log=lambda m: print(f"[EMPLOYEE KPI] {m}", flush=True))
+            except _KpiDataError as e:
+                warnings.append(f'KPI за {_month_label(month)} не посчитан: {e}')
+                for emp_id in wanted:
+                    per_emp[emp_id].append({'month': month, 'status': 'error'})
+                continue
+            month_meta['dishes_not_found'] = dishes_nf
+            month_meta['discounts_not_found'] = discounts_nf
+        by_id = {r['employee_id']: r for r in results}
+        for emp_id in wanted:
+            row = {'month': month, 'from': seg_from, 'to': seg_to}
+            result = by_id.get(emp_id)
+            if result:
+                row.update(status='ok', percent=kpi_percent(result),
+                           premium=result['total_premium'], total_shifts=result['total_shifts'])
+                if detail:
+                    row['result'] = result
+            elif emp_id in with_shifts:
+                row['status'] = 'no_target_shifts'
+            else:
+                row['status'] = 'no_shifts'
+            per_emp[emp_id].append(row)
+
+    out = {}
+    for emp_id, months in per_emp.items():
+        counted = [m for m in months if m['status'] == 'ok' and m.get('percent') is not None]
+        weight = sum(m['total_shifts'] for m in counted)
+        if counted and weight > 0:
+            percent = round(sum(m['percent'] * m['total_shifts'] for m in counted) / weight, 1)
+            status = 'ok'
+        else:
+            percent = None
+            statuses = [m['status'] for m in months]
+            status = next((s for s in ('error', 'no_target_shifts', 'no_targets', 'no_shifts')
+                           if s in statuses), 'no_shifts')
+        out[emp_id] = {
+            'status': status,
+            'percent': percent,
+            'premium': round(sum(m.get('premium') or 0 for m in counted), 2),
+            'months': months,
+        }
+    return out, meta, warnings
+
+
 @employee_bp.route('/api/kpi-calculate', methods=['POST'])
 def kpi_calculate():
     """
@@ -1111,130 +1474,14 @@ def kpi_calculate():
         if not all_employee_metrics:
             return jsonify({'error': 'Нет данных о сменах за выбранный период'}), 404
 
-        # 3. OLAP: легковесные запросы параллельно
-        # - kpi_olap (2 внутренних запроса): summary + categories
-        # - cancelled: отмены/возвраты по официантам
-        # - loyalty: новые карты лояльности по официантам (уникальные телефоны)
-        # - dishes: продажи выбранных блюд по официантам (только если настроены)
-        # - discounts: чеки со скидками по официантам (только если есть KPI на скидку)
-        olap_date_to = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
-
-        olap = OlapReports()
-        if not olap.connect():
-            return jsonify({'error': 'Не удалось подключиться к iiko OLAP'}), 500
-
+        # 3-5. OLAP и расчёт KPI каждого — общий код с «Дашбордом сотрудника»
         try:
-            kpi_log("Stage OLAP started (kpi summary/categories + cancelled + loyalty"
-                    + (" + dishes" if wanted_dishes else "")
-                    + (" + discounts" if wanted_discounts else "") + ")")
-            with ThreadPoolExecutor(max_workers=4) as olap_executor:
-                future_kpi = olap_executor.submit(olap.get_kpi_olap_data, date_from, olap_date_to)
-                future_cancelled = olap_executor.submit(olap.get_cancelled_orders_by_waiter, date_from, olap_date_to)
-                future_loyalty = olap_executor.submit(olap.get_new_loyalty_cards_by_waiter, date_from, olap_date_to)
-                future_dishes = (olap_executor.submit(olap.get_dish_sales_by_waiter,
-                                                      date_from, olap_date_to, wanted_dishes)
-                                 if wanted_dishes else None)
-                future_discounts = (olap_executor.submit(olap.get_discount_checks_by_waiter,
-                                                         date_from, olap_date_to)
-                                    if wanted_discounts else None)
-
-                kpi_olap = future_kpi.result()
-                cancelled_raw = future_cancelled.result()
-                loyalty_cards_data = future_loyalty.result() or {}
-                dish_sales_data = (future_dishes.result() or {}) if future_dishes else {}
-                discount_data = future_discounts.result() if future_discounts else {}
-        finally:
-            olap.disconnect()
-
-        kpi_log("Stage OLAP complete")
-
-        if kpi_olap is None:
-            return jsonify({'error': 'OLAP не вернул данные (таймаут или ошибка). Попробуйте ещё раз или уменьшите период.'}), 500
-        if discount_data is None:
-            # Без ответа по скидкам KPI «ЯндексКарты Лагер» молча стал бы ×0 у
-            # всех — частичный сбой показываем ошибкой, а не нулями
-            return jsonify({'error': 'OLAP не вернул чеки со скидками (таймаут или ошибка). Попробуйте ещё раз.'}), 500
-
-        # Сворачиваем cancelled OLAP {data: [...]} → {waiter_name: count}
-        cancelled_by_waiter = {}
-        if cancelled_raw and cancelled_raw.get('data'):
-            for record in cancelled_raw['data']:
-                waiter = record.get('WaiterName', '')
-                if waiter:
-                    try:
-                        cancelled_by_waiter[waiter] = cancelled_by_waiter.get(waiter, 0) + int(record.get('OrderNum', 0) or 0)
-                    except (ValueError, TypeError):
-                        continue
-
-        # 4. Маппинг employee_id -> имя
-        emp_id_to_name = {emp.get('id'): emp.get('name') for emp in employees_list}
-        system_users = EmployeeMetricsCalculator.SYSTEM_USERS + ['']
-
-        # 5. Расчёт KPI для каждого сотрудника
-        results = []
-        total_premium = 0.0
-        processed_employees = 0
-
-        for emp_id, emp_shifts in all_employee_metrics.items():
-            emp_name = emp_id_to_name.get(emp_id, '')
-            if not emp_name or emp_name in system_users:
-                continue
-
-            shift_locations = emp_shifts.get('shift_locations', {})
-            shifts_count = emp_shifts.get('shifts_count', 0)
-            total_hours = emp_shifts.get('total_hours', 0.0)
-            late_count = emp_shifts.get('late_count', 0)
-
-            if shifts_count == 0:
-                continue
-
-            # План сотрудника = сумма дневных планов ТТ по локациям из смен
-            plan_revenue = get_employee_plan_by_shifts(shift_locations)
-
-            # Новые карты лояльности, отмены, продажи блюд и чеки со скидками —
-            # fuzzy-матч имени (порядок слов может различаться)
-            loyalty_cards = _find_employee_in_olap(loyalty_cards_data, emp_name) or 0
-            cancelled_count = _find_employee_in_olap(cancelled_by_waiter, emp_name) or 0
-            dish_sales = _find_employee_in_olap(dish_sales_data, emp_name) or {}
-            discount_checks = _find_employee_in_olap(discount_data, emp_name) or {}
-
-            # Собираем метрики из OLAP данных + смен (без EmployeeMetricsCalculator)
-            metrics = _build_kpi_metrics(
-                emp_name,
-                kpi_olap,
-                shifts_count,
-                total_hours,
-                late_count=late_count,
-                loyalty_cards=loyalty_cards,
-                cancelled_count=cancelled_count,
-                plan_revenue=plan_revenue,
-                dish_sales=dish_sales,
-                discount_checks=discount_checks,
-            )
-
-            # Рассчитываем KPI-бонус
-            kpi_result = kpi_calc.calculate_employee(
-                employee_name=emp_name,
-                metrics=metrics,
-                shift_locations=shift_locations,
-                month=month,
-            )
-
-            if kpi_result:
-                kpi_result['total_hours'] = round(total_hours, 1)
-                # Стабильный ключ iiko — для мёржа на странице ЗП (см.
-                # bonus_calculate: по имени-снимку переименованный сотрудник
-                # разрывался на двух)
-                kpi_result['employee_id'] = emp_id
-                results.append(kpi_result)
-                total_premium += kpi_result['total_premium']
-
-            processed_employees += 1
-            if processed_employees == 1 or processed_employees % 3 == 0:
-                kpi_log(
-                    f"Stage employee loop: processed={processed_employees}, "
-                    f"results={len(results)}, current={emp_name}"
-                )
+            results, dishes_not_found, discounts_not_found = _kpi_employee_results(
+                kpi_calc, month, kpi_config, date_from, date_to,
+                employees_list, all_employee_metrics, log=kpi_log)
+        except _KpiDataError as e:
+            return jsonify({'error': str(e)}), 500
+        total_premium = sum(r['total_premium'] for r in results)
 
         # Сортируем по убыванию премии
         results.sort(key=lambda x: x['total_premium'], reverse=True)
@@ -1243,26 +1490,6 @@ def kpi_calculate():
 
         # kpi_names из конфига месяца
         kpi_names = {k: v.get('name', k) for k, v in kpi_config.items()}
-
-        # Блюда, которых за период не оказалось НИ У КОГО: обычно переименовали
-        # позицию в iiko, и настройка KPI показывает на несуществующее имя —
-        # молча считать такой KPI нулём нельзя, страница про это предупреждает
-        sold_dishes = {normalize_dish_name(d)
-                       for rows in dish_sales_data.values() for d in (rows or {})}
-        dishes_not_found = [d for d in wanted_dishes
-                            if normalize_dish_name(d) not in sold_dishes]
-        if dishes_not_found:
-            kpi_log(f"Stage dishes: ne nadeno v prodazhakh: {dishes_not_found}")
-
-        # Скидки KPI, которых за период не провёл НИКТО: либо скидку ещё не
-        # проводили, либо в iiko она называется иначе, чем в каталоге метрик, —
-        # страница предупреждает, а не показывает молча ноль
-        applied_discounts = {normalize_discount_name(d)
-                             for rows in discount_data.values() for d in (rows or {})}
-        discounts_not_found = [d for d in wanted_discounts
-                               if normalize_discount_name(d) not in applied_discounts]
-        if discounts_not_found:
-            kpi_log(f"Stage discounts: ne provodilis' za period: {discounts_not_found}")
 
         kpi_log(f"Stage final complete: results={len(results)}, total_premium={total_premium:.0f}")
         print(f"[OK] KPI calculated for {len(results)} employees, total premium: {total_premium:.0f}")

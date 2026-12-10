@@ -12,6 +12,10 @@
 4. Доля плана: кроме личных продаж / план — выручка смен / план, как на «Расчёт ЗП».
 5. Страница: «Как считается», «Прочее» в долях, лучший — только по качеству,
    имена экранируются.
+
+2026-12-10 (3), просьба владельца: KPI — процент выполнения как множитель ЗП, по
+всей сети, тот же расчёт, что на «Расчёт ЗП»; страница открывается на «Сравнении»,
+выбраны все, люди — строками, сортировка по колонкам.
 """
 
 import os
@@ -191,11 +195,20 @@ class _Olap:
     def get_kitchen_sales_by_waiter_report(self, a, b, bar):
         return self._maybe('kitchen', {'data': []})
 
-    def get_cancelled_orders_by_waiter(self, a, b, bar):
+    def get_cancelled_orders_by_waiter(self, a, b, bar=None):
         return self._maybe('cancelled', {'data': []})
 
-    def get_new_loyalty_cards_by_waiter(self, a, b, bar):
+    def get_new_loyalty_cards_by_waiter(self, a, b, bar=None):
         return self._maybe('loyalty_cards', {'Иван Петров': 3})
+
+    # KPI — по всей сети, без бара (как /api/kpi-calculate): розлив 60 из 100 тыс. ₽
+    def get_kpi_olap_data(self, a, b):
+        return self._maybe('kpi', {
+            'summary': {'Иван Петров': {'total_checks': 40, 'total_revenue': 100000.0,
+                                        'discount_sum': 0.0}},
+            'categories': {'Иван Петров': [
+                {'category': 'Напитки Розлив', 'revenue': 60000.0, 'cost': 0.0, 'markup': 0.0,
+                 'checks': 30}]}})
 
 
 class _Iiko:
@@ -221,11 +234,43 @@ class _Iiko:
                        'shift_locations': {s['date']: s['location'] for s in sh}, 'shifts': sh}}
 
 
-def _client(monkeypatch, olap=_Olap, iiko=_Iiko):
+# Цели KPI октября 2026 на всех точках: доля розлива 60 % (мин 40 %) и новые карты
+# 2 за смену (мин 0). У Ивана по сети розлив 60 % -> ×1, карты 3 / 3 смены = 1 -> ×0,5:
+# выполнение (1 + 0,5) / 2 = 75 %.
+KPI_LOCS = ['Кременчугская', 'Варшавская', 'Лиговский', 'Большой пр В.О.']
+KPI_OCT = {
+    'kpi_config': {'kpi1': {'metric': 'draft_share', 'name': 'Доля розлива (%)'},
+                   'kpi2': {'metric': 'loyalty_cards_count', 'name': 'Новые карты (шт)',
+                            'per_shift': True}},
+    **{loc: {'kpi1': {'target': 60, 'min': 40}, 'kpi2': {'target': 2, 'min': 0}}
+       for loc in KPI_LOCS},
+}
+
+
+def _kpi_targets(monkeypatch, tmp_path, months):
+    import json
+
+    import core.kpi_calculator as kc
+    path = tmp_path / 'kpi_targets.json'
+    path.write_text(json.dumps({'defaults': {'norm_shifts': 15, 'kpi_pool': 15000,
+                                             'base_premium': 5000, 'max_ratio': 2},
+                                'months': months}, ensure_ascii=False), encoding='utf-8')
+    monkeypatch.setattr(kc, '_reader', kc.KpiTargetsReader(str(path)))
+    monkeypatch.setattr(kc, 'clear_kpi_cache', lambda: None)
+    import routes.employee as emp
+    monkeypatch.setattr(emp, 'clear_kpi_cache', lambda: None)
+
+
+def _client(monkeypatch, olap=_Olap, iiko=_Iiko, months=None):
     from flask import Flask
 
     import routes
     import routes.employee as emp
+    import tempfile
+    from pathlib import Path
+
+    _kpi_targets(monkeypatch, Path(tempfile.mkdtemp()),
+                 {'2026-10': KPI_OCT} if months is None else months)
 
     monkeypatch.setattr(emp, 'OlapReports', olap)
     monkeypatch.setattr(emp, 'IikoAPI', iiko)
@@ -303,6 +348,91 @@ def test_compare_uses_the_same_card(monkeypatch):
                 'revenue_per_hour', 'draft_share', 'other_bar_shifts'):
         assert ivan[key] == one[key], key
     assert cmp_['bar'] == 'Лиговский' and cmp_['warnings'] == []
+    assert ivan['kpi'] == {k: one['kpi'][k] for k in ('status', 'percent', 'premium')} | {
+        'months': [{k: v for k, v in m.items() if k != 'result'} for m in one['kpi']['months']]}
+    assert cmp_['employees'][1]['kpi']['status'] == 'no_shifts'
+
+
+# ------------------------------------------------------------ KPI
+
+def test_kpi_percent_is_salary_multiplier():
+    from routes.employee import kpi_percent
+    # множители 1 и 0,5 -> 75 %; потолок ×2 -> 200 %; KPI без цели — 0
+    assert kpi_percent({'kpis': {'a': {'capped_ratio': 1.0}, 'b': {'capped_ratio': 0.5}}}) == 75.0
+    assert kpi_percent({'kpis': {'a': {'capped_ratio': 2.0}}}) == 200.0
+    assert kpi_percent({'kpis': {'a': {'capped_ratio': 1.0}, 'b': {'capped_ratio': 0.0,
+                                                                  'no_targets': True}}}) == 50.0
+    assert kpi_percent({'kpis': {}}) is None and kpi_percent(None) is None
+
+
+def test_month_segments():
+    from routes.employee import _month_segments
+    assert _month_segments('2026-11-28', '2026-12-03') == [
+        ('2026-11-28', '2026-11-30', '2026-11'), ('2026-12-01', '2026-12-03', '2026-12')]
+    assert _month_segments('2026-12-01', '2026-12-31') == [('2026-12-01', '2026-12-31', '2026-12')]
+    assert len(_month_segments('2026-01-15', '2026-04-02')) == 4
+
+
+def test_kpi_is_network_wide_and_same_as_salary(monkeypatch):
+    client = _client(monkeypatch)
+    on_bar = client.post('/api/employee-analytics', json=dict(
+        BODY, employee_name='Иван Петров', bar='ligovskiy')).get_json()
+    network = client.post('/api/employee-analytics', json=dict(
+        BODY, employee_name='Иван Петров')).get_json()
+    for m in (on_bar, network):
+        assert m['kpi']['status'] == 'ok'
+        assert m['kpi']['percent'] == 75.0          # бар полосы KPI не меняет
+        # премия = (1 + 0,5) × 7 500 ₽ × 3 смены / 15 = 2 250 ₽
+        assert m['kpi']['premium'] == 2250.0
+        assert m['kpi_meta']['scope'] == 'network'
+    detail = network['kpi']['months'][0]['result']
+    assert detail['kpis']['kpi1']['capped_ratio'] == 1.0
+    assert detail['kpis']['kpi2']['capped_ratio'] == 0.5
+    assert 'available_metrics' in network['kpi_meta']
+
+    # тот же месяц на «Расчёт ЗП» — та же премия и те же множители
+    sal = client.post('/api/kpi-calculate', json=BODY).get_json()
+    ivan = next(e for e in sal['employees'] if e['employee_id'] == 'e1')
+    assert ivan['total_premium'] == 2250.0
+    assert {k: r['capped_ratio'] for k, r in ivan['kpis'].items()} == {'kpi1': 1.0, 'kpi2': 0.5}
+
+
+def test_kpi_months_without_targets_and_long_periods(monkeypatch):
+    class _TwoMonths(_Iiko):
+        def get_employee_metrics_from_shifts(self, date_from, date_to):
+            sh = [
+                {'date': '2026-10-30', 'location': 'Лиговский', 'hours': 10.0, 'is_late': False,
+                 'revenue': 30000.0},
+                {'date': '2026-11-01', 'location': 'Лиговский', 'hours': 10.0, 'is_late': False,
+                 'revenue': 30000.0},
+            ]
+            return {'e1': {'shifts_count': 2, 'total_hours': 20.0, 'late_count': 0,
+                           'total_revenue': 60000.0,
+                           'shift_locations': {s['date']: s['location'] for s in sh}, 'shifts': sh}}
+
+    client = _client(monkeypatch, iiko=_TwoMonths)
+    m = client.post('/api/employee-analytics', json={
+        'date_from': '2026-10-30', 'date_to': '2026-11-02', 'employee_name': 'Иван Петров'}).get_json()
+    october, november = m['kpi']['months']
+    assert october['status'] == 'ok' and november['status'] == 'no_targets'
+    # октябрь: одна смена, 3 карты -> 3 за смену -> ×1,5; розлив ×1 -> 125 %
+    assert october['percent'] == 125.0 and m['kpi']['percent'] == 125.0
+    assert any('Нет KPI-целей за ноябрь 2026' in w for w in m['warnings'])
+
+    m = client.post('/api/employee-analytics', json={
+        'date_from': '2026-06-01', 'date_to': '2026-10-31', 'employee_name': 'Иван Петров'}).get_json()
+    assert m['kpi'] is None
+    assert any('KPI считается помесячно' in w for w in m['warnings'])
+
+
+def test_kpi_failure_does_not_break_the_card(monkeypatch):
+    class _NoKpi(_Olap):
+        fail = ('kpi',)
+
+    m = _client(monkeypatch, olap=_NoKpi).post('/api/employee-analytics', json=dict(
+        BODY, employee_name='Иван Петров')).get_json()
+    assert m['total_revenue'] == 20000 and m['kpi']['status'] == 'error'
+    assert any('KPI за октябрь 2026 не посчитан' in w for w in m['warnings'])
 
 
 # ------------------------------------------------------------ страница
@@ -327,14 +457,41 @@ def test_page_shows_other_share_and_warnings():
 
 def test_compare_best_only_for_quality_metrics():
     js = _read('static/js/employee/employee.js')
-    block = re.search(r'const COMPARE_ROWS = \[(.*?)\];', js, re.S).group(1)
-    rows = dict(re.findall(r"key: '(\w+)'[^}]*?best: (-?\w+)", block))
-    for volume in ('total_revenue', 'total_checks', 'shifts_count', 'work_hours',
-                   'draft_share', 'bottles_share', 'kitchen_share'):
-        assert rows.get(volume) == 'null', volume
-    for quality in ('avg_check', 'revenue_per_hour', 'shift_plan_percent'):
-        assert rows.get(quality) == '1', quality
-    assert rows.get('late_count') == '-1'           # опозданий лучше меньше (доля смен)
+    block = re.search(r'const COMPARE_COLS = \[(.*?)\];', js, re.S).group(1)
+    cols = dict(re.findall(r"key: '(\w+)'[^}]*?best: (-?\w+)", block))
+    for volume in ('total_revenue', 'total_checks', 'shifts_count', 'loyalty_cards_count',
+                   'draft_share', 'discount_percent', 'cancelled_count'):
+        assert cols.get(volume) == 'null', volume
+    for quality in ('kpi', 'avg_check', 'revenue_per_hour', 'shift_plan_percent', 'avg_markup'):
+        assert cols.get(quality) == '1', quality
+    assert cols.get('late_count') == '-1'           # опозданий лучше меньше (доля смен)
+    assert list(cols)[0] == 'kpi'                   # KPI — первая колонка
+
+
+def test_page_opens_on_compare_with_everyone_selected():
+    html = _read('templates/employee.html')
+    js = _read('static/js/employee/employee.js')
+    # «Сравнение» — первая вкладка и открыта; «Сотрудник» скрыт до ссылки с ?employee=
+    assert html.index('id="emTabCmp"') < html.index('id="emTabOne"')
+    assert re.search(r'id="emTabCmp"[^>]*aria-selected="true"', html, re.S)
+    assert re.search(r'id="emPanelOne"[^>]*hidden', html)
+    assert "let activeTab = urlEmployee ? 'analysis' : 'compare';" in js
+    assert 'let compareAll = true;' in js
+    assert "let cmpSort = { key: 'kpi', dir: -1 };" in js
+    assert 'id="emCmpAll"' in html and 'id="emCmpNone"' in html
+    # бар и период — только общая полоса сверху
+    assert 'kultura_strip(' in html and 'type="date"' not in html
+
+
+def test_page_shows_kpi_with_the_salary_breakdown():
+    html = _read('templates/employee.html')
+    js = _read('static/js/employee/employee.js')
+    css = _read('static/employee/employee.css')
+    assert '/static/js/shared/kpi_breakdown.js' in html
+    assert '/static/shared/kpi_breakdown.css' in html
+    assert 'KpiBreakdown.render' in js
+    assert 'body.employee-page .kb' in css           # токены блока — в палитре страницы
+    assert 'по всей сети' in js
 
 
 def test_page_escapes_names():

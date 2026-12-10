@@ -8,9 +8,13 @@
  * изменений — один запрос после паузы, устаревший ответ отбрасывается
  * (static/js/shared/strip_runner.js).
  *
- * Вкладки:
- *   «Сотрудник» — /api/employee-analytics: продажи, доли, план, смены, чеки и скидки, топ;
- *   «Сравнение» — /api/employee-compare: таблица «показатель x человек».
+ * Вкладки (с 2026-12-10 (3) страница открывается на «Сравнении», выбраны все):
+ *   «Сравнение» — /api/employee-compare: люди строками, показатели колонками, сортировка
+ *     кликом по заголовку (как бармены на «Розливе»), по умолчанию — по KPI; клик по
+ *     строке открывает этого человека во вкладке «Сотрудник»;
+ *   «Сотрудник» — /api/employee-analytics: KPI, продажи, доли, план, смены, чеки, топ.
+ * KPI — процент выполнения как множитель ЗП, всегда по всей сети (бар полосы на него не
+ * влияет), тот же расчёт, что на «Расчёт ЗП» (routes/employee.py, _kpi_by_employee).
  * Пояснения расчётов свёрнуты в «Как считается» у своего блока (CLAUDE.md, п. 1).
  * Имена и названия из iiko — только через esc(). Без эмодзи. Формулы — docs/employee.md.
  */
@@ -26,7 +30,14 @@
     let currentData = null;
     const selectedEmployees = new Set();
     let compareNames = [];              // имена в чипах сравнения (индекс — data-idx)
-    let activeTab = 'analysis';
+    // Ссылка с ?employee= открывает этого человека; без неё — сравнение всех.
+    const urlEmployee = new URLSearchParams(window.location.search).get('employee') || '';
+    let activeTab = urlEmployee ? 'analysis' : 'compare';
+    // «Выбраны все»: пока человек сам не снял или не добавил кого-то, сравниваются все из
+    // списка за бар и период — и при смене периода тоже все из нового списка.
+    let compareAll = true;
+    let cmpSort = { key: 'kpi', dir: -1 };
+    let lastCompare = null;             // {data, sc} — перерисовать таблицу при сортировке
     // Бар или период сменились, пока вкладка была скрыта: досчитать при открытии вкладки,
     // а не гонять iiko за невидимый расчёт.
     let analysisDirty = false;
@@ -131,7 +142,8 @@
 
     // ===================== ВКЛАДКИ =====================
 
-    function switchTab(tab) {
+    // keepUrl — открытие страницы: адрес уже такой, какой нужен (?employee= ещё не в списке).
+    function switchTab(tab, keepUrl) {
         activeTab = tab;
         document.querySelectorAll('#emTabs .av-tab').forEach(btn => {
             const on = btn.dataset.tab === tab;
@@ -140,6 +152,8 @@
         });
         $('emPanelOne').hidden = tab !== 'analysis';
         $('emPanelCmp').hidden = tab !== 'compare';
+        // Человек в адресе — только на его вкладке: перезагрузка открывает то же, что видно.
+        if (!keepUrl) K.writeUrl({ employee: tab === 'analysis' ? (selectedEmployee() || null) : null });
         if (tab === 'analysis' && analysisDirty) requestAnalysis();
         if (tab === 'compare' && compareDirty) requestComparison();
     }
@@ -175,6 +189,8 @@
             employeesList = (res.data && res.data.employees) || [];
             renderEmployeeSelect();
             renderEmployeeChips();
+            // «Выбраны все» — сравнение по новому списку, сразу (первое открытие и смена периода)
+            if (compareAll) requestComparison(true);
             const where = res.sc.iikoBar ? res.sc.barName : 'все бары';
             setListCaption(employeesList.length
                 ? 'в списке ' + employeesList.length + ' — кто продавал разливное: '
@@ -186,6 +202,7 @@
             employeesList = [];
             renderEmployeeSelect('Ошибка загрузки списка');
             renderEmployeeChips();
+            if (compareAll) requestComparison();
             setListCaption('список не загрузился: ' + error.message);
         }
     });
@@ -292,6 +309,157 @@
             + '%"></i><b style="left:' + (100 / max * 100).toFixed(1) + '%"></b></span>';
     }
 
+    // ===================== KPI =====================
+    // Процент выполнения = множитель ЗП x 100: мин = 0 %, цель = 100 %, потолок 200 %.
+    const KPI_STATUS = {
+        no_shifts: 'кассовых смен за период нет — KPI не считается',
+        no_target_shifts: 'смены только на точках без KPI-целей',
+        no_targets: 'KPI-цели на этот месяц не заданы',
+        error: 'iiko не ответил — KPI не посчитан'
+    };
+
+    function kpiPercent(e) {
+        const k = e && e.kpi;
+        return k && k.status === 'ok' && k.percent !== null && k.percent !== undefined ? Number(k.percent) : null;
+    }
+
+    function kpiReason(e) {
+        if (!e.kpi) return e.employee_found === false ? 'нет в списке сотрудников iiko' : 'KPI не считался';
+        return KPI_STATUS[e.kpi.status] || 'KPI не посчитан';
+    }
+
+    // Цвет KPI: цель выполнена (100 % и выше) — зелёный, между минимумом и целью — жёлтый,
+    // минимум не достигнут (0 %) — красный.
+    function kpiClass(v) {
+        return v >= 100 ? 'em-meter-ok' : v > 0 ? 'em-meter-under' : 'em-meter-low';
+    }
+
+    // Шкала 0–200 % с чертой на 100 % (цель); выше 200 % множитель не растёт.
+    function kpiMeter(percent) {
+        const v = Math.min(200, Math.max(0, Number(percent) || 0));
+        return '<span class="av-meter"><i class="' + kpiClass(v) + '" style="width:' + (v / 2).toFixed(1)
+            + '%"></i><b style="left:50%"></b></span>';
+    }
+
+    function kpiNum(v, dec) {
+        return new Intl.NumberFormat('ru-RU', { maximumFractionDigits: Math.max(0, dec || 0) }).format(Number(v) || 0);
+    }
+
+    // «60%», «2 650 ₽», «8 шт» — единица метрики; у штучных KPI — за смены человека.
+    function kpiValue(v, dec, unit) {
+        if (!unit) return kpiNum(v, dec);
+        return kpiNum(v, dec) + (unit === '%' ? '' : NBSP) + unit;
+    }
+
+    function kpiSub(r) {
+        if (r.no_dishes) return 'блюда для показателя не выбраны — 0%';
+        if (r.no_targets) return 'на точках его смен цели нет — 0%';
+        if (r.per_shift) {
+            const unit = String(r.unit || '').replace('/смену', '');
+            const dec = r.period_decimals || 0;
+            return 'факт ' + kpiValue(r.fact_raw, dec, unit) + ' · цель ' + kpiValue(r.target_period, dec, unit)
+                + ' · мин ' + kpiValue(r.min_period, dec, unit) + ' за '
+                + count(r.shifts_divisor || 0, 'смену', 'смены', 'смен');
+        }
+        const dec = r.decimals == null ? 1 : r.decimals;
+        return 'факт ' + kpiValue(r.fact, dec, r.unit) + ' · цель ' + kpiValue(r.target, dec, r.unit)
+            + ' · мин ' + kpiValue(r.min, dec, r.unit);
+    }
+
+    function kpiKeys(kpis) {
+        return Object.keys(kpis || {}).sort((a, b) =>
+            (parseInt(a.replace(/\D/g, ''), 10) || 0) - (parseInt(b.replace(/\D/g, ''), 10) || 0));
+    }
+
+    function kpiRow(d) {
+        const v = kpiPercent(d);
+        if (v === null) return kvRow('KPI', '—', kpiReason(d), 'em-kv-v-dim');
+        return kvRow('KPI', pct(v), 'выполнение по всей сети, как на «Расчёт ЗП»', '', kpiMeter(v));
+    }
+
+    // Карточка KPI: по каждому показателю — множитель в процентах и факт против цели.
+    // Чек премии и линейки (общий блок «Расчёта ЗП») — в «Как считается».
+    function kpiCard(d) {
+        const k = d.kpi;
+        const months = ((k && k.months) || []).filter(m => m.status === 'ok' && m.result);
+        if (!months.length) return '';
+        const several = months.length > 1;
+        const blocks = months.map(m => {
+            const r = m.result;
+            const rows = kpiKeys(r.kpis).map(key => {
+                const row = r.kpis[key];
+                const v = (Number(row.capped_ratio) || 0) * 100;
+                return '<div class="av-li"><span class="av-li-n"><span class="av-li-t">' + esc(row.name) + '</span>'
+                    + '<span class="av-li-s">' + esc(kpiSub(row)) + '</span></span>'
+                    + '<span class="av-bar em-tickbar"><i class="' + kpiClass(v) + '" style="width:'
+                    + (Math.min(200, v) / 2).toFixed(1) + '%"></i><b></b></span>'
+                    + '<span class="av-li-v em-w64">' + pct(v) + '</span></div>';
+            }).join('');
+            const head = several
+                ? '<div class="em-sub"><span class="em-sub-t">' + esc(monthLabel(d, m.month)) + '</span>'
+                    + '<span class="em-sub-line"></span><span class="em-sub-s">' + pct(m.percent) + ' · '
+                    + count(m.total_shifts, 'смена', 'смены', 'смен') + '</span></div>'
+                : '';
+            return head + '<div class="av-list">' + rows + '</div>';
+        });
+        const kbHosts = months.map((m, mi) => '<div class="em-kb" data-kb="' + mi + '"></div>').join('');
+        return '<article class="av-card">'
+            + '<div class="av-card-h"><h3 class="av-card-t">KPI</h3><span class="av-card-s">'
+            + pct(k.percent) + ' выполнения · по всей сети</span></div>'
+            + blocks.join('')
+            + '<details class="av-how"><summary>Как считается</summary><div class="av-how-in">'
+            + '<p>Выполнение показателя — его множитель премии на «Расчёт ЗП» в процентах: '
+            + '(факт − минимум) / (цель − минимум). Минимум — 0%, цель — 100%, больше 200% не засчитывается. '
+            + 'Итог — среднее по всем показателям месяца; показатель без цели на точках его смен — 0%.</p>'
+            + '<p>KPI всегда по всей сети: бар в полосе на него не влияет. Цели взвешены по его сменам на '
+            + 'точках, продажи — со всех баров. Штучные показатели (карты, отзывы, отмены) — на кассовую '
+            + 'смену: факт / смены против цели за смену; на экране — в штуках за его смены.</p>'
+            + '<p>Цели месячные: период на стыке месяцев считается по каждому месяцу со своими целями, '
+            + 'итог — среднее, взвешенное по сменам на точках с целями. Премия ниже — по формуле ЗП за '
+            + 'выбранные дни; за неполный месяц она меньше месячной.</p>'
+            + kbHosts
+            + '</div></details>'
+            + '</article>';
+    }
+
+    function monthLabel(d, month) {
+        const meta = ((d.kpi_meta && d.kpi_meta.months) || []).find(m => m.month === month);
+        const label = meta ? meta.label : month;
+        return label.charAt(0).toUpperCase() + label.slice(1);
+    }
+
+    // Общий блок «Расчёта ЗП» (static/js/shared/kpi_breakdown.js): чек премии и линейки.
+    function renderKpiBreakdowns(d, sc) {
+        if (!window.KpiBreakdown || !d.kpi) return;
+        const meta = d.kpi_meta || {};
+        const defaults = meta.defaults || {};
+        const months = (d.kpi.months || []).filter(m => m.status === 'ok' && m.result);
+        months.forEach((m, mi) => {
+            const host = document.querySelector('#results .em-kb[data-kb="' + mi + '"]');
+            if (!host) return;
+            const r = m.result;
+            const mm = (meta.months || []).find(x => x.month === m.month) || {};
+            const spl = r.shifts_per_location || {};
+            window.KpiBreakdown.render(host, {
+                title: 'KPI-премия за ' + (months.length > 1 ? mm.label || m.month : periodPhrase(sc)),
+                total: r.total_premium,
+                koef: r.koef,
+                totalShifts: r.total_shifts,
+                allShifts: Object.keys(spl).reduce((a, key) => a + (spl[key] || 0), 0),
+                norm: defaults.norm_shifts || 15,
+                pool: r.kpi_pool != null ? r.kpi_pool : null,
+                basePerKpi: r.base_per_kpi || 0,
+                maxRatio: defaults.max_ratio || 2,
+                shiftsPerLocation: spl,
+                catalog: meta.available_metrics || {},
+                dishesNotFound: mm.dishes_not_found || [],
+                discountsNotFound: mm.discounts_not_found || [],
+                plan: null,
+                items: kpiKeys(r.kpis).map(key => r.kpis[key])
+            });
+        });
+    }
+
     function heroCard(d, sc) {
         const parts = categoryParts(d);
         const split = parts.filter(p => p.share > 0).map(p =>
@@ -335,7 +503,8 @@
             + (split ? '<div class="av-split" role="img" aria-label="Доли продаж">' + split + '</div>' : '')
             + '<div class="av-keys">' + keys + '</div>'
             + '</div>'
-            + '<div class="av-hero-r"><div class="av-kv">' + planRow + ownRow + shiftRow + lateRow + '</div></div>'
+            + '<div class="av-hero-r"><div class="av-kv">' + kpiRow(d) + planRow + ownRow + shiftRow + lateRow
+            + '</div></div>'
             + '</div>'
             + '<details class="av-how"><summary>Как считается</summary><div class="av-how-in"><ul>'
             + '<li><b>Личные продажи</b> — чеки, которые сотрудник пробил сам (поле iiko «Авторизовал»), '
@@ -348,6 +517,8 @@
             + 'Так выполнение плана считает «Расчёт ЗП».</li>'
             + '<li><b>Личный вклад в план</b> = личные продажи / тот же план. В смену вдвоём у каждого меньше 100%.</li>'
             + '<li><b>Опоздание</b> — касса открыта позже 14:30.</li>'
+            + '<li><b>KPI</b> — выполнение целей месяца по всей сети, как множитель премии на «Расчёт ЗП»: '
+            + 'цель = 100%, минимум = 0%; подробно — в карточке KPI.</li>'
             + '</ul></div></details>'
             + '</article>';
     }
@@ -426,9 +597,11 @@
         }
         hideMsg($('emMsg'));
         box.innerHTML = heroCard(d, sc)
+            + kpiCard(d)
             + '<div class="av-row av-two">' + mixCard(d) + checksCard(d) + '</div>'
             + topCard(d);
         box.hidden = false;
+        renderKpiBreakdowns(d, sc);
         const btn = $('emDiscBtn');
         if (btn) btn.addEventListener('click', () => openDiscounts(btn));
     }
@@ -526,17 +699,22 @@
     }
 
     // ===================== СРАВНЕНИЕ =====================
-    // Тот же период и бар полосы, что у анализа (отдельного календаря нет). Считается сразу,
-    // когда выбрано двое и больше, и при смене бара или периода.
+    // Тот же период и бар полосы, что у анализа (отдельного календаря нет). По умолчанию
+    // выбраны все из списка за бар и период; считается сразу, когда выбрано двое и больше.
 
     function renderEmployeeChips() {
         const grid = $('employees-grid');
+        if (compareAll) {
+            selectedEmployees.clear();
+            employeesList.forEach(n => selectedEmployees.add(n));
+        }
         compareNames = employeesList.slice();
         selectedEmployees.forEach(n => {
             if (compareNames.indexOf(n) === -1) compareNames.push(n);
         });
         if (!compareNames.length) {
             grid.innerHTML = '<span class="em-chips-empty">Нет сотрудников за период</span>';
+            updateCompareCaption();
             return;
         }
         grid.innerHTML = compareNames.map((n, i) =>
@@ -550,16 +728,27 @@
 
     function updateCompareCaption() {
         const n = selectedEmployees.size;
+        const total = compareNames.length;
         $('emCmpN').textContent = n ? String(n) : '';
         $('emCmpCaption').textContent = n < 2
             ? 'выбрано ' + n + ' — нужно двое и больше'
-            : 'выбрано ' + n + ' — сравнение за бар и период из полосы';
+            : (n === total ? 'выбраны все — ' + n : 'выбрано ' + n + ' из ' + total);
+        $('emCmpAll').disabled = total > 0 && n === total;
+        $('emCmpNone').disabled = n === 0;
     }
 
     function toggleEmployee(n, el) {
         if (selectedEmployees.has(n)) selectedEmployees.delete(n); else selectedEmployees.add(n);
         el.setAttribute('aria-pressed', selectedEmployees.has(n) ? 'true' : 'false');
+        compareAll = employeesList.length > 0 && employeesList.every(x => selectedEmployees.has(x));
         updateCompareCaption();
+        requestComparison();
+    }
+
+    function selectAll(all) {
+        compareAll = all;
+        selectedEmployees.clear();
+        renderEmployeeChips();
         requestComparison();
     }
 
@@ -579,22 +768,30 @@
             $('emCmpWarn').hidden = true;
             showMsg($('emCmpMsg'), 'Сравниваю ' + count(selectedEmployees.size, 'сотрудника', 'сотрудников', 'сотрудников')
                 + ': ' + esc(periodPhrase(sc)) + ', ' + esc(sc.barName) + '…'
-                + '<span class="em-msg-s">живой запрос в iiko</span>', 'busy');
+                + '<span class="em-msg-s">живой запрос в iiko: продажи, смены и KPI — обычно до минуты</span>', 'busy');
         },
-        onDone: (res) => renderComparison(res.data, res.sc),
+        onDone: (res) => {
+            lastCompare = res;
+            renderComparison(res.data, res.sc);
+        },
         onError: (error) => {
             console.error('Error:', error);
             showMsg($('emCmpMsg'), 'Не посчиталось: ' + esc(error.message), 'err');
         }
     });
 
-    function requestComparison() {
+    function requestComparison(immediate) {
         if (selectedEmployees.size < 2) {
             compareRunner.cancel();
             compareDirty = false;
+            lastCompare = null;
             $('comparison-results').hidden = true;
             $('emCmpWarn').hidden = true;
-            hideMsg($('emCmpMsg'));
+            if (compareNames.length === 1) {
+                showMsg($('emCmpMsg'), 'За период в списке один сотрудник — сравнивать не с кем', '');
+            } else {
+                hideMsg($('emCmpMsg'));
+            }
             return;
         }
         if (activeTab !== 'compare') {
@@ -602,41 +799,47 @@
             return;
         }
         compareDirty = false;
-        compareRunner.schedule();
+        if (immediate) compareRunner.now(); else compareRunner.schedule();
     }
 
-    // Строки сравнения. best: 1 — лучше больше, -1 — лучше меньше, null — без оценки.
-    // Лучший отмечается только у показателей качества: выручка, чеки, смены и часы зависят
-    // от того, сколько человек работал, а доли — структура продаж, а не оценка.
-    // value(e) — число для сравнения (null — нечего сравнивать), show(e) — текст ячейки.
-    const COMPARE_ROWS = [
+    // Колонки сравнения: люди — строки, показатели — колонки (как бармены на «Розливе»).
+    // best: 1 — лучше больше, -1 — лучше меньше, null — без оценки. Лучший отмечается только
+    // у показателей качества: продажи, чеки и смены зависят от того, сколько человек работал,
+    // а доли — структура продаж, а не оценка. value(e) — число для сравнения и сортировки
+    // (null — нечего сравнивать, такие строки при сортировке всегда внизу), show(e) — ячейка.
+    const COMPARE_COLS = [
         { group: 'Качество', note: 'сравнимо при разном числе смен' },
-        { key: 'avg_check', label: 'Средний чек', show: e => rub(e.avg_check), best: 1 },
-        { key: 'revenue_per_hour', label: 'Продажи в час', show: e => rub(e.revenue_per_hour),
-            value: e => (Number(e.work_hours) > 0 ? Number(e.revenue_per_hour) : null), best: 1 },
-        { key: 'revenue_per_shift', label: 'Продажи за смену', show: e => rub(e.revenue_per_shift),
-            value: e => (Number(e.shifts_count) > 0 ? Number(e.revenue_per_shift) : null), best: 1 },
+        { key: 'kpi', label: 'KPI', sub: 'вся сеть', show: e => pct(kpiPercent(e)), value: kpiPercent,
+            best: 1, meter: 'kpi' },
         { key: 'shift_plan_percent', label: 'План смен', show: e => pct(e.shift_plan_percent),
             value: e => (Number(e.plan_revenue) > 0 ? Number(e.shift_plan_percent) : null), best: 1 },
-        { key: 'avg_markup', label: 'Наценка', show: e => pct0(e.avg_markup), best: 1 },
+        { key: 'avg_check', label: 'Средний чек', show: e => rub(e.avg_check),
+            value: e => (Number(e.total_checks) > 0 ? Number(e.avg_check) : null), best: 1 },
+        { key: 'revenue_per_hour', label: 'В час', show: e => rub(e.revenue_per_hour),
+            value: e => (Number(e.work_hours) > 0 ? Number(e.revenue_per_hour) : null), best: 1 },
+        { key: 'avg_markup', label: 'Наценка', show: e => pct0(e.avg_markup),
+            value: e => (Number(e.total_revenue) > 0 ? Number(e.avg_markup) : null), best: 1 },
         { key: 'late_count', label: 'Опоздания', show: e => n0(e.late_count) + ' из ' + n0(e.shifts_count),
             value: e => (Number(e.shifts_count) > 0 ? Number(e.late_count) / Number(e.shifts_count) : null), best: -1 },
-        { group: 'Объём', note: 'зависит от того, сколько человек работал' },
-        { key: 'total_revenue', label: 'Личные продажи', show: e => rub(e.total_revenue), best: null },
+        { group: 'Объём', note: 'зависит от числа смен' },
+        { key: 'total_revenue', label: 'Продажи', show: e => rub(e.total_revenue), best: null },
         { key: 'total_checks', label: 'Чеков', show: e => n0(e.total_checks), best: null },
-        { key: 'shifts_count', label: 'Смен', show: e => n0(e.shifts_count), best: null },
-        { key: 'work_hours', label: 'Часов', show: e => hrs(e.work_hours), best: null },
-        { key: 'plan_fact_percent', label: 'Личный вклад в план', show: e => pct(e.plan_fact_percent),
-            value: e => (Number(e.plan_revenue) > 0 ? Number(e.plan_fact_percent) : null), best: null },
+        { key: 'shifts_count', label: 'Смен', show: e => n0(e.shifts_count) + '<small>' + hrs(e.work_hours) + '</small>',
+            best: null },
         { key: 'loyalty_cards_count', label: 'Новые карты', show: e => n0(e.loyalty_cards_count), best: null },
-        { group: 'Структура продаж', note: 'доля личных продаж, без оценки' },
-        { key: 'draft_share', label: 'Розлив', show: e => pct(e.draft_share), best: null },
-        { key: 'bottles_share', label: 'Фасовка', show: e => pct(e.bottles_share), best: null },
-        { key: 'kitchen_share', label: 'Кухня', show: e => pct(e.kitchen_share), best: null },
-        { key: 'other_share', label: 'Прочее', show: e => pct(e.other_share), best: null },
+        { group: 'Структура', note: 'без оценки' },
+        { key: 'draft_share', label: 'Розлив', sub: 'и доли', show: e => pct(e.draft_share), best: null,
+            meter: 'split' },
         { key: 'discount_percent', label: 'Скидки', show: e => pct(e.discount_percent), best: null },
         { key: 'cancelled_count', label: 'Отмены', show: e => n0(e.cancelled_count), best: null }
     ];
+    const NAME_COL = { key: 'name', label: 'Сотрудник', best: null };
+
+    function colValue(col, e) {
+        if (col.key === 'name') return e.name;
+        const v = col.value ? col.value(e) : Number(e[col.key]);
+        return v === null || v === undefined || (typeof v === 'number' && isNaN(v)) ? null : v;
+    }
 
     // Индекс единственного лучшего или -1 (меньше двух значений или ничья — без отметки).
     function bestIndex(values, dir) {
@@ -647,31 +850,87 @@
         return winners.length === 1 ? winners[0].i : -1;
     }
 
+    // Порядок строк: по выбранной колонке; пустые значения — всегда внизу, ничья — по имени.
+    function sortedPeople(emps) {
+        const col = cmpSort.key === 'name' ? NAME_COL : COMPARE_COLS.find(c => c.key === cmpSort.key) || NAME_COL;
+        return emps.slice().sort((a, b) => {
+            const av = colValue(col, a), bv = colValue(col, b);
+            if (av === null && bv === null) return a.name.localeCompare(b.name, 'ru');
+            if (av === null) return 1;
+            if (bv === null) return -1;
+            const diff = typeof av === 'string' ? av.localeCompare(bv, 'ru') : av - bv;
+            return diff ? diff * cmpSort.dir : a.name.localeCompare(b.name, 'ru');
+        });
+    }
+
+    function sortHead(col) {
+        const on = cmpSort.key === col.key;
+        const arrow = on ? (cmpSort.dir < 0 ? ' ↓' : ' ↑') : '';
+        return '<th scope="col"' + (col.key === 'name' ? ' class="em-cmp-nh"' : '')
+            + ' aria-sort="' + (on ? (cmpSort.dir < 0 ? 'descending' : 'ascending') : 'none') + '">'
+            + '<button type="button" class="em-sort' + (on ? ' is-on' : '') + '" data-sort="' + col.key + '">'
+            + col.label + arrow + '</button>'
+            + (col.sub ? '<small>' + col.sub + '</small>' : '') + '</th>';
+    }
+
+    function splitMini(e) {
+        const parts = categoryParts(e).filter(p => p.share > 0);
+        if (!parts.length) return '';
+        return '<span class="em-cmix" title="' + parts.map(p => p.label + ' ' + pct(p.share)).join(', ') + '">'
+            + parts.map(p => '<i class="' + p.cls + '" style="flex:' + p.share.toFixed(2) + ' 1 0"></i>').join('')
+            + '</span>';
+    }
+
     function compareTable(emps) {
-        const cols = emps.length + 1;
-        const head = '<tr><th></th>' + emps.map(e =>
-            '<th>' + esc(e.name) + '<small>' + count(e.shifts_count, 'смена', 'смены', 'смен') + ' · '
-            + hrs(e.work_hours) + '</small></th>').join('') + '</tr>';
-        const body = COMPARE_ROWS.map(row => {
-            if (row.group) {
-                return '<tr class="is-group"><th colspan="' + cols + '">' + row.group
-                    + '<span>' + row.note + '</span></th></tr>';
-            }
-            const values = emps.map(e => {
-                const v = row.value ? row.value(e) : Number(e[row.key]);
-                return v === null || v === undefined || isNaN(v) ? null : v;
-            });
-            const best = bestIndex(values, row.best);
-            const max = row.best === 1 ? Math.max.apply(null, values.filter(v => v !== null).concat([0])) : 0;
-            const cells = emps.map((e, i) => {
-                if (values[i] === null && row.value) return '<td class="dash">—</td>';
-                const bar = row.best === 1 && max > 0 && values[i] !== null
-                    ? '<span class="em-cbar"><i style="width:' + (Math.max(0, values[i]) / max * 100).toFixed(1) + '%"></i></span>'
-                    : '';
-                return '<td' + (i === best ? ' class="is-best"' : '') + '><span class="em-cv">' + row.show(e)
-                    + '</span>' + bar + '</td>';
+        const cols = COMPARE_COLS.filter(c => !c.group);
+        const groups = [];
+        COMPARE_COLS.forEach(c => {
+            if (c.group) groups.push({ label: c.group, note: c.note, span: 0 });
+            else groups[groups.length - 1].span += 1;
+        });
+        const people = sortedPeople(emps);
+        const values = {};
+        const best = {};
+        const max = {};
+        cols.forEach(col => {
+            values[col.key] = people.map(e => colValue(col, e));
+            best[col.key] = bestIndex(values[col.key], col.best);
+            max[col.key] = Math.max.apply(null, values[col.key].filter(v => v !== null).concat([0]));
+        });
+
+        const head = '<tr class="is-group"><th class="em-cmp-nh" rowspan="2" scope="col" aria-sort="'
+            + (cmpSort.key === 'name' ? (cmpSort.dir < 0 ? 'descending' : 'ascending') : 'none') + '">'
+            + '<button type="button" class="em-sort' + (cmpSort.key === 'name' ? ' is-on' : '') + '" data-sort="name">'
+            + 'Сотрудник' + (cmpSort.key === 'name' ? (cmpSort.dir < 0 ? ' ↓' : ' ↑') : '') + '</button></th>'
+            + groups.map(g => '<th colspan="' + g.span + '" scope="colgroup">' + g.label
+                + '<span>' + g.note + '</span></th>').join('') + '</tr>'
+            + '<tr>' + cols.map(sortHead).join('') + '</tr>';
+
+        const body = people.map((e, i) => {
+            const cells = cols.map(col => {
+                const v = values[col.key][i];
+                if (v === null && col.value) {
+                    const why = col.key === 'kpi' ? kpiReason(e) : 'нечего сравнивать';
+                    return '<td class="dash" title="' + esc(why) + '">—</td>';
+                }
+                let bar = '';
+                if (col.meter === 'kpi') {
+                    const w = Math.min(200, Math.max(0, v)) / 2;
+                    bar = '<span class="em-cbar em-cbar-t"><i class="' + kpiClass(v) + '" style="width:'
+                        + w.toFixed(1) + '%"></i><b></b></span>';
+                } else if (col.meter === 'split') {
+                    bar = splitMini(e);
+                } else if (col.best === 1 && max[col.key] > 0) {
+                    bar = '<span class="em-cbar"><i style="width:'
+                        + (Math.max(0, v) / max[col.key] * 100).toFixed(1) + '%"></i></span>';
+                }
+                return '<td' + (i === best[col.key] ? ' class="is-best"' : '') + '><span class="em-cv">'
+                    + col.show(e) + '</span>' + bar + '</td>';
             }).join('');
-            return '<tr><th scope="row">' + row.label + '</th>' + cells + '</tr>';
+            return '<tr data-idx="' + emps.indexOf(e) + '"><th scope="row"><span class="em-cmp-who">'
+                + '<span class="em-rank">' + (i + 1) + '</span>'
+                + '<button type="button" class="em-cmp-name" title="Открыть во вкладке «Сотрудник»">'
+                + esc(e.name) + '</button></span></th>' + cells + '</tr>';
         }).join('');
         return '<div class="em-cmp"><table><thead>' + head + '</thead><tbody>' + body + '</tbody></table></div>';
     }
@@ -690,31 +949,75 @@
         const box = $('comparison-results');
         box.innerHTML = '<article class="av-card">'
             + '<div class="av-card-h"><h3 class="av-card-t">Сравнение</h3><span class="av-card-s">'
-            + esc(periodPhrase(sc)) + ' · ' + esc(sc.barName) + '</span></div>'
+            + count(emps.length, 'сотрудник', 'сотрудника', 'сотрудников') + ' · '
+            + esc(periodPhrase(sc)) + ' · ' + esc(sc.barName) + ' · клик по строке — карточка</span></div>'
             + compareTable(emps)
             + '<details class="av-how"><summary>Как считается</summary><div class="av-how-in">'
-            + '<p>Точка — лучший в строке. Ставится только у показателей качества: они не зависят от того, '
-            + 'сколько человек работал. Ничья или меньше двух значений — без точки.</p>'
-            + '<p>Объём (продажи, чеки, смены, часы) и структура продаж — без оценки: больше смен — больше '
-            + 'продаж, а доли зависят от бара и гостей. Личный вклад в план — в объёме: в смену вдвоём у '
-            + 'каждого он меньше.</p>'
-            + '<p>Опоздания — доля смен, где касса открыта позже 14:30; лучше меньше. Шкала под числом — '
-            + 'доля от лучшего значения строки. Формулы показателей — во вкладке «Сотрудник».</p>'
+            + '<p><b>KPI</b> — выполнение целей месяца, как множитель премии на «Расчёт ЗП»: минимум — 0%, '
+            + 'цель — 100%, больше 200% не засчитывается; итог — среднее по показателям. Всегда по всей '
+            + 'сети: бар в полосе меняет продажи и смены в таблице, но не KPI. Прочерк — KPI не считался '
+            + '(наведите на него: почему).</p>'
+            + '<p>Сортировка — клик по заголовку колонки; пустые значения всегда внизу. Точка — лучший в '
+            + 'колонке, только у показателей качества: они не зависят от того, сколько человек работал. '
+            + 'Ничья или меньше двух значений — без точки. Шкала под числом — доля от лучшего значения '
+            + 'колонки; у KPI — от 0 до 200% с чертой на 100%: зелёный — цель выполнена, жёлтый — '
+            + 'между минимумом и целью, красный — минимум не достигнут.</p>'
+            + '<p>Объём (продажи, чеки, смены, новые карты) и структура продаж — без оценки: больше смен — '
+            + 'больше продаж, а доли зависят от бара и гостей. Опоздания — доля смен, где касса открыта '
+            + 'позже 14:30; лучше меньше. Формулы показателей — во вкладке «Сотрудник».</p>'
             + '</div></details>'
             + '</article>';
         box.hidden = false;
     }
 
+    // Клик по заголовку — сортировка; клик по строке — этот человек во вкладке «Сотрудник».
+    function onCompareClick(ev) {
+        const sortBtn = ev.target.closest('[data-sort]');
+        if (sortBtn) {
+            const key = sortBtn.dataset.sort;
+            if (cmpSort.key === key) {
+                cmpSort.dir = -cmpSort.dir;
+            } else {
+                const col = COMPARE_COLS.find(c => c.key === key);
+                // Имя и «меньше лучше» — по возрастанию, остальное — сначала большие
+                cmpSort = { key: key, dir: key === 'name' || (col && col.best === -1) ? 1 : -1 };
+            }
+            if (lastCompare) renderComparison(lastCompare.data, lastCompare.sc);
+            const again = document.querySelector('#comparison-results [data-sort="' + key + '"]');
+            if (again) again.focus();
+            return;
+        }
+        const row = ev.target.closest('tr[data-idx]');
+        if (!row || !lastCompare) return;
+        const e = (lastCompare.data.employees || [])[Number(row.dataset.idx)];
+        if (e) openEmployee(e.name);
+    }
+
+    function openEmployee(name) {
+        const select = $('employee-select');
+        if (!Array.from(select.options).some(o => o.value === name)) {
+            addOption(select, name, name + ' — нет в списке за период');
+        }
+        select.value = name;
+        analysisDirty = false;
+        switchTab('analysis');
+        requestAnalysis(true);
+        $('emTabs').scrollIntoView({ block: 'nearest' });
+    }
+
     // ===================== СТАРТ =====================
-    const urlEmployee = new URLSearchParams(window.location.search).get('employee') || '';
 
     function start() {
         wireTabs();
+        switchTab(activeTab, true);
         const select = $('employee-select');
         select.addEventListener('change', () => {
             K.writeUrl({ employee: selectedEmployee() || null });
             requestAnalysis();
         });
+        $('emCmpAll').addEventListener('click', () => selectAll(true));
+        $('emCmpNone').addEventListener('click', () => selectAll(false));
+        $('comparison-results').addEventListener('click', onCompareClick);
         $('emBackdrop').addEventListener('click', closeDrawer);
         document.addEventListener('keydown', ev => {
             if (ev.key === 'Escape' && !$('emDrawer').hidden) closeDrawer();
@@ -722,15 +1025,18 @@
         if (urlEmployee) {
             renderEmployeeSelect();
             requestAnalysis(true);   // открытие страницы — сразу, без паузы
+        } else {
+            requestAnalysis();       // подсказка «выберите сотрудника»
         }
         listRunner.now();
         if (strip) {
             // Бар и период — общий выбор сайта: любая смена пересчитывает список, анализ и
-            // сравнение (у скрытой вкладки — при её открытии).
+            // сравнение (у скрытой вкладки — при её открытии). При «выбраны все» сравнение
+            // ждёт новый список: в другом периоде могут быть другие люди.
             strip.onChange(() => {
                 listRunner.schedule();
                 requestAnalysis();
-                requestComparison();
+                if (!compareAll) requestComparison();
             });
         }
     }

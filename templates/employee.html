@@ -19,11 +19,12 @@
     <link rel="stylesheet" href="/static/dashboard/styles/mobile.css?v={{ app_version }}">
     <link rel="stylesheet" href="/static/logo.css?v={{ app_version }}">
     <link rel="stylesheet" href="/static/shared/abc_view.css?v={{ app_version }}">
+    <link rel="stylesheet" href="/static/shared/kpi_breakdown.css?v={{ app_version }}">
     <link rel="stylesheet" href="/static/employee/employee.css?v={{ app_version }}">
 </head>
 <body class="employee-page">
     {% set page_title = "Дашборд сотрудника" %}
-    {% set page_subtitle = "Выручка, смены и план человека за бар и период; сравнение нескольких" %}
+    {% set page_subtitle = "KPI, выручка, смены и план сотрудников за бар и период" %}
     {#- Полоса «Бар и период» — общая для сайта (план единого виджета,
         docs/planning/period-widget-rollout.md, этап 4): своих календарей и списка баров у
         страницы нет. Без выбора — эта неделя (ответ владельца Р2); анализ считается сразу
@@ -36,15 +37,34 @@
 
     <div class="em-wrap">
 
-        <!-- Две вкладки: один сотрудник и сравнение. Рисует static/js/employee/employee.js. -->
+        <!-- Две вкладки: сравнение (открыто по умолчанию, выбраны все) и один сотрудник;
+             ссылка с ?employee= открывает «Сотрудника». Рисует static/js/employee/employee.js. -->
         <nav class="av-tabs" id="emTabs" role="tablist" aria-label="Разделы страницы">
-            <button type="button" class="av-tab" role="tab" id="emTabOne" data-tab="analysis"
-                    aria-selected="true" aria-controls="emPanelOne">Сотрудник</button>
             <button type="button" class="av-tab" role="tab" id="emTabCmp" data-tab="compare"
-                    aria-selected="false" aria-controls="emPanelCmp">Сравнение <span class="n" id="emCmpN"></span></button>
+                    aria-selected="true" aria-controls="emPanelCmp">Сравнение <span class="n" id="emCmpN"></span></button>
+            <button type="button" class="av-tab" role="tab" id="emTabOne" data-tab="analysis"
+                    aria-selected="false" aria-controls="emPanelOne">Сотрудник</button>
         </nav>
 
-        <section class="av-panel" id="emPanelOne" role="tabpanel" aria-labelledby="emTabOne" data-panel="analysis">
+        <section class="av-panel" id="emPanelCmp" role="tabpanel" aria-labelledby="emTabCmp" data-panel="compare">
+            <div class="em-band">
+                <span class="em-band-t">Кого сравнить</span>
+                <span class="em-band-line"></span>
+                <span class="em-band-s" id="emCmpCaption">загружаю список…</span>
+                <span class="em-band-acts">
+                    <button type="button" class="av-link" id="emCmpAll">Все</button>
+                    <button type="button" class="av-link" id="emCmpNone">Никого</button>
+                </span>
+            </div>
+            <div class="av-chips" id="employees-grid" role="group" aria-label="Сотрудники для сравнения">
+                <span class="em-chips-empty">Загрузка списка сотрудников…</span>
+            </div>
+            <div class="em-msg" id="emCmpMsg" hidden></div>
+            <div class="em-warn" id="emCmpWarn" hidden></div>
+            <div class="em-results" id="comparison-results" hidden></div>
+        </section>
+
+        <section class="av-panel" id="emPanelOne" role="tabpanel" aria-labelledby="emTabOne" data-panel="analysis" hidden>
             <div class="em-pick">
                 <select id="employee-select" class="em-select" aria-label="Сотрудник">
                     <option value="">Загрузка списка…</option>
@@ -57,20 +77,6 @@
             <div class="em-results" id="results" hidden></div>
         </section>
 
-        <section class="av-panel" id="emPanelCmp" role="tabpanel" aria-labelledby="emTabCmp" data-panel="compare" hidden>
-            <div class="em-band">
-                <span class="em-band-t">Кого сравнить</span>
-                <span class="em-band-line"></span>
-                <span class="em-band-s" id="emCmpCaption">выберите двоих и больше</span>
-            </div>
-            <div class="av-chips" id="employees-grid" role="group" aria-label="Сотрудники для сравнения">
-                <span class="em-chips-empty">Загрузка списка сотрудников…</span>
-            </div>
-            <div class="em-msg" id="emCmpMsg" hidden></div>
-            <div class="em-warn" id="emCmpWarn" hidden></div>
-            <div class="em-results" id="comparison-results" hidden></div>
-        </section>
-
     </div>
     </div>
 
@@ -79,6 +85,7 @@
     <aside class="em-drawer" id="emDrawer" hidden role="dialog" aria-modal="true" aria-label="Скидки по чекам"></aside>
 
     <script src="/static/js/shared/strip_runner.js?v={{ app_version }}"></script>
+    <script src="/static/js/shared/kpi_breakdown.js?v={{ app_version }}"></script>
     <script src="/static/js/employee/employee.js?v={{ app_version }}"></script>
     <script src="/static/logo.js?v={{ app_version }}"></script>
 </body>
