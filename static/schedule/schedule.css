@@ -26,9 +26,14 @@
     --sh-ring-nofact: #c98a32;
     --sh-ring-conflict: #c0492f;
     --sh-hairline: rgba(0, 0, 0, .08);
-    /* Прозрачность заливки блока смены: предстоящая тусклее отработанной. */
-    --sh-fill-soon: .5;
-    --sh-fill-done: .92;
+    /* Прозрачность заливки блока смены: яркость = время. Сегодня и впереди — ярко,
+       прошедшая смена (отработана, ждёт факт) — бледнее. */
+    --sh-fill-ahead: .9;
+    --sh-fill-past: .5;
+    /* Столбец «сегодня» в сетке: подложка и две вертикальные линии по краям.
+       Сегодня отмечает день, а не смену: кольца на сменах сегодня больше нет. */
+    --sh-today-col: rgba(192, 103, 58, .07);
+    --sh-today-edge: rgba(192, 103, 58, .5);
 }
 [data-theme="dark"] {
     --sh-ring-today: #E89779;
@@ -36,8 +41,10 @@
     --sh-ring-conflict: #F07A6A;
     --sh-hairline: rgba(255, 255, 255, .14);
     /* На тёмном фоне полупрозрачная заливка почти не видна — поднимаем обе. */
-    --sh-fill-soon: .62;
-    --sh-fill-done: 1;
+    --sh-fill-ahead: 1;
+    --sh-fill-past: .62;
+    --sh-today-col: rgba(232, 151, 121, .09);
+    --sh-today-edge: rgba(232, 151, 121, .55);
 }
 
 /* Статус-пилюля дня: пары «текст + подложка» вместо инлайновых HEX из JS. */
@@ -69,7 +76,8 @@ a.fb-ghost { text-decoration: none; }
 .tb-card.is-dim { opacity: .55; }
 .pf-table th.pf-focus { color: var(--accent); }
 .pf-table td.pf-focus { background: var(--accent-light); }
-.el-cdot.is-focus { box-shadow: 0 0 0 1.5px var(--accent); }
+.el-cov-row.is-focus .el-cv-nm { color: var(--accent); font-weight: 700; }
+.el-cov-row.is-dim .el-cv, .el-cov-row.is-dim .el-cv-sw, .el-cov-row.is-dim .el-cv-n { opacity: .35; }
 
 /* ==================== Двухколоночная раскладка ==================== */
 /* Широкий экран: сетка слева, справочный рейл (нагрузка + сводка) справа —
@@ -1278,6 +1286,9 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
 .ms-cell { height: 44px; border-radius: 9px; border: 1px solid var(--border-light); padding: 3px 0 4px; display: flex; flex-direction: column; align-items: center; cursor: pointer; }
 .ms-cell.is-today { border: 2px solid var(--accent); }
 .ms-cell.is-sel { background: var(--bg-tertiary); border-color: var(--text-tertiary); }
+/* Сегодня отмечает рамка ячейки (у плашки кольца «сегодня» больше нет), поэтому выбор
+   её не перекрашивает: по умолчанию выбран как раз сегодняшний день. Выбор виден подложкой. */
+.ms-cell.is-today.is-sel { border-color: var(--accent); }
 .ms-cnum { font-size: 0.66rem; font-weight: 600; color: var(--text-tertiary); line-height: 1.1; }
 .ms-cnum.is-today { color: var(--accent); }
 .ms-cnum.is-wknd { color: #bfa67e; }
@@ -1372,12 +1383,17 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
 .lg-t { font-size: 0.74rem; color: var(--text-primary); }
 .lg-x { color: var(--text-tertiary); font-size: 0.68rem; }
 .lg-sq { width: 15px; height: 15px; border-radius: 4px; flex: none; box-sizing: border-box; }
+/* Образец клетки сетки (статус смены, покрытие): тот же размер блока, что в сетке,
+   и тот же столбец «сегодня» — легенда совпадает с экраном. */
+.lg-cell { width: 34px; height: 26px; flex: none; display: flex; align-items: center; justify-content: center; }
+.lg-sblk { width: 26px; height: 16px; border-radius: 5px; box-sizing: border-box; }
 .lg-slot { width: 26px; height: 22px; display: flex; align-items: flex-end; flex: none; }
 .lg-blk { width: 100%; border-radius: 5px; }
 .lg-gauge { width: 40px; height: 6px; border-radius: 3px; background: var(--bg-tertiary); overflow: hidden; flex: none; }
 .lg-gauge > span { display: block; height: 100%; }
 .lg-flag { width: 15px; text-align: center; color: var(--accent); font-weight: 600; flex: none; }
-.lg-dash { width: 15px; height: 2px; border-radius: 2px; background: var(--border-color); flex: none; }
+/* «пусто» — пустая клетка сетки (в сетке у пустой клетки нет никакой метки) */
+.lg-blank { width: 26px; height: 16px; border-radius: 5px; border: 1px solid var(--border-color); }
 .lg-off { width: 15px; height: 15px; border-radius: 4px; flex: none; box-sizing: border-box;
     border: 1px solid rgba(0, 0, 0, .07);
     background: repeating-linear-gradient(45deg, #d8d1c4, #d8d1c4 3px, #c5bdac 3px, #c5bdac 6px); }
@@ -1432,14 +1448,17 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
 .el-cells { display: flex; flex: none; }
 .el-dh { width: 38px; flex: none; padding: 6px 0 5px; text-align: center; cursor: pointer; }
 .el-dh.is-wknd { background: rgba(0, 0, 0, .02); }
-.el-dh.is-today { background: rgba(192, 103, 58, .08); }
+/* Столбец «сегодня» — шапка, клетки, подвал покрытия и образец в легенде одним правилом. */
+.el-dh.is-today, .el-cell.is-today, .el-cov.is-today, .ln-c.is-today, .lg-cell.is-today {
+    background: var(--sh-today-col);
+    box-shadow: inset 1px 0 0 var(--sh-today-edge), inset -1px 0 0 var(--sh-today-edge);
+}
 .el-dow { display: block; font-size: 0.5rem; color: var(--text-tertiary); line-height: 1.1; }
 .el-dt { display: block; font-size: 0.72rem; font-weight: 700; color: var(--text-primary); line-height: 1.15; }
 .el-dh.is-today .el-dow, .el-dh.is-today .el-dt { color: var(--accent); }
 .el-cell { width: 38px; flex: none; height: 44px; border-left: 1px solid var(--border-light);
     display: flex; align-items: center; justify-content: center; cursor: pointer; position: relative; }
 .el-cell.is-wknd { background: rgba(0, 0, 0, .012); }
-.el-cell.is-today { background: rgba(192, 103, 58, .055); }
 .el-cell:hover { background: var(--el-hover, rgba(0, 0, 0, .045)); }
 .el-blk { width: 26px; border-radius: 5px; }
 .el-off { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px;
@@ -1450,15 +1469,29 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
 .el-gauge { width: 104px; flex: none; padding: 7px 10px; display: flex; flex-direction: column;
     align-items: flex-end; justify-content: center; line-height: 1.25; }
 .el-g1, .el-g2 { font-size: 0.62rem; color: var(--text-tertiary); white-space: nowrap; }
-.el-foot { border-top: 2px solid var(--border-color); background: var(--bg-tertiary); }
-.el-foot .el-name { font-size: 0.62rem; font-weight: 600; color: var(--text-tertiary); }
-.el-hole { font-size: 0.55rem; font-weight: 700; color: #fff; background: var(--danger, #c0492f);
-    border-radius: 7px; padding: 1px 6px; margin-left: 6px; }
-.el-cov { width: 38px; flex: none; height: 34px; border-left: 1px solid var(--border-light);
+/* Подвал «Покрытие точек»: шапка (подпись + счёт дыр) и строка на каждую точку. */
+.el-foot { background: var(--bg-tertiary); }
+.el-foot-h { border-top: 2px solid var(--border-color); }
+.el-foot-h .el-name { align-items: flex-end; font-size: 0.62rem; font-weight: 700;
+    letter-spacing: .05em; color: var(--text-tertiary); padding-top: 8px; padding-bottom: 4px; }
+.el-foot-h .el-gauge-h { padding-top: 8px; padding-bottom: 4px; }
+.el-hole { font-size: 0.55rem; font-weight: 700; letter-spacing: 0; color: #fff;
+    background: var(--danger, #c0492f); border-radius: 7px; padding: 1px 6px; margin-left: 6px; }
+.el-cov { width: 38px; flex: none; border-left: 1px solid var(--border-light);
     display: flex; align-items: center; justify-content: center; }
-.el-cov.is-today { background: rgba(192, 103, 58, .05); }
-.el-cgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; }
-.el-cdot { width: 6px; height: 6px; border-radius: 2px; box-sizing: border-box; }
+.el-cov-row .el-cov { height: 22px; }
+.el-cov-row .el-name { padding-top: 0; padding-bottom: 0; gap: 7px; }
+.el-cv-sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
+.el-cv-nm { font-size: 0.7rem; color: var(--text-secondary); white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+.el-cov-row .el-gauge { padding-top: 0; padding-bottom: 0; }   /* счёт дыр не растягивает строку */
+.el-cv-n { font-size: 0.62rem; font-weight: 600; color: var(--sh-ring-conflict); white-space: nowrap; }
+/* Метка клетки: есть дневная смена — полоса цвета точки; дыра впереди — красная
+   обводка с лёгкой подложкой; прошедший день без смены — серый штрих. */
+.el-cv { display: block; width: 26px; height: 10px; border-radius: 3px; box-sizing: border-box; }
+.el-cv-hole { border: 1.5px solid var(--sh-ring-conflict);
+    background: color-mix(in srgb, var(--sh-ring-conflict) 12%, transparent); }
+.el-cv-gap { width: 10px; height: 2px; border-radius: 2px; background: var(--border-color); }
 
 /* Полный график на телефоне (body.ms-fullview): месячная сетка не влезает по ширине,
    поэтому колонку с сотрудником ЗАМОРАЖИВАЕМ слева (видно, кто это, при горизонтальной
@@ -1478,11 +1511,13 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
     }
     .el-foot .el-name { background: var(--bg-tertiary); }
     .el-nm { display: none; }                       /* только бейдж-инициалы */
-    .el-head .el-name, .el-foot .el-name {          /* «СОТРУДНИК»/«Покрытие точек» — скрыть подпись */
+    .el-head .el-name, .el-foot .el-name {          /* «СОТРУДНИК»/«Покрытие точек»/точки — скрыть подпись */
         font-size: 0; padding-left: 4px; padding-right: 4px;
     }
     .el-cell, .el-dh, .el-cov { width: 28px; }
-    .el-blk, .el-dayoff-blk { width: 18px; }
+    .el-blk, .el-dayoff-blk, .el-cv:not(.el-cv-gap) { width: 18px; }
+    .el-cov-row .el-name { justify-content: center; }   /* на телефоне от точки — только цвет */
+    .el-cv-nm { display: none; }
     .el-gauge, .el-gauge-h { display: none; }       /* план/факт скрыт на телефоне ради ширины */
 }
 
