@@ -11,12 +11,14 @@ from xml.etree import ElementTree as ET
 from zoneinfo import ZoneInfo
 
 from core.taplist import BAR_NAMES
+from core.venues_config import BAR_IDS
 
 SHOP_COMPANY = 'Пивная культура'
 SHOP_URL = 'https://beerkultura.ru'
 # Справка Яндекс Бизнеса: currencyId — одно из RUB, KZT, BYN.
 CURRENCY = 'RUB'
-CATEGORY_IDS = {'bar1': '1', 'bar2': '2', 'bar3': '3', 'bar4': '4'}
+# Категория фида = номер бара: bar1 -> '1', bar2 -> '2'… (core/venues_config.BAR_IDS).
+CATEGORY_IDS = {bar_id: bar_id[len('bar'):] for bar_id in BAR_IDS}
 HALF_LITER = Decimal('0.5')
 _CONTROL = re.compile('[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\ufffe\\uffff]')
 # Порция навынос: размер «0,5 (б)» или блюдо «... (0,5) (б)» / «с собой».

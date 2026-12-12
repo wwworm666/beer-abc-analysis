@@ -950,12 +950,16 @@ def test_common_bars_reference_from_code():
         assert list(bars) == venues_config.PHYSICAL_VENUES
         for key, bar in bars.items():
             assert bar['iiko_name'] == venues_config.KEY_TO_IIKO_NAME[key]
-            assert BAR_NAMES[bar['bar_id']] == bar['iiko_name'], 'bar1..bar4 сведены через имя iiko'
+            assert bar['bar_id'] == venues_config.site_bar(key)['bar_id'], 'bar_id — из таблицы баров'
+            assert BAR_NAMES[bar['bar_id']] == bar['taplist_name'] == venues_config.VENUES[key]['name']
             assert bar['taps'] == venues_config.VENUES[key]['taps']
             assert bar['taps'] == bar['taps_in_monitor'], 'краны venues_config = TapsManager.BARS_CONFIG'
         assert bars['bolshoy']['bar_id'] == 'bar1' and bars['varshavskaya']['bar_id'] == 'bar4'
+        # имя на сайте и имя склада iiko различаются — bar_id всё равно находится
+        assert bars['marata']['bar_id'] == 'bar5' and bars['marata']['iiko_name'] == 'Паб Культура Марата'
         assert ref['all_venues']['venue_key'] == 'all'
-        assert ref['all_venues']['taps_total'] == sum(b['taps'] for b in bars.values()) == 84
+        assert ref['all_venues']['taps_total'] == sum(b['taps'] for b in bars.values()) \
+            == sum(b['taps'] for b in venues_config.SITE_BARS)
         assert any('Варш' in n and 'Вар' in n for n in ref['notes']), 'расхождение коротких подписей названо'
         assert any('schedule_location_id' in n for n in ref['notes'])
 

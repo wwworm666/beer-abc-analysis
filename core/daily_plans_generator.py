@@ -26,10 +26,11 @@ from core.day_weights import (
     WEEKDAY_WEIGHT,
     WEEKEND_WEIGHT,
 )
+from core.venues_config import PHYSICAL_VENUES
 
 
 # Реальные заведения для агрегата 'all'
-REAL_VENUES = ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']
+REAL_VENUES = list(PHYSICAL_VENUES)   # бары сети по порядку (core/venues_config)
 
 
 class DailyPlansGenerator:

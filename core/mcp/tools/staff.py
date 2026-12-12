@@ -100,6 +100,7 @@ import copy
 from typing import Dict, List, Tuple
 
 from core.mcp.spec import PromptArg, PromptSpec, ToolSpec
+from core.venues_config import SITE_BARS, VENUE_KEYS_ORDERED
 
 DOMAIN = 'staff'
 
@@ -115,10 +116,19 @@ EMPLOYEE_ID_PATTERN = r'^[A-Za-z0-9_.:-]{1,64}$'
 
 # Имена складов iiko (OLAP Store.Name) — значения параметра `bar` на /employee
 # (extensions.BARS). Не venue_key и не подписи графика: см. common_bars_reference.
-BAR_STORE_NAMES = ['Большой пр. В.О', 'Лиговский', 'Кременчугская', 'Варшавская']
+# Все списки баров — из таблицы баров core/venues_config.SITE_BARS.
+BAR_STORE_NAMES = [b['iiko_name'] for b in SITE_BARS]
 
 # Ключи заведений дашборда (core/venues_config.VENUE_KEYS_ORDERED).
-VENUE_KEYS = ['all', 'bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']
+VENUE_KEYS = list(VENUE_KEYS_ORDERED)
+
+# Подписи для текстов агенту: точки KPI-целей, подписи графика, ключи, кассовые имена.
+_KPI_NAMES_QUOTED = ', '.join('«' + b['kpi_name'] + '»' for b in SITE_BARS)
+_STAFF_SHORTS = ' / '.join(b['short_staff'] for b in SITE_BARS)
+_BAR_KEYS_TEXT = ' / '.join(b['key'] for b in SITE_BARS)
+_IIKO_NAMES_QUOTED = ', '.join('«' + b['iiko_name'] + '»' for b in SITE_BARS)
+_CASH_NAME_NOTES = '; '.join('{0} называется «{1}»'.format(b['name'], b['cash_name'])
+                             for b in SITE_BARS if b['cash_name'] != b['iiko_name'])
 
 # Флаг строки запроса: маршрут сравнивает значение со строкой «1» (см. докстроку).
 FLAG_ENUM = ['1', '0']
@@ -432,8 +442,7 @@ _PAYROLL_TOOLS = [
         'множителя), months["YYYY-MM"] = {kpi_config: {kpiN: {metric, name, per_shift, dishes}}, '
         '<имя точки>: {kpiN: {target, min}}}, справочник available_metrics. Цели штучных метрик с '
         '2026-08 даны за одну кассовую смену (экраны умножают их на норму смен); пара 0/0 — '
-        'цель не задана. Точки здесь — «Кременчугская», «Варшавская», «Лиговский», «Большой пр '
-        'В.О.» (пунктуация иная, чем в графике).',
+        'цель не задана. Точки здесь — ' + _KPI_NAMES_QUOTED + ' (пунктуация иная, чем в графике).',
         'GET', '/api/kpi-targets', _schema(),
         idempotent=True, examples=({},)),
     _tool(
@@ -608,8 +617,8 @@ _SCHEDULE_TOOLS = [
     _tool(
         'staff_schedule_locations', 'Точки графика',
         'Точки (бары) графика: [{id, name, short_name, venue_key}] — id нужен для смен и '
-        'выручки, short_name — подпись в сетке (Крем, Варш, ВО, Лиг), venue_key — ключ планов '
-        '(kremenchugskaya, varshavskaya, bolshoy, ligovskiy). ' + BARS_REF,
+        'выручки, short_name — подпись в сетке (' + _STAFF_SHORTS.replace(' / ', ', ') + '), venue_key — '
+        'ключ планов (' + _BAR_KEYS_TEXT.replace(' / ', ', ') + '). ' + BARS_REF,
         'GET', '/api/schedule/locations', _schema(), idempotent=True, examples=({},)),
     _tool(
         'staff_schedule_month', 'Смены месяца',
@@ -997,7 +1006,7 @@ _OTHER_TOOLS = [
         examples=({'name': '2026-09-01_1_0123abcd.jpg'},)),
     _tool(
         'staff_temperature_current', 'Температура в барах сейчас',
-        'Страница «Температура» (/temperature): по каждому из 4 баров (venue_key) температура '
+        'Страница «Температура» (/temperature): по каждому бару (venue_key) температура '
         'воздуха (°C), влажность (%), заряд датчика, связь, время показания и диапазон band '
         '(холодно < 16, норма 16-25, тепло 25-28, жарко > 28 °C). Опрос облака Tuya с кэшем 60 '
         'секунд (force="1" — мимо кэша); при сбое — последние сохранённые показания (source: '
@@ -1020,7 +1029,7 @@ _OTHER_TOOLS = [
     _tool(
         'staff_open_check_run_now', 'Проверка открытия баров — сейчас',
         'Внеплановый прогон ежедневной проверки (обычно 14:59 МСК): смотрит в iiko открытые '
-        'кассовые смены 4 баров и РАССЫЛАЕТ результат в Telegram — в общий чат персонала, если '
+        'кассовые смены всех баров и РАССЫЛАЕТ результат в Telegram — в общий чат персонала, если '
         'все открыты, или тревогу «ЗАКРЫТ(Ы)» админам и подписчикам. Сообщения уходят людям и '
         'не отзываются; до открытия баров прогон разошлёт ложную тревогу. Владелец-администратор '
         'проходит без пароля сервера (с 2026-09-27 маршрут принимает активного админа); ответ — '
@@ -1085,11 +1094,11 @@ INSTRUCTIONS = '\n'.join([
     '  переименования в iiko оно меняется; сводите людей по id, по имени — только если id нет.',
     '- OLAP-имена (staff_employees_list, аналитика) — «Имя Фамилия», справочник iiko —',
     '  «Фамилия Имя Отчество»: порядок слов не важен. Выходные и пожелания хранятся по имени.',
-    '- Точки графика: location_id из staff_schedule_locations, подписи Крем / Варш / ВО / Лиг',
-    '  (в старых таблицах «Вар»), venue_key kremenchugskaya / varshavskaya / bolshoy / ligovskiy',
-    '  и all. Параметр bar аналитики — имя склада iiko («Большой пр. В.О», «Лиговский»,',
-    '  «Кременчугская», «Варшавская»); в KPI-целях — «Большой пр В.О.»; в кассовых сменах iiko',
-    '  Кременчугская называется «Пивная культура». Полная сверка — common_bars_reference.',
+    '- Точки графика: location_id из staff_schedule_locations, подписи ' + _STAFF_SHORTS,
+    '  (в старых таблицах «Вар»), venue_key ' + _BAR_KEYS_TEXT,
+    '  и all. Параметр bar аналитики — имя склада iiko (' + _IIKO_NAMES_QUOTED + ');',
+    '  в KPI-целях — «Большой пр В.О.»; в кассовых сменах iiko ' + _CASH_NAME_NOTES + '.',
+    '  Полная сверка — common_bars_reference. Новый бар до даты открытия (opened) смен не имеет.',
     '',
     'КАК СЧИТАЕТСЯ ЗП (страница /salary; формулы — common_docs_read("employee"))',
     '  ЗП = часы x ставка роли + такси + премия за приёмку-передачу смены',

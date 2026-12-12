@@ -148,7 +148,7 @@ material_lookup(ids) -> {id: bool} | None: модуль отзывов от ко
 зависит. Она вызывается один раз на запрос — для всех разных id у отзывов
 ответа (resolve_materials); её сбой даёт null, а не ошибку списка.
 
-Метрики (metrics.total и metrics.by_bar[бар] для всех четырёх баров) считаются
+Метрики (metrics.total и metrics.by_bar[бар] для всех баров сети) считаются
 по отзывам, прошедшим ТОЛЬКО фильтры периода и источника (бар, оценка и статус
 на метрики не влияют, чтобы карточки баров оставались сравнимыми):
     count                   число отзывов
@@ -212,7 +212,7 @@ from typing import Callable, Dict, Iterable, List, Mapping, Optional
 from core import msk_time
 from core.json_store import atomic_write_json, file_lock
 from core.storage_paths import get_data_path
-from core.venues_config import PHYSICAL_VENUES, VENUES
+from core.venues_config import PHYSICAL_VENUES, VENUES, bar_field
 
 SCHEMA_VERSION = 1
 DATA_FILE_NAME = 'guest_reviews.json'
@@ -222,7 +222,7 @@ SOURCES = (('yandex', 'Яндекс Карты'), ('bot', 'Бот'))
 SOURCE_KEYS = tuple(k for k, _ in SOURCES)
 
 # Короткие имена баров для карточек и заголовков материалов (spec, раздел 0).
-BAR_SHORT = {'bolshoy': 'ВО', 'ligovskiy': 'Лиг', 'kremenchugskaya': 'Крем', 'varshavskaya': 'Вар'}
+BAR_SHORT = bar_field('short')   # ВО, Лиг, Крем, Вар — таблица баров core/venues_config
 BARS = [{'key': k, 'name': VENUES[k]['name'], 'short': BAR_SHORT.get(k, VENUES[k]['name'])}
         for k in PHYSICAL_VENUES]
 BAR_KEYS = tuple(PHYSICAL_VENUES)

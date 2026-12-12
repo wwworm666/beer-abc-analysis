@@ -12,7 +12,7 @@ from flask import Flask
 
 from core import yml_overrides, yml_scheduler
 from core.taplist_yml import beer_offers, build_yml, choose_serving, offer_id
-from core.yml_feeds import KITCHEN_SCOPE, combine_offers, overrides_for_bar
+from core.yml_feeds import FEED_ORDER, KITCHEN_SCOPE, combine_offers, overrides_for_bar
 from core.yml_overrides import (
     OverrideConflict, OverridesCorrupted, apply_changes, ensure_schema, load_document,
     migrate_v1, normalize_override, parse_price,
@@ -351,7 +351,7 @@ def test_refresh_writes_beer_only_snapshot_and_refuses_when_busy(monkeypatch, tm
     monkeypatch.setattr(yml_scheduler, 'RUN_LOCK_PATH', str(tmp_path / 'run.lock'))
     path = str(tmp_path / 'snap.json')
     data = yml_scheduler.refresh_snapshot(path, wait=0)
-    assert data['schema'] == 2 and set(data['bars']) == {'bar1', 'bar2', 'bar3', 'bar4'}
+    assert data['schema'] == 2 and list(data['bars']) == list(FEED_ORDER)
     assert data['bars']['bar1']['beer'][0]['kind'] == 'beer'
     assert yml_scheduler.snapshot_ok(yml_scheduler.load_snapshot(path))
     import portalocker
@@ -427,7 +427,7 @@ def test_refresh_needs_json_and_builds_snapshot(client):
     detail = client.get('/api/yml/feeds/bar1').get_json()
     assert detail['snapshot']['source'] == 'snapshot'
     listing = client.get('/api/yml/feeds').get_json()
-    assert [feed['id'] for feed in listing['feeds']] == ['bar1', 'bar2', 'bar3', 'bar4']
+    assert [feed['id'] for feed in listing['feeds']] == list(FEED_ORDER)
     assert listing['feeds'][0]['beer'] == 1 and listing['feeds'][0]['excluded'] == 1
 
 

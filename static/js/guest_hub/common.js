@@ -39,13 +39,24 @@
 
     // ==================== справочники ====================
 
-    // Ключи — core/venues_config.PHYSICAL_VENUES; порядок — порядок показа.
+    // Бары — таблица баров сайта (core/venues_config.SITE_BARS), её кладёт в страницу
+    // shared/nav.html (window.KULTURA_SCOPE.bars, подключён раньше этого файла); порядок —
+    // порядок показа. Список ниже — запасной (страница без nav.html, Node-тесты), его
+    // сверяет с таблицей tests/test_bar_table.py.
     var BARS = [
         { key: 'bolshoy', name: 'Большой пр. В.О', short: 'ВО' },
         { key: 'ligovskiy', name: 'Лиговский', short: 'Лиг' },
         { key: 'kremenchugskaya', name: 'Кременчугская', short: 'Крем' },
-        { key: 'varshavskaya', name: 'Варшавская', short: 'Вар' }
+        { key: 'varshavskaya', name: 'Варшавская', short: 'Вар' },
+        { key: 'marata', name: 'Марата', short: 'Марата' }
     ];
+    var siteBars = root && root.KULTURA_SCOPE && root.KULTURA_SCOPE.bars;
+    if (siteBars && siteBars.length) {
+        BARS = [];
+        for (var sb = 0; sb < siteBars.length; sb++) {
+            BARS.push({ key: siteBars[sb].key, name: siteBars[sb].name, short: siteBars[sb].short });
+        }
+    }
     GH.BARS = BARS;
     GH.CHANNEL_NAMES = { telegram: 'Telegram', instagram: 'Instagram', bot: 'Бот' };
     GH.CHANNEL_SHORT = { telegram: 'TG', instagram: 'IG', bot: 'Бот' };

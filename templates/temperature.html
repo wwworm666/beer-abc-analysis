@@ -276,11 +276,14 @@ function renderCard(bar) {
     let badge = '';
     if (bar.online === true) badge = '<span class="badge online">на связи</span>';
     else if (bar.online === false) badge = '<span class="badge offline">не на связи</span>';
-    else if (isStale(bar.ts)) badge = '<span class="badge stale">давно нет данных</span>';
+    else if (isStale(bar.ts) && !bar.no_sensor) badge = '<span class="badge stale">давно нет данных</span>';
 
     const spark = sparkline(STATE.history[bar.venue_key]);
 
-    const errLine = bar.error ? '<div class="bar-sub" style="color:#e11d48">' + escapeHtml(bar.error) + '</div>' : '';
+    // Бар без датчика — серая подпись, не тревога (no_sensor от /api/temperature/current).
+    const errColor = bar.no_sensor ? '#6b7280' : '#e11d48';
+    const errLine = bar.error ? '<div class="bar-sub" style="color:' + errColor + '">' + escapeHtml(bar.error) + '</div>' : '';
+    const footText = bar.no_sensor ? 'Датчик не установлен' : 'Датчик: ' + fmtAge(bar.ts);
 
     return '<div class="temp-card ' + cls + '">'
         + '<div class="bar-name">' + escapeHtml(bar.venue_name) + '</div>'
@@ -288,7 +291,7 @@ function renderCard(bar) {
         + '<div class="temp-value">' + valueHtml + '</div>'
         + (sec.length ? '<div class="temp-secondary">' + sec.join('') + '</div>' : '')
         + spark
-        + '<div class="temp-foot"><span title="Когда датчик последний раз присылал значение. Эти датчики шлют данные при изменении температуры, поэтому возраст 1-2 ч при стабильной температуре — это нормально.">Датчик: ' + fmtAge(bar.ts) + '</span>' + badge + '</div>'
+        + '<div class="temp-foot"><span title="Когда датчик последний раз присылал значение. Эти датчики шлют данные при изменении температуры, поэтому возраст 1-2 ч при стабильной температуре — это нормально.">' + footText + '</span>' + badge + '</div>'
         + '</div>';
 }
 
@@ -362,15 +365,21 @@ function histFull(ts) {
     return pad2(d.getDate()) + '.' + pad2(d.getMonth() + 1) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
 }
 
-const HIST_ORDER = ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya'];
-const HIST_COLORS = { bolshoy: '#2563eb', ligovskiy: '#16a34a', kremenchugskaya: '#f59e0b', varshavskaya: '#db2777' };
+// Порядок линий — таблица баров сайта (core/venues_config.SITE_BARS, из shared/nav.html —
+// window.KULTURA_SCOPE.bars); запасной порядок — без таблицы. Цвет нужен каждому бару
+// таблицы (сверяет tests/test_bar_table.py); бар без цвета рисуется серым.
+const HIST_ORDER = ((window.KULTURA_SCOPE && window.KULTURA_SCOPE.bars) || []).map(b => b.key);
+if (!HIST_ORDER.length) HIST_ORDER.push('bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya', 'marata');
+const HIST_COLORS = { bolshoy: '#2563eb', ligovskiy: '#16a34a', kremenchugskaya: '#f59e0b', varshavskaya: '#db2777',
+                      marata: '#a21caf' };
+const HIST_NO_COLOR = '#9ca3af';
 const HIST = { series: [], hours: 168, geo: null, raw: null };
 
 function renderHistory(bars, hours, source) {
     HIST.hours = hours;
     HIST.raw = { bars: bars, hours: hours, source: source };   // перерисовка при смене бара
     HIST.series = HIST_ORDER.filter(barVisible).map(vk => ({
-        key: vk, name: STATE.names[vk] || vk, color: HIST_COLORS[vk],
+        key: vk, name: STATE.names[vk] || vk, color: HIST_COLORS[vk] || HIST_NO_COLOR,
         points: (bars[vk] || []).filter(p => p.temperature != null).sort((a, b) => a.ts - b.ts)
     }));
     document.getElementById('hist-legend').innerHTML = HIST.series.map(s =>

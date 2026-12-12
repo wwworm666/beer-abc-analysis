@@ -91,8 +91,12 @@ const SITE_BARS = [
     { key: 'bolshoy', name: 'Большой пр. В.О', short: 'ВО', iiko_name: 'Большой пр. В.О', bar_id: 'bar1' },
     { key: 'ligovskiy', name: 'Лиговский', short: 'Лиг', iiko_name: 'Лиговский', bar_id: 'bar2' },
     { key: 'kremenchugskaya', name: 'Кременчугская', short: 'Крем', iiko_name: 'Кременчугская', bar_id: 'bar3' },
-    { key: 'varshavskaya', name: 'Варшавская', short: 'Вар', iiko_name: 'Варшавская', bar_id: 'bar4' }
+    { key: 'varshavskaya', name: 'Варшавская', short: 'Вар', iiko_name: 'Варшавская', bar_id: 'bar4' },
+    { key: 'marata', name: 'Марата', short: 'Марата', iiko_name: 'Паб Культура Марата', bar_id: 'bar5',
+      opened: '2026-12-11' }
 ];
+// Таблица баров страницы — как её кладёт shared/nav.html (core/scope.bars_client).
+globalThis.KULTURA_SCOPE = { bars: SITE_BARS };
 const listeners = [];
 const st = { bar: '', period: K.lastClosed('month') };   // правило страницы: последний закрытый месяц
 globalThis.KStrip = {
@@ -107,7 +111,7 @@ function choose(change) {
     listeners.forEach((fn) => fn({ type: change.bar !== undefined ? 'bar' : 'period', cause: 'user' }));
 }
 
-const { monthlyScope, monthlyReport } = await import(
+const { monthlyScope, monthlyReport, sinceOpening } = await import(
     pathToFileURL(path.join(ROOT, 'static/js/dashboard/modules/monthly_report.js')).href);
 
 // ---------------------------------------------------------------- правило monthlyScope
@@ -160,6 +164,15 @@ await test('январь: без выбора — декабрь прошлог�
     }
 });
 
+await test('линия бара — с месяца открытия: до него null, у старых баров всё как пришло', () => {
+    const year = Array.from({ length: 12 }, (_, i) => i + 1);
+    assert.deepEqual(sinceOpening(year, '2026-12-11', 2026), [...Array(11).fill(null), 12]);
+    assert.deepEqual(sinceOpening(year, '2026-12-11', 2025), Array(12).fill(null));
+    assert.deepEqual(sinceOpening(year, '2026-12-11', 2027), year);
+    assert.deepEqual(sinceOpening(year, null, 2026), year);
+    assert.deepEqual(sinceOpening([], '2026-12-11', 2026), []);
+});
+
 // ---------------------------------------------------------------- модуль на полосе
 
 monthlyReport.init();
@@ -168,7 +181,7 @@ await monthlyReport.load();
 await test('открытие: октябрь 2026, «Все бары» — пять разрезов ядра, литры и ТОП-10 по всей сети', () => {
     const core = calls.filter((u) => u.startsWith('/api/monthly-report?'));
     assert.deepEqual(core.map((u) => new URLSearchParams(u.split('?')[1]).get('venue')).sort(),
-        ['all', 'bolshoy', 'kremenchugskaya', 'ligovskiy', 'varshavskaya']);
+        ['all', 'bolshoy', 'kremenchugskaya', 'ligovskiy', 'marata', 'varshavskaya']);
     assert.ok(core.every((u) => u.includes('years=2026')), 'год не из полосы');
     const liters = calls.filter((u) => u.startsWith('/api/monthly-report/draft-liters'));
     assert.deepEqual(liters, ['/api/monthly-report/draft-liters?venue=all&year=2026'], 'литры не только по бару полосы');
@@ -178,11 +191,14 @@ await test('открытие: октябрь 2026, «Все бары» — пя�
     assert.equal(nodes['mr-stacked-note'].textContent, 'Графики с разбивкой, столбчатые и ТОП-10 — вся сеть (Все бары)');
 });
 
-await test('линии при «Все бары» — четыре бара с короткими именами, месяцы — только закрытые', () => {
+await test('линии при «Все бары» — все бары таблицы с короткими именами, месяцы — только закрытые', () => {
     const cfg = charts['mr-revenue'].config;
-    assert.deepEqual(cfg.data.datasets.map((d) => d.label), ['ВО', 'Лиг', 'Крем', 'Вар']);
+    assert.deepEqual(cfg.data.datasets.map((d) => d.label), ['ВО', 'Лиг', 'Крем', 'Вар', 'Марата']);
     assert.equal(cfg.data.labels.length, 10, 'ноябрь (идёт) попал на график');
-    assert.equal(nodes['mr-bar-buttons'].children.length, 4, 'в легенде не четыре бара');
+    assert.equal(nodes['mr-bar-buttons'].children.length, 5, 'в легенде не все бары');
+    // «Марата» открылся 11.12.2026: январь..октябрь 2026 — без точек, а не нули
+    assert.deepEqual(cfg.data.datasets[4].data, Array(10).fill(null));
+    assert.deepEqual(cfg.data.datasets[0].data, Array.from({ length: 10 }, (_, i) => 100 + i));
     assert.deepEqual(charts['mr-revenue-stacked'].config.data.datasets.map((d) => d.data[0]), [1, 2, 3]);
 });
 

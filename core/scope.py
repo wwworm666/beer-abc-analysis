@@ -78,9 +78,15 @@ def read_bar_single(cookies, user_id):
 
 
 def bars_client():
-    """Таблица баров для страницы: ключ, имя, короткое имя, имя iiko, bar1…bar4."""
+    """Таблица баров для страницы (core/venues_config.SITE_BARS, без внутренних id).
+
+    key, name, short, iiko_name, bar_id — общий выбор бара и полоса; short_staff — подписи
+    персонала (график, цели, бонусы), kpi_name — ключ бара в целях KPI, taps — краны,
+    opened — дата открытия нового бара (None — работает давно).
+    """
     return [{'key': b['key'], 'name': b['name'], 'short': b['short'], 'iiko_name': b['iiko_name'],
-             'bar_id': b['bar_id']} for b in SITE_BARS]
+             'bar_id': b['bar_id'], 'short_staff': b['short_staff'], 'kpi_name': b['kpi_name'],
+             'taps': b['taps'], 'opened': b['opened']} for b in SITE_BARS]
 
 
 def read_period(cookies, user_id):

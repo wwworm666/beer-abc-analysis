@@ -19,6 +19,7 @@ from core.plans_manager import (
 from core.weeks_generator import WeeksGenerator
 from core import monthly_report, msk_time
 from core.auth_guard import current_user
+from core.venues_config import IIKO_NAME_TO_KEY, PHYSICAL_VENUES, SITE_BARS
 from extensions import (
     venues_manager, plans_manager, notes_manager, taps_manager,
     comparison_calculator, trends_analyzer, export_manager,
@@ -29,15 +30,9 @@ from extensions import (
 dashboard_bp = Blueprint('dashboard', __name__)
 
 # venue_key дашборда -> id бара в TapsManager. Константа уровня модуля: нужна и
-# карточке «Активность кранов», и секции «Краны» в деталях карточки. Та же
-# таблица продублирована во фронте (analytics.js, ссылка «Открыть краны»).
-VENUE_TO_BAR_MAPPING = {
-    'bolshoy': 'bar1',
-    'ligovskiy': 'bar2',
-    'kremenchugskaya': 'bar3',
-    'varshavskaya': 'bar4',
-    'all': None  # все бары
-}
+# карточке «Активность кранов», и секции «Краны» в деталях карточки. Строится из таблицы
+# баров (core/venues_config.SITE_BARS); фронт берёт bar_id из той же таблицы в полосе.
+VENUE_TO_BAR_MAPPING = {**{b['key']: b['bar_id'] for b in SITE_BARS}, 'all': None}  # all — все бары
 
 
 def _taps_bar_names():
@@ -630,7 +625,7 @@ def delete_plan_with_venue(venue_key, period_key):
         return jsonify({'error': str(e)}), 500
 
 
-REAL_VENUES = ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']
+REAL_VENUES = list(PHYSICAL_VENUES)   # бары сети по порядку (core/venues_config)
 
 
 def _daily_breakdown_payload(venue_key: str, year: int, month: int) -> dict:
@@ -644,10 +639,15 @@ def _daily_breakdown_payload(venue_key: str, year: int, month: int) -> dict:
     is_aggregate = venue_key in ('all', 'total', 'общая', '')
 
     if not is_aggregate:
+        from core.day_weight_overrides import opening_date
         mp = plans_manager.get_monthly_plan(venue_key, year, month)
         monthly_revenue = float(mp.get('revenue', 0.0)) if mp else 0.0
         overrides = day_weight_overrides_manager.get_for_venue_month(venue_key, year, month)
         days = month_breakdown(year, month, monthly_revenue, overrides)
+        # Новый бар: дни до открытия (venues_config, opened) весят 0 и не правятся.
+        opened = opening_date(venue_key)
+        for day in days:
+            day['before_opening'] = bool(opened and day['date'] < opened.isoformat())
         mw = compute_month_weight(year, month, overrides)
         daily_sum = round(sum(d['daily_plan'] for d in days), 2)
         tolerance = 1.0
@@ -656,6 +656,7 @@ def _daily_breakdown_payload(venue_key: str, year: int, month: int) -> dict:
             'year': year,
             'month': month,
             'editable': True,
+            'opened': opened.isoformat() if opened else None,
             'monthly_revenue': round(monthly_revenue, 2),
             'month_weight': mw,
             'days': days,
@@ -678,10 +679,14 @@ def _daily_breakdown_payload(venue_key: str, year: int, month: int) -> dict:
         per_venue_days[v] = month_breakdown(year, month, rev, ov)
 
     template = per_venue_days[REAL_VENUES[0]]
+    # Дни до открытия нового бара — правило, а не особый вес: в «особые» дни сети не идут.
+    from core.day_weight_overrides import opening_overrides
+    opening_days = {v: opening_overrides(v, year, month) for v in REAL_VENUES}
     days = []
     for idx, ref in enumerate(template):
         daily = round(sum(per_venue_days[v][idx]['daily_plan'] for v in REAL_VENUES), 2)
-        any_override = any(per_venue_days[v][idx]['is_override'] for v in REAL_VENUES)
+        any_override = any(per_venue_days[v][idx]['is_override'] and ref['date'] not in opening_days[v]
+                           for v in REAL_VENUES)
         days.append({
             'date': ref['date'],
             'weekday': ref['weekday'],
@@ -834,13 +839,7 @@ def plans_export():
         if not all_plans:
             return jsonify({'error': 'Нет планов для экспорта'}), 404
 
-        venue_names = {
-            'bolshoy': 'Большой пр. В.О',
-            'ligovskiy': 'Лиговский',
-            'kremenchugskaya': 'Кременчугская',
-            'varshavskaya': 'Варшавская',
-            'all': 'Все заведения',
-        }
+        venue_names = {**{b['key']: b['name'] for b in SITE_BARS}, 'all': 'Все заведения'}
 
         metric_keys = list(plans_manager.PLAN_SCHEMA.keys())
         metric_labels = {
@@ -1228,8 +1227,8 @@ WIDGET_CACHE_TTL = 300  # 5 минут
 @dashboard_bp.route('/api/widget/revenue', methods=['GET'])
 def widget_revenue():
     """
-    API для PWA виджета — 5 баров с процентами выполнения
-    ОПТИМИЗАЦИЯ: ОДИН OLAP запрос на все бары вместо пяти
+    API для PWA виджета — «Общая» и все бары таблицы баров с процентами выполнения
+    ОПТИМИЗАЦИЯ: ОДИН OLAP запрос на все бары вместо запроса на каждый
     """
     try:
         # Проверяем кэш
@@ -1266,13 +1265,8 @@ def widget_revenue():
 
         if not all_sales_data or not all_sales_data.get('data'):
             print(f"   [WARN] Net dannykh iz OLAP")
-            return jsonify([
-                {'bar': '', 'name': 'Общая', 'completion': 0.0},
-                {'bar': 'bolshoy', 'name': 'Большой пр. В.О', 'completion': 0.0},
-                {'bar': 'ligovskiy', 'name': 'Лиговский', 'completion': 0.0},
-                {'bar': 'kremenchugskaya', 'name': 'Кременчугская', 'completion': 0.0},
-                {'bar': 'varshavskaya', 'name': 'Варшавская', 'completion': 0.0}
-            ])
+            return jsonify([{'bar': '', 'name': 'Общая', 'completion': 0.0}] +
+                           [{'bar': b['key'], 'name': b['name'], 'completion': 0.0} for b in SITE_BARS])
 
         # Группируем данные по барам (Store.Name)
         print(f"   [2/3] Gruppировка dannykh po barам...")
@@ -1284,13 +1278,8 @@ def widget_revenue():
             if store_name:
                 bar_data[store_name].append(record)
 
-        # Маппинг названий баров из iiko в ключи
-        iiko_to_key = {
-            'Большой пр. В.О': 'bolshoy',
-            'Лиговский': 'ligovskiy',
-            'Кременчугская': 'kremenchugskaya',
-            'Варшавская': 'varshavskaya'
-        }
+        # Маппинг названий складов iiko в ключи баров (таблица баров)
+        iiko_to_key = IIKO_NAME_TO_KEY
 
         # Читаем планы один раз
         print(f"   [3/3] Rasschёт metrik...")
@@ -1306,16 +1295,10 @@ def widget_revenue():
         total_revenue = 0.0
         total_plan = 0.0
 
-        # Порядок баров
-        bars_order = [
-            ('', 'Общая'),
-            ('bolshoy', 'Большой пр. В.О'),
-            ('ligovskiy', 'Лиговский'),
-            ('kremenchugskaya', 'Кременчугская'),
-            ('varshavskaya', 'Варшавская')
-        ]
+        # Порядок баров: (ключ, подпись, склад iiko); '' — вся сеть.
+        bars_order = [('', 'Общая', None)] + [(b['key'], b['name'], b['iiko_name']) for b in SITE_BARS]
 
-        for bar_key, bar_name_iiko in bars_order:
+        for bar_key, bar_label, bar_name_iiko in bars_order:
             if bar_key == '':
                 # Общая = сумма по всем барам
                 actual_revenue = 0.0
@@ -1341,11 +1324,14 @@ def widget_revenue():
                     bar_revenue = mapped.get('revenue', 0)
                     actual_revenue += bar_revenue
 
-                    # План по этому бару
-                    bar_key_tmp = iiko_to_key.get(iiko_name, '')
-                    month_key = f"{bar_key_tmp if bar_key_tmp else 'all'}_{month_start.strftime('%Y-%m')}"
-                    month_plan = plans.get(month_key, {})
-                    plan_revenue += month_plan.get('revenue', 0.0)
+                    # План по этому бару. Склад вне таблицы баров (новая точка iiko, ещё не
+                    # заведённая на сайте) плана не имеет: раньше ему подставлялся план всей
+                    # сети ('all_…'), и процент «Общая» занижался вдвое (2026-12-11, первые
+                    # чеки «Паб Культура Марата»).
+                    bar_key_tmp = iiko_to_key.get(iiko_name)
+                    if bar_key_tmp:
+                        month_plan = plans.get(f"{bar_key_tmp}_{month_start.strftime('%Y-%m')}", {})
+                        plan_revenue += month_plan.get('revenue', 0.0)
 
                 total_revenue = actual_revenue
                 total_plan = plan_revenue
@@ -1386,10 +1372,10 @@ def widget_revenue():
 
             results.append({
                 'bar': bar_key,
-                'name': bar_name_iiko,
+                'name': bar_label,
                 'completion': round(completion, 1)
             })
-            print(f"   {bar_name_iiko}: {completion:.1f}% (выручка={actual_revenue:.0f}, план={plan_revenue:.0f})")
+            print(f"   {bar_label}: {completion:.1f}% (выручка={actual_revenue:.0f}, план={plan_revenue:.0f})")
 
         # Кэшируем результат
         WIDGET_CACHE[cache_key] = {

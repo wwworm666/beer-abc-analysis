@@ -19,6 +19,7 @@ from core.order_store import get_order_store
 from core.supplier_directory import get_supplier_directory, normalize_name
 from core.supplier_calendar import next_delivery_date, delivery_after
 from extensions import taps_manager, BARS
+from core.venues_config import SITE_BARS
 
 _BASE_DIR = Path(__file__).resolve().parent.parent
 _CHZ_CACHE_FILE = _BASE_DIR / 'chz_test' / 'debug' / 'chz_stock.json'
@@ -68,26 +69,12 @@ _refresh_proc: subprocess.Popen | None = None
 _refresh_log_file = None
 _refresh_lock = threading.Lock()
 
-# Маппинги бар→склад→КПП — единственный источник для всех эндпоинтов файла (см. _resolve_bar).
-_BAR_ID_MAP = {
-    'Большой пр. В.О': 'bar1',
-    'Лиговский': 'bar2',
-    'Кременчугская': 'bar3',
-    'Варшавская': 'bar4',
-    'Общая': None,
-}
-_STORE_ID_MAP = {
-    'bar1': 'a4c88d1c-be9a-4366-9aca-68ddaf8be40d',
-    'bar2': '91d7d070-875b-4d98-a81c-ae628eca45fd',
-    'bar3': '1239d270-1bbe-f64f-b7ea-5f00518ef508',
-    'bar4': '1ebd631f-2e6d-4f74-8b32-0e54d9efd97d',
-}
-_BAR_KPP_MAP = {
-    'bar1': '780145001',
-    'bar2': '781645001',
-    'bar3': '784201001',
-    'bar4': '781045001',
-}
+# Маппинги бар→склад→КПП для всех эндпоинтов файла (см. _resolve_bar) — из таблицы баров
+# core/venues_config.SITE_BARS: имя склада iiko -> bar1…, bar1… -> UUID склада и КПП.
+# КПП '' — у бара он не задан: партий Честного знака по бару не знаем (не вся сеть!).
+_BAR_ID_MAP = {**{b['iiko_name']: b['bar_id'] for b in SITE_BARS}, 'Общая': None}
+_STORE_ID_MAP = {b['bar_id']: b['store_id'] for b in SITE_BARS}
+_BAR_KPP_MAP = {b['bar_id']: b['kpp'] or '' for b in SITE_BARS}
 
 # Параметры поставщиков (срок поставки, кратность, дни доставки) — справочник
 # core/supplier_directory.py, редактируемый на /suppliers (этап 3 редизайна);
@@ -863,7 +850,10 @@ def _load_chz_by_gtin():
 
 
 def _chz_batches(chz_item, target_kpp):
-    """(count, batches) по КПП бара; при target_kpp=None — все партии юрлица."""
+    """(count, batches) по КПП бара; при target_kpp=None — все партии юрлица («Общая»);
+    '' — у бара не задан КПП (core/venues_config.SITE_BARS): партий по бару не знаем."""
+    if target_kpp == '':
+        return 0, []
     if target_kpp:
         count = 0
         batches = []

@@ -29,6 +29,7 @@ os.environ['SESSION_COOKIE_SECURE'] = '0'
 from flask import Flask  # noqa: E402
 import routes.expiration as re_  # noqa: E402
 from routes.expiration import expiration_bp  # noqa: E402
+from core.venues_config import SITE_BARS  # noqa: E402
 
 STORE_BOL = re_._STORE_ID_MAP['bar1']   # Большой пр. В.О
 STORE_LIG = re_._STORE_ID_MAP['bar2']   # Лиговский
@@ -243,7 +244,8 @@ def test_updated_at_is_snapshot_fetched_at():
         assert d['updated_at'] == FETCHED_AT
         assert d['chz_updated_at'] is None
         assert d['cache'] == {'hit': False, 'age_sec': 0}
-        assert d['bars'] == [BAR_BOL, BAR_LIG, 'Кременчугская', 'Варшавская']
+        assert d['bars'][:4] == [BAR_BOL, BAR_LIG, 'Кременчугская', 'Варшавская']
+        assert d['bars'] == [b['iiko_name'] for b in SITE_BARS]          # склады iiko всех баров
         assert set(d['kpi']) == {'risk_rub', 'critical_count', 'surplus_units'}
         assert d['tier_counts']['unknown'] == len(d['items']) == 3
 

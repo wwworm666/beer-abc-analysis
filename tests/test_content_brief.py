@@ -42,14 +42,14 @@ os.environ['SESSION_COOKIE_SECURE'] = '0'
 from flask import Flask  # noqa: E402
 import core.content_brief as cb  # noqa: E402
 import routes.content_plan as rcp  # noqa: E402
-from core.venues_config import VENUES  # noqa: E402
+from core.venues_config import PHYSICAL_VENUES, VENUES  # noqa: E402
 from routes.content_plan import content_plan_bp  # noqa: E402
 
 USER = {'login': 'anna', 'display_name': 'Анна'}
 AGENT = {'login': 'anna', 'display_name': 'Анна', 'via_mcp': True, 'mcp_client': 'Claude', 'mcp_token_id': 't1'}
 NOW = datetime(2026, 10, 7, 12, 0)
 NOW_STR = '2026-10-07T12:00'
-BARS = ('bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya')
+BARS = tuple(PHYSICAL_VENUES)      # бары сети по порядку — из таблицы core/venues_config.SITE_BARS
 
 
 def _tmpdir():

@@ -555,10 +555,14 @@ def test_bar_ids_match_code():
     import routes.stocks as rst
     from core.taplist import BAR_NAMES
     from core.taps_manager import TapsManager
+    from core.venues_config import bar_id_field
     from core.yml_feeds import FEED_ORDER
 
     assert tuple(extensions.BARS) == stocks.IIKO_BAR_NAMES
-    assert BAR_NAMES == stocks.BAR_ID_TO_NAME
+    # остатки и заказы принимают имя склада iiko, таплист показывает имя бара на сайте
+    # («Паб Культура Марата» / «Марата»): оба — поля одной строки таблицы баров
+    assert stocks.BAR_ID_TO_NAME == bar_id_field('iiko_name')
+    assert BAR_NAMES == bar_id_field('name') and list(BAR_NAMES) == list(stocks.BAR_ID_TO_NAME)
     assert FEED_ORDER == stocks.BAR_IDS
     assert {name: bid for name, bid in rst._BAR_ID_MAP.items() if bid} == stocks.BAR_NAME_TO_ID
     assert rst._BAR_ID_MAP.get(stocks.NETWORK_BAR, 'нет') is None
@@ -854,6 +858,9 @@ def test_prompts():
     unknown = stocks.PROMPTS[2].render({'bar': 'nevsky'})
     assert 'common_bars_reference' in unknown
     assert 'bar4' in stocks.PROMPTS[2].render({'bar': '  BAR4  '})
+    # имя бара на сайте отличается от имени склада iiko — сценарий всё равно узнаёт бар
+    marata = stocks.PROMPTS[2].render({'bar': 'Марата'})
+    assert 'bar5' in marata and 'Паб Культура Марата' in marata and 'common_bars_reference' not in marata
     links = stocks.PROMPTS[3]
     assert "scope='urgent'" in links.render({}) and "scope='all'" in links.render({'scope': ' ALL '})
     assert "scope='urgent'" in links.render({'scope': 'soon'})

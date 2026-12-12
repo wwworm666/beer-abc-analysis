@@ -7,14 +7,10 @@ import { state } from '../core/state.js';
 import { getPlan, calculatePlan, savePlan, deletePlan, fetchAPI } from '../core/api.js';
 import { METRICS } from '../core/config.js';
 import { formatValue } from '../core/utils.js';
+import { venueNames } from '../core/bars.js';
 
-const VENUE_NAMES = {
-    'all': 'Все заведения',
-    'bolshoy': 'Большой пр. В.О',
-    'ligovskiy': 'Лиговский',
-    'kremenchugskaya': 'Кременчугская',
-    'varshavskaya': 'Варшавская'
-};
+// Ключ -> имя бара из таблицы баров сайта (core/bars.js); 'all' — «Все заведения».
+const VENUE_NAMES = venueNames();
 
 const MONTH_NAMES = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
     'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
@@ -400,11 +396,14 @@ class PlansViewer {
                 ? ' — сумма баров (считается автоматически)'
                 : ' (выбирается селектором «Бар» вверху)');
             if (this.isYearView) {
-                // «Общее» за год складывает 12 месяцев x 4 бара, поэтому _months_used
-                // делим на число баров — иначе подпись показала бы «48 месяцев».
+                // «Общее» за год складывает планы баров по месяцам: _months_used считает
+                // пары бар × месяц, поэтому подпись берёт _months_covered — сколько календарных
+                // месяцев покрыто хотя бы одним планом (бар, открытый среди года, счёт не сбивает).
+                // Старый ответ без _months_covered: у одного бара это _months_used, у «Общее» — без числа.
                 const isAgg = ['all', 'total', ''].includes(state.currentVenue);
-                const used = this.currentPlan?._months_used;
-                const months = used ? Math.round(used / (isAgg ? 4 : 1)) : 0;
+                const plan = this.currentPlan || {};
+                const months = plan._months_covered != null ? plan._months_covered
+                    : (isAgg ? 0 : (plan._months_used || 0));
                 parts.push(months
                     // Месяцы без заведённого плана в сумму не попадают — говорим прямо,
                     // иначе неполный год выглядит как заниженный годовой план.
@@ -639,15 +638,8 @@ class PlansViewer {
                 const monthNames = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
                                    'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
                 const monthName = monthNames[parseInt(month) - 1];
-                const venueNames = {
-                    'all': 'Все заведения',
-                    'bolshoy': 'Большой пр. В.О',
-                    'ligovskiy': 'Лиговский',
-                    'kremenchugskaya': 'Кременчугская',
-                    'varshavskaya': 'Варшавская'
-                };
                 if (this.modalPeriodDisplay) {
-                    this.modalPeriodDisplay.textContent = `${venueNames[venue] || venue} — ${monthName} ${year}`;
+                    this.modalPeriodDisplay.textContent = `${VENUE_NAMES[venue] || venue} — ${monthName} ${year}`;
                     this.modalPeriodDisplay.classList.remove('error');
                 }
 

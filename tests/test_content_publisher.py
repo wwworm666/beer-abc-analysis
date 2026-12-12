@@ -64,6 +64,7 @@ import core.content_plan as cp  # noqa: E402
 import core.content_publisher as pub  # noqa: E402
 import core.content_publisher_scheduler as sched  # noqa: E402
 import core.taplist_gifs as taplist_gifs  # noqa: E402
+from core.venues_config import PHYSICAL_VENUES  # noqa: E402
 import routes.content_plan as rcp  # noqa: E402
 from routes.content_plan import content_plan_bp  # noqa: E402
 
@@ -1568,8 +1569,7 @@ def test_audience_route_and_real_sizes_in_month():
                                               'time': '12:00'}, USER)
         payload = store.month_payload('2026-10')
         assert [a['size'] for a in payload['audiences']] == [2, None, 2, 2]
-        assert payload['audiences'][1]['size_by_bar'] == {'bolshoy': 2, 'ligovskiy': 2, 'kremenchugskaya': 2,
-                                                          'varshavskaya': 2}
+        assert payload['audiences'][1]['size_by_bar'] == {k: 2 for k in PHYSICAL_VENUES}
         assert payload['materials'][0]['placements'][0]['audience_info']['size'] == 2
         assert store.approve_preview('2026-10')['bot'][0]['audience']['size'] == 2
 

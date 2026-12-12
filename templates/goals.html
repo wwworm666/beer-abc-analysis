@@ -247,13 +247,20 @@
 
     <script>
         // ===================== STATE =====================
-        // Точки: venue_key (планы) <-> русское имя (KPI-цели). Порядок = порядок вкладок.
-        const BARS = [
-            { key: 'kremenchugskaya', name: 'Кременчугская', short: 'Крем' },
-            { key: 'varshavskaya',    name: 'Варшавская',    short: 'Варш' },
-            { key: 'bolshoy',         name: 'Большой пр. В.О', short: 'ВО' },
-            { key: 'ligovskiy',       name: 'Лиговский',     short: 'Лиг' },
+        // Точки: venue_key (планы) <-> имя в KPI-целях (kpi_name). Таблица баров сайта
+        // (core/venues_config.SITE_BARS) приходит из shared/nav.html как window.KULTURA_SCOPE.bars;
+        // порядок разделов — порядок таблицы (как в полосе «Бар и период»). Запасной список —
+        // для страницы без таблицы, его сверяет tests/test_bar_table.py.
+        const FALLBACK_BARS = [
+            { key: 'bolshoy',         name: 'Большой пр. В.О', short_staff: 'ВО',   kpi_name: 'Большой пр В.О.' },
+            { key: 'ligovskiy',       name: 'Лиговский',       short_staff: 'Лиг',  kpi_name: 'Лиговский' },
+            { key: 'kremenchugskaya', name: 'Кременчугская',   short_staff: 'Крем', kpi_name: 'Кременчугская' },
+            { key: 'varshavskaya',    name: 'Варшавская',      short_staff: 'Варш', kpi_name: 'Варшавская' },
+            { key: 'marata',          name: 'Марата',          short_staff: 'Марата', kpi_name: 'Марата' },
         ];
+        const SITE_BARS = (window.KULTURA_SCOPE && window.KULTURA_SCOPE.bars && window.KULTURA_SCOPE.bars.length)
+            ? window.KULTURA_SCOPE.bars : FALLBACK_BARS;
+        const BARS = SITE_BARS.map(b => ({ key: b.key, name: b.name, short: b.short_staff, kpi: b.kpi_name }));
         const DOW = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
         const MONTHS_RU = ['январь','февраль','март','апрель','май','июнь','июль',
                            'август','сентябрь','октябрь','ноябрь','декабрь'];
@@ -290,13 +297,15 @@
         function showError(msg) { const e = document.getElementById('error'); e.textContent = msg; e.classList.add('active'); }
         function hideError() { document.getElementById('error').classList.remove('active'); }
 
-        // Русское имя KPI-целей точки -> ключ в month_targets (устойчиво к «Большой пр В.О.» vs «Большой пр. В.О»)
+        // Точка -> ключ в month_targets: имя из таблицы баров (kpi_name), иначе имя на сайте; затем
+        // сравнение по словам (устойчиво к «Большой пр В.О.» vs «Большой пр. В.О»)
         function kpiKeyForBar(bar, monthTargets) {
             if (!monthTargets) return null;
+            if (bar.kpi && monthTargets[bar.kpi]) return bar.kpi;
             if (monthTargets[bar.name]) return bar.name;
             for (const key of Object.keys(monthTargets)) {
                 if (key === 'kpi_config') continue;
-                if (namesMatch(key, bar.name)) return key;
+                if (namesMatch(key, bar.kpi || bar.name) || namesMatch(key, bar.name)) return key;
             }
             return null;
         }

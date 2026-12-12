@@ -31,11 +31,22 @@ from core.mcp import audit, bridge, db, registry, settings
 from core.mcp.bridge import ToolError, ToolResult
 from core.mcp.principal import Principal
 from core.mcp.spec import DOMAINS, MODE_TITLES, ToolSpec, allowed_in_mode
+from core.venues_config import PHYSICAL_VENUES, SITE_BARS
+
+
+def _bars_count_text() -> str:
+    """«из 5 баров» по таблице баров (1, 21, 31 ... — «бара»)."""
+    n = len(SITE_BARS)
+    return 'из {0} {1}'.format(n, 'бара' if n % 10 == 1 and n % 100 != 11 else 'баров')
+
+
+_VENUE_KEYS_TEXT = ', '.join(PHYSICAL_VENUES)                                    # bolshoy, ligovskiy, ...
+_BAR_ID_RANGE = '{0}..{1}'.format(SITE_BARS[0]['bar_id'], SITE_BARS[-1]['bar_id'])   # bar1..bar4
 
 # ------------------------------------------------------------------ инструкции
 
 INSTRUCTIONS = """\
-Сервис «Культура» — внутренний сервис сети из четырёх баров (Санкт-Петербург): продажи и
+Сервис «Культура» — внутренний сервис сети @@BARS_COUNT@@ (Санкт-Петербург): продажи и
 планы, остатки и заказы, краны, график и зарплаты, контент и отзывы гостей. Ты работаешь
 через MCP от имени авторизованного пользователя; полный коннектор охватывает все бары
 и инструменты, без обезличивания — имена сотрудников, зарплаты, телефоны гостей. Не пересылай эти
@@ -47,8 +58,8 @@ INSTRUCTIONS = """\
   common_docs_read (docs/<модуль>.md, раздел «Как работает»).
 - Время — московское (UTC+3). Рабочие сутки бара длятся до 06:00 МСК. Даты — YYYY-MM-DD,
   месяцы — YYYY-MM. Текущие дата и время — common_whoami.
-- Бары называются в разных местах по-разному: ключи заведений (bolshoy, ligovskiy,
-  kremenchugskaya, varshavskaya, all), bar1..bar4 (краны, фиды), русские имена iiko
+- Бары называются в разных местах по-разному: ключи заведений (@@VENUE_KEYS@@,
+  all), @@BAR_RANGE@@ (краны, фиды), русские имена iiko
   («Большой пр. В.О»), id точек графика. Справочник — common_bars_reference. Не угадывай
   формат: он указан в описании параметра каждого инструмента.
 - Ответ — компактный JSON (или текст). Большой ответ обрезается: первая строка
@@ -97,6 +108,11 @@ INSTRUCTIONS = """\
    how графика или отчёта: на странице оно свёрнуто и не занимает места в сообщении.
 Все вызовы инструментов пишутся в журнал (common_audit_recent, страница /admin/mcp).
 """
+# Подстановки из таблицы баров core/venues_config.SITE_BARS (не str.format: в тексте есть скобки).
+for _mark, _value in (('@@BARS_COUNT@@', _bars_count_text()), ('@@VENUE_KEYS@@', _VENUE_KEYS_TEXT),
+                      ('@@BAR_RANGE@@', _BAR_ID_RANGE)):
+    INSTRUCTIONS = INSTRUCTIONS.replace(_mark, _value)
+del _mark, _value
 
 PROMPTS: list = []
 
@@ -272,8 +288,6 @@ def _bars_reference(args: Dict[str, Any], principal: Principal) -> Dict[str, Any
     reviews = _module('core.guest_reviews')
     plans = _module('core.employee_plans')
 
-    bar_names = dict(getattr(taplist, 'BAR_NAMES', {}) or {})           # bar1 -> имя iiko
-    bar_by_iiko = {name: bid for bid, name in bar_names.items()}
     taps_config = dict(getattr(getattr(taps_manager, 'TapsManager', None), 'BARS_CONFIG', {}) or {})
     stock_ids = dict(getattr(stocks, '_BAR_ID_MAP', {}) or {})           # имя iiko -> bar1 / None (Общая)
     store_ids = dict(getattr(stocks, '_STORE_ID_MAP', {}) or {})         # bar1 -> GUID склада iiko
@@ -292,49 +306,61 @@ def _bars_reference(args: Dict[str, Any], principal: Principal) -> Dict[str, Any
                 locations.append({k: row.get(k) for k in ('id', 'name', 'short_name', 'venue_key') if k in row})
     except Exception as exc:  # noqa: BLE001
         locations_note = f'точки графика не прочитаны: {type(exc).__name__}: {exc}'
+    loc_by_key = {row.get('venue_key'): row for row in locations if row.get('venue_key')}
     loc_by_name = {row.get('name'): row for row in locations}
 
     table = []
     for key in vc.PHYSICAL_VENUES:
         venue = vc.VENUES[key]
+        row = vc.site_bar(key) or {}
         iiko = vc.KEY_TO_IIKO_NAME.get(key)
-        bid = bar_by_iiko.get(iiko)
-        loc = loc_by_name.get(iiko) or {}
+        # Имя бара на сайте и имя склада iiko могут различаться («Марата» / «Паб Культура
+        # Марата»): bar_id берём из таблицы, точку графика — по ключу (запасной путь — имя).
+        name = venue.get('name')
+        bid = row.get('bar_id')
+        loc = loc_by_key.get(key) or loc_by_name.get(name) or {}
         table.append({
             'venue_key': key,
             'iiko_name': iiko,
             'full_name': venue.get('full_name'),
             'address': venue.get('address'),
+            'opened': row.get('opened'),
+            'cash_name': row.get('cash_name'),
             'taps': venue.get('taps'),
             'bar_id': bid,
+            'taplist_name': dict(getattr(taplist, 'BAR_NAMES', {}) or {}).get(bid),
             'taps_in_monitor': (taps_config.get(bid) or {}).get('taps') if bid else None,
             'stocks_bar_param': iiko if iiko in stock_ids else None,
             'store_id': store_ids.get(bid) if bid else None,
             'kpp': kpps.get(bid) if bid else None,
             'schedule_location_id': loc.get('id'),
             'schedule_short_name': loc.get('short_name'),
-            'schedule_venue_key': location_keys.get(iiko),
+            'schedule_venue_key': loc.get('venue_key') or location_keys.get(name),
             'open_check_short': oc_short.get(key),
             'content_plan_short': (cp_bars.get(key) or {}).get('short'),
             'reviews_short': rv_short.get(key),
         })
 
     notes = [
-        'Главная связка: ключ заведения <-> имя iiko — core/venues_config.py (KEY_TO_IIKO_NAME); '
-        'bar1..bar4 <-> имя iiko — core/taplist.py (BAR_NAMES). Остальные системы сводятся к ним.',
+        'Все системы — поля одной таблицы баров core/venues_config.py (SITE_BARS): ключ заведения '
+        '(key), bar_id, имя iiko (iiko_name), имя точки продаж в кассовых сменах (cash_name), '
+        'подписи, склад, КПП, число кранов, дата открытия (opened). Остальные модули берут их оттуда.',
         'Ключ all (venues_config) — «все заведения сводно»: дашборд и планы. В остатках (?bar=) сводный '
         'вариант называется «Общая», в контент-плане — all («Вся сеть»).',
         'id точек графика (schedule_location_id) выдаёт база смен (таблица locations) — они НЕ '
-        'совпадают с bar1..bar4 и на другой базе могут быть другими; бери их из /api/schedule/locations '
+        'совпадают с bar_id и на другой базе могут быть другими; бери их из /api/schedule/locations '
         '(инструменты staff).',
         'Короткие подписи расходятся: график и open-check — «Варш», контент-план и отзывы — «Вар». '
         'В старой Google-таблице графика подписи были Крем/Вар/ВО/Лиг. Это только подписи, в API '
         'их не передают.',
-        'Мониторинг кранов (core/taps_manager.py) хранит бары под именами «Бар 1»…«Бар 4»; реальные '
-        'имена — по bar_id через BAR_NAMES.',
+        'Мониторинг кранов (core/taps_manager.py) до 2026-09-27 подписывал бары «Бар 1»…«Бар 4»; '
+        'теперь подпись — русское имя бара, связь — по bar_id.',
+        'Бар с датой открытия (поле opened) до неё выручки не имеет: его сравнение с прошлым годом '
+        'пустое, а «Все бары» с этой даты включают его выручку, которой в прошлом году не было, — '
+        'учитывай это, сравнивая сеть с прошлыми периодами.',
         'Где что передаётся (точно — в описании параметра инструмента): ключ заведения — дашборд '
         '(?venue=), планы, контент-план и отзывы (bar); имя iiko — остатки и заказы (?bar=), анализ и '
-        'дашборд сотрудника (поле bar, null — все бары); bar1..bar4 — краны (/api/taps/<bar_id>), '
+        'дашборд сотрудника (поле bar, null — все бары); bar_id (bar1, bar2, ...) — краны (/api/taps/<bar_id>), '
         'таплист и фиды Яндекса; id точки — график смен и касса.',
     ]
     if plans is not None and getattr(plans, 'BAR_NAME_MAPPING', None):
@@ -747,6 +773,8 @@ def _notify_owner(args: Dict[str, Any], principal: Principal) -> ToolResult:
 
 # Схема описания графика для агента. Проверку по смыслу (длины рядов, роли серий,
 # даты, пределы) делает kultura_bot/charts/spec.normalize — ошибка называет поле.
+# Цвета — роли графика и ключи баров из таблицы баров (= kultura_bot/charts/spec.COLORS).
+_CHART_COLORS = ['accent', 'base', 'greige', 'other', 'part_dark', 'part_light'] + list(PHYSICAL_VENUES)
 _CATEGORY_SCHEMA = {'anyOf': [
     {'type': 'string', 'minLength': 1, 'maxLength': 80},
     {'type': 'object', 'additionalProperties': False, 'required': ['label'], 'properties': {
@@ -757,8 +785,7 @@ _CATEGORY_SCHEMA = {'anyOf': [
         'tag': {'type': 'string', 'maxLength': 24,
                 'description': 'Метка группы для фильтра рейтинга («кран», «бут»).'},
         'note': {'type': 'string', 'maxLength': 200, 'description': 'Пояснение в подсказке по тапу.'},
-        'color': {'type': 'string', 'enum': ['accent', 'base', 'greige', 'other', 'part_dark', 'part_light',
-                                             'bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya'],
+        'color': {'type': 'string', 'enum': _CHART_COLORS,
                   'description': 'Плашка цвета у подписи: ключ бара (bolshoy...) для графиков по барам.'},
     }},
 ]}
@@ -797,9 +824,7 @@ CHART_SCHEMA = {
                                         'base — период сравнения; part — часть стека.'},
                 'data': {'type': 'array', 'maxItems': 400, 'items': {'type': ['number', 'null']},
                          'description': 'Значения по категориям (той же длины); null — нет данных.'},
-                'color': {'type': 'string', 'enum': ['accent', 'base', 'greige', 'other', 'part_dark',
-                                                     'part_light', 'bolshoy', 'ligovskiy', 'kremenchugskaya',
-                                                     'varshavskaya'],
+                'color': {'type': 'string', 'enum': _CHART_COLORS,
                           'description': 'Цвет серии; по умолчанию — по роли. Бары сети — их ключи.'},
             }}},
         'groups': {'type': 'array', 'maxItems': 6, 'items': {
@@ -945,10 +970,10 @@ TOOLS = [
     ToolSpec(
         name='common_bars_reference', domain='common', title='Справочник баров',
         description='Все системы идентификаторов баров, которые встречаются в API, собранные из кода: ключи '
-                    'заведений (bolshoy, ligovskiy, kremenchugskaya, varshavskaya, all), bar1..bar4 (краны, '
-                    'фиды), русские имена iiko, склады и КПП остатков, id и подписи точек графика, адреса и '
-                    'число кранов. Плюс заметки, где соответствие неоднозначно. Зови перед первым вызовом '
-                    'с параметром бара.',
+                    'заведений (' + _VENUE_KEYS_TEXT + ', all), ' + _BAR_ID_RANGE + ' (краны, '
+                    'фиды), русские имена iiko, склады и КПП остатков, id и подписи точек графика, адреса, '
+                    'число кранов и дата открытия. Плюс заметки, где соответствие неоднозначно. Зови перед '
+                    'первым вызовом с параметром бара.',
         input_schema=_NO_ARGS, handler=_bars_reference, read_only=True, idempotent=True, examples=({},)),
     ToolSpec(
         name='common_docs_list', domain='common', title='Список документации',

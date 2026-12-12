@@ -30,7 +30,7 @@ from core import msk_time
 from core.json_store import atomic_write_json, file_lock
 from core.storage_paths import get_data_path
 from core.day_weights import weighted_days
-from core.venues_config import VENUES
+from core.venues_config import VENUES, PHYSICAL_VENUES
 
 
 # Бюджетные метрики: план — потолок, а не цель, меньше плана хорошо.
@@ -689,7 +689,7 @@ class PlansManager:
         Получить месячный план для заведения
 
         Args:
-            venue_key: Ключ заведения (bolshoy, ligovskiy, kremenchugskaya, varshavskaya)
+            venue_key: Ключ заведения (core/venues_config.PHYSICAL_VENUES: bolshoy, ...)
             year: Год
             month: Месяц (1-12)
 
@@ -757,13 +757,14 @@ class PlansManager:
             planned_weights = {metric: 0.0 for metric in planned_only_metrics}
             total_weight = 0.0
             months_found = 0
+            months_covered = set()   # календарные месяцы, где нашёлся план хотя бы одного бара
 
             # «Общее» считается как сумма баров: нормализуем агрегатные ключи к пустому.
             if venue_key in ('all', 'total', 'общая'):
                 venue_key = ''
 
             # Если venue_key пустой - суммируем по всем заведениям
-            venues_to_check = [venue_key] if venue_key else ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']
+            venues_to_check = [venue_key] if venue_key else list(PHYSICAL_VENUES)
 
             for venue in venues_to_check:
                 # Доли месяцев считаем с override весов ИМЕННО этого заведения,
@@ -776,6 +777,7 @@ class PlansManager:
 
                     if month_plan:
                         months_found += 1
+                        months_covered.add((year, month))
 
                         # Суммируем абсолютные метрики пропорционально
                         for metric in absolute_metrics:
@@ -817,6 +819,11 @@ class PlansManager:
             result['_calculated'] = True
             result['_period'] = f"{start_date_str}_{end_date_str}"
             result['_months_used'] = months_found
+            # Сколько календарных месяцев покрыто планами (у «Общее» — хотя бы одного бара):
+            # подпись годового плана «сумма N мес. из 12». _months_used у «Общее» считает пары
+            # бар × месяц, и делить его на число баров нельзя: у бара, открытого среди года
+            # (2026-12 «Марата»), планов меньше, чем у остальных.
+            result['_months_covered'] = len(months_covered)
             result['_total_days'] = (end_date - start_date).days + 1
 
             print(f"[PLANS] Рассчитан план для {venue_key or 'общая'} на {start_date_str} - {end_date_str}: "

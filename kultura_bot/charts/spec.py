@@ -59,15 +59,16 @@ from typing import Any, Callable, Dict, List, Optional
 
 from core import msk_time
 from core.mcp import db
+from core.venues_config import PHYSICAL_VENUES
 
 FORMAT_VERSION = 1
 
 KINDS = ('rating', 'periods', 'stack', 'days')
 ROLES = ('value', 'current', 'base', 'part')
 # Ключи цвета (static/tg_chart/charts.js, COLOR_TOKEN): акцент, база, нейтральные, две
-# части стека и четыре бара сети (ключи заведений, как в common_bars_reference).
-COLORS = ('accent', 'base', 'greige', 'other', 'part_dark', 'part_light',
-          'bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya')
+# части стека и бары сети (ключи заведений из таблицы баров core/venues_config; цвет
+# каждого бара должен быть в палитре charts.js — сверяет tests/test_bar_table.py).
+COLORS = ('accent', 'base', 'greige', 'other', 'part_dark', 'part_light') + tuple(PHYSICAL_VENUES)
 SCALES = (1, 1000, 1000000)
 
 TITLE_MAX = 120

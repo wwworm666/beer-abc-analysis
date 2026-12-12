@@ -123,7 +123,7 @@ class TestStrip(unittest.TestCase):
         strip = scope.build_strip(7, {}, {scope.COOKIE_BAR: '7:ligovskiy'}, step='week')
         self.assertEqual((strip['bar_name'], strip['bar_hint']), ('Лиговский', 'Лиг'))
         self.assertEqual(strip['bar_options'][0], {'key': '', 'name': 'Все бары', 'hint': 'вся сеть'})
-        self.assertEqual(len(strip['bar_options']), 5)
+        self.assertEqual(len(strip['bar_options']), len(SITE_BARS) + 1)     # «Все бары» и бары таблицы
         self.assertEqual(strip['client']['ttl']['period'], 3600)
         self.assertEqual(strip['client']['user'], 7)
         self.assertNotIn('quarter', strip['client']['steps'])
@@ -131,7 +131,7 @@ class TestStrip(unittest.TestCase):
     def test_single_and_networkwide_bar_modes(self):
         single = scope.build_strip(7, {}, {}, bar_mode='single')
         self.assertEqual([o['key'] for o in single['bar_options']],
-                         ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya'], 'без «Все бары»')
+                         [b['key'] for b in SITE_BARS], 'без «Все бары»')
         none = scope.build_strip(7, {}, {scope.COOKIE_BAR: '7:ligovskiy'}, bar_mode='none')
         self.assertEqual(none['bar_name'], 'Все бары', 'страница на бары не делится')
 
@@ -157,7 +157,12 @@ class TestStrip(unittest.TestCase):
     def test_client_bar_table_has_iiko_names_and_bar_ids(self):
         bars = scope.build_strip(7, {}, {})['client']['bars']
         self.assertEqual(bars[0], {'key': 'bolshoy', 'name': 'Большой пр. В.О', 'short': 'ВО',
-                                   'iiko_name': 'Большой пр. В.О', 'bar_id': 'bar1'})
+                                   'iiko_name': 'Большой пр. В.О', 'bar_id': 'bar1',
+                                   'short_staff': 'ВО', 'kpi_name': 'Большой пр В.О.', 'taps': 24,
+                                   'opened': None})
+        # Вся таблица баров сайта, в её порядке (core/venues_config.SITE_BARS).
+        from core.venues_config import PHYSICAL_VENUES
+        self.assertEqual([b['key'] for b in bars], PHYSICAL_VENUES)
 
     def test_now_mode_title(self):
         strip = scope.build_strip(7, {}, {}, mode='now')

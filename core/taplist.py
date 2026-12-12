@@ -8,10 +8,11 @@ from pathlib import Path
 from uuid import UUID
 
 from core.untappd_registry import resolve_beer
+from core.venues_config import bar_id_field
 
 PRODUCTS_PATH = Path(__file__).resolve().parents[1] / 'data/all_products.json'
-BAR_NAMES = {'bar1': 'Большой пр. В.О', 'bar2': 'Лиговский',
-             'bar3': 'Кременчугская', 'bar4': 'Варшавская'}
+# bar1… -> имя бара на сайте; таблица баров — core/venues_config.SITE_BARS.
+BAR_NAMES = bar_id_field('name')
 
 
 def product_catalog(registry, products_path=PRODUCTS_PATH):

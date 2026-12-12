@@ -257,34 +257,40 @@ def save_overrides(feed_id, changes, path=None) -> dict:
     return feeds
 
 
+# Схема 1 жила до деплоя 2026-09-27, когда в сети было четыре бара: её файлы знают только
+# bar1..bar4. «Одинаковая правка во всех барах» — во всех барах той поры; бар, открытый
+# позже (2026-12 «Марата»), правок схемы 1 иметь не может и общую правку не отменяет.
+V1_BARS = ('bar1', 'bar2', 'bar3', 'bar4')
+
+
 def migrate_v1(feeds, kitchen_ids, tap_to_beer):
     """Схема 1 -> 2. -> (новые правки, отчёт строками).
 
     Пиво: ключ barN-tapM-p05 -> позиция сорта, который стоит на кране M сейчас
     (tap_to_beer: {(bar, M): untappd_id}). Перенесённая правка помечается
     migrated_from_tap — страница просит её проверить. Кран пуст — правка
-    удаляется. Кухня: одинаковая правка во всех барах становится общей,
-    разные остаются у своих баров.
+    удаляется. Кухня: одинаковая правка во всех барах схемы 1 (V1_BARS) становится
+    общей, разные остаются у своих баров.
     """
     from core.taplist_yml import offer_id as beer_offer_id
     kitchen_ids = set(kitchen_ids or ())
     result, report = {}, []
     per_bar = {bar: overrides_for_bar({k: v for k, v in feeds.items() if k != KITCHEN_SCOPE}, bar)
-               for bar in FEED_ORDER}
+               for bar in V1_BARS}
     common = dict(feeds.get(KITCHEN_SCOPE) or {})
     for dish in sorted({i for bucket in per_bar.values() for i in bucket if i in kitchen_ids}):
-        values = [per_bar[bar].get(dish) for bar in FEED_ORDER]
+        values = [per_bar[bar].get(dish) for bar in V1_BARS]
         if all(value is not None and value == values[0] for value in values):
             common[dish] = values[0]
             report.append(f'кухня {dish}: общая правка')
         else:
-            for bar, value in zip(FEED_ORDER, values):
+            for bar, value in zip(V1_BARS, values):
                 if value is not None:
                     result.setdefault(bar, {})[dish] = value
             report.append(f'кухня {dish}: правки разные по барам, оставлены у баров')
     if common:
         result[KITCHEN_SCOPE] = common
-    for bar in FEED_ORDER:
+    for bar in V1_BARS:
         for key, value in per_bar[bar].items():
             if key in kitchen_ids:
                 continue

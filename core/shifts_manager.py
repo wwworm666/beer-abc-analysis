@@ -12,16 +12,18 @@ from typing import List, Dict, Optional
 from contextlib import contextmanager
 
 from core import msk_time
+from core.venues_config import SITE_BARS
 
 
 # Маппинг точек на ключи заведений в data/daily_plans.json / plansdashboard.json.
-# Единственное место связи locations <-> venue_key.
-LOCATION_VENUE_KEYS = {
-    'Варшавская': 'varshavskaya',
-    'Большой пр. В.О': 'bolshoy',
-    'Кременчугская': 'kremenchugskaya',
-    'Лиговский': 'ligovskiy',
-}
+# Единственное место связи locations <-> venue_key: точка графика называется как бар на
+# сайте (таблица баров core/venues_config.SITE_BARS), подпись в сетке — short_staff.
+LOCATION_VENUE_KEYS = {b['name']: b['key'] for b in SITE_BARS}
+
+# Точки чистой базы в историческом порядке id (Варш = 1, ВО = 2, Крем = 3, Лиг = 4):
+# на него опираются старые базы и тесты. Бары, которых здесь нет, добавляет
+# _ensure_bar_locations — в том числе в рабочую базу, где точки уже есть.
+_SEED_LOCATION_NAMES = ('Варшавская', 'Большой пр. В.О', 'Кременчугская', 'Лиговский')
 
 
 
@@ -418,13 +420,9 @@ class ShiftsManager:
         """Начальные данные: точки и роли."""
         cursor.execute('SELECT COUNT(*) FROM locations')
         if cursor.fetchone()[0] == 0:
-            # Сокращения — канонические, как у владельца: Варш, Крем, ВО, Лиг
-            locations = [
-                ('Варшавская', 'Варш'),
-                ('Большой пр. В.О', 'ВО'),
-                ('Кременчугская', 'Крем'),
-                ('Лиговский', 'Лиг'),
-            ]
+            # Сокращения — канонические, как у владельца: Варш, Крем, ВО, Лиг (short_staff)
+            short = {b['name']: b['short_staff'] for b in SITE_BARS}
+            locations = [(name, short[name]) for name in _SEED_LOCATION_NAMES]
             cursor.executemany(
                 'INSERT INTO locations (name, short_name) VALUES (?, ?)',
                 locations
@@ -438,6 +436,8 @@ class ShiftsManager:
                 "AND (venue_key IS NULL OR venue_key = '')",
                 (venue_key, name)
             )
+
+        self._ensure_bar_locations(cursor)
 
         # Починить устаревшие сокращения в существующих БД (только известные
         # старые значения — пользовательские правки не трогаются)
@@ -472,6 +472,24 @@ class ShiftsManager:
         ''')
 
         conn.commit()
+
+    @staticmethod
+    def _ensure_bar_locations(cursor):
+        """Точка графика для каждого бара таблицы core/venues_config.SITE_BARS (идемпотентно).
+
+        Зачем: точки создаются при первом запуске на пустой базе, и новый бар сети (2026-12
+        «Марата») в рабочей базе сам не появлялся бы — ни в графике, ни в кассе, ни в
+        «Чистоте». Бар считается заведённым, если есть точка с его venue_key или с его
+        именем; иначе добавляется точка (имя бара, short_staff, ключ) в конец списка.
+        """
+        for bar in SITE_BARS:
+            cursor.execute('SELECT 1 FROM locations WHERE venue_key = ? OR name = ? LIMIT 1',
+                           (bar['key'], bar['name']))
+            if cursor.fetchone():
+                continue
+            cursor.execute('INSERT INTO locations (name, short_name, venue_key) VALUES (?, ?, ?)',
+                           (bar['name'], bar['short_staff'], bar['key']))
+            print(f"[ShiftsManager] Добавлена точка {bar['name']} ({bar['key']})")
 
     # ==================== LOCATIONS ====================
 

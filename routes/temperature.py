@@ -1,6 +1,6 @@
 """Маршруты мониторинга температуры по барам.
 
-- GET /temperature                  — страница (карточки 4 баров + спарклайн)
+- GET /temperature                  — страница (карточка на бар + спарклайн)
 - GET /api/temperature/current      — текущие показания (живой опрос Tuya, кэш 60 с,
                                        фоллбэк на последнее из БД, если Tuya недоступна)
 - GET /api/temperature/history?hours=24 — история для спарклайна из БД
@@ -36,12 +36,19 @@ def temperature_page():
 
 
 def _ordered_bars(by_venue):
-    """Список баров в порядке отображения (PHYSICAL_VENUES)."""
+    """Список баров в порядке отображения (PHYSICAL_VENUES).
+
+    Бар без показаний получает error: «датчика нет» (за баром не закреплено ни одного
+    устройства, no_sensor=True — карточка серая, не тревога) или «нет данных» (датчик
+    есть, но не ответил и в истории пусто).
+    """
+    with_sensor = tuya.venues_with_sensor()
     bars = []
     for vk in PHYSICAL_VENUES:
         r = by_venue.get(vk)
         if r is None:
             venue = VENUES.get(vk, {})
+            no_sensor = vk not in with_sensor
             r = {
                 "venue_key": vk,
                 "venue_name": venue.get("name", vk),
@@ -52,7 +59,8 @@ def _ordered_bars(by_venue):
                 "online": None,
                 "ts": None,
                 "band": None,
-                "error": "нет данных",
+                "error": "датчика нет" if no_sensor else "нет данных",
+                "no_sensor": no_sensor,
             }
         bars.append(r)
     return bars

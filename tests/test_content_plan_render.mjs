@@ -38,6 +38,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8');
 
 const html = read('templates/content_plan.html');
+// Бары сети по порядку — строки таблицы core/venues_config.SITE_BARS (как в test_guest_hub_render.mjs).
+const BAR_KEYS = [...read('core/venues_config.py').matchAll(/\{'key': '([a-z]+)'/g)].map((x) => x[1]);
 const css = read('static/guest_hub/content_plan.css');
 const hubCss = read('static/guest_hub/hub.css');
 const js = read('static/js/guest_hub/content_plan.js');
@@ -836,7 +838,7 @@ function loadReal({ answer = () => true, copy = true, win = {} } = {}) {
 // delivery месяца «как у сервера» (core/content_channels.delivery_state): всё выключено.
 function deliveryFixture(over = {}) {
     const telegram = {};
-    for (const bar of ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']) {
+    for (const bar of BAR_KEYS) {
         telegram[bar] = { connected: false, chat: '', title: '', reason: 'канал не указан' };
     }
     return {
@@ -868,7 +870,7 @@ test('отправка: баннер по delivery месяца — не под�
     assert.equal(st.mode, 'on');
     assert.equal(st.action, false);
     assert.match(st.html, /Сами уходят: Telegram — ВО, Лиг; рассылки гостям \(124 подписчика\)\./);
-    assert.match(st.html, /Вручную: Telegram — Крем, Вар; Instagram\./);
+    assert.match(st.html, /Вручную: Telegram — Крем, Вар, Марата; Instagram\./);
     const all = deliveryFixture({ enabled: true });
     for (const bar of Object.keys(all.telegram)) all.telegram[bar] = { connected: true, chat: '@x_' + bar };
     assert.match(cp.deliveryState({ delivery: all }).html, /Telegram — все бары/);
@@ -1418,8 +1420,10 @@ test('таблица и календарь: одинаковые размеще�
     const groups = [...cp.chipGroups(m)];
     assert.deepEqual(groups.map((g) => [...g.bars].join(',')),
         ['bolshoy,ligovskiy,kremenchugskaya,varshavskaya', 'all', 'bolshoy']);
-    assert.equal(cp.barsLabel(['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']), 'все бары');
-    assert.equal(cp.barsLabel(['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya'], true), 'все');
+    assert.equal(cp.barsLabel(BAR_KEYS), 'все бары');
+    assert.equal(cp.barsLabel(BAR_KEYS, true), 'все');
+    // четыре бара из пяти — уже не «все бары» (с открытия «Марата» 2026-12-11)
+    assert.equal(cp.barsLabel(['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']), 'ВО, Лиг, Крем, Вар');
     assert.equal(cp.barsLabel(['bolshoy', 'varshavskaya']), 'ВО, Вар');
     // Разное состояние — разные чипы.
     m.placements[1].display_state = 'scheduled';

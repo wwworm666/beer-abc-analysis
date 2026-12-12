@@ -114,6 +114,7 @@ import re
 from typing import Dict, List, Tuple
 
 from core.mcp.spec import PromptArg, PromptSpec, ToolSpec
+from core.venues_config import SITE_BARS
 
 DOMAIN = 'content'
 
@@ -125,7 +126,7 @@ DESCRIPTION_MAX = 2000
 # Значения из кода (тест сверяет их с core.content_plan / core.guest_reviews /
 # routes.content_plan / core.content_media).
 # ---------------------------------------------------------------------------
-BAR_KEYS = ('bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya')   # content_plan.BAR_KEYS
+BAR_KEYS = tuple(b['key'] for b in SITE_BARS)   # = content_plan.BAR_KEYS (таблица баров venues_config)
 BAR_ALL = 'all'                                                          # content_plan.BAR_ALL
 BAR_KEYS_ALL = BAR_KEYS + (BAR_ALL,)
 CHANNELS = ('telegram', 'instagram', 'bot')                              # content_plan.CHANNEL_ORDER
@@ -219,8 +220,15 @@ SEARCH_ID_PATTERN = r'^is_\d{8}_[0-9a-f]{12}$'               # content_image_sea
 CANDIDATE_PATTERN = r'^is_\d{8}_[0-9a-f]{12}-\d{1,2}$'       # content_image_search.CANDIDATE_RE
 SITE_PATTERN = r'^([a-z0-9-]+\.)+[a-z0-9-]{2,}$'             # content_image_search.SITE_RE (без длины)
 
-BAR_HELP = ('bolshoy — Большой пр. В.О (ВО), ligovskiy — Лиговский (Лиг), kremenchugskaya — '
-            'Кременчугская (Крем), varshavskaya — Варшавская (Вар)')
+# «bolshoy — Большой пр. В.О (ВО), ...»: ключ — имя (короткая подпись, если она другая).
+BAR_HELP = ', '.join('{0} — {1}{2}'.format(b['key'], b['name'],
+                                           '' if b['short'] == b['name'] else ' (' + b['short'] + ')')
+                     for b in SITE_BARS)
+_BAR_ID_RANGE = '{0}..{1}'.format(SITE_BARS[0]['bar_id'], SITE_BARS[-1]['bar_id'])   # bar1..bar4
+# «bolshoy (ВО, в таплисте bar1), ligovskiy (Лиг, bar2), ...» — для INSTRUCTIONS.
+_BAR_IDS_TEXT = ', '.join('{0} ({1}, {2}{3})'.format(b['key'], b['short'], 'в таплисте ' if i == 0 else '',
+                                                     b['bar_id'])
+                          for i, b in enumerate(SITE_BARS))
 
 
 # ---------------------------------------------------------------------------
@@ -1562,7 +1570,7 @@ cancelled. Правка содержания утверждённого сним
 
 ЧЕСТНОСТЬ
 - Пиво, краны, стили, крепость — только из таплиста и проверенных карточек Untappd: stocks_taps_bar
-  (bar_id bar1..bar4), stocks_taplist_full (с ценами, тяжёлый); в живом материале — только подстановкой.
+  (bar_id @@BAR_RANGE@@), stocks_taplist_full (с ценами, тяжёлый); в живом материале — только подстановкой.
 - Блюда — из меню кухни (stocks_feed_kitchen_yml); гости — сводка analytics_guests_summary
   (без персональных данных); отзывы — content_reviews_list. Цены — только из этих данных и только
   если владелец просил. Имена и контакты гостей в посты не выносить. Эти инструменты видны и здесь.
@@ -1585,11 +1593,13 @@ content_review_delete, content_review_add. Сдвиг и повтор — тол
 Предложенный ответ — в reply_draft (content_review_update), если поле пустое; окончательный ответ
 сохраняет владелец. Цитата гостя в посте — только с решения владельца (content_review_to_material).
 
-ИДЕНТИФИКАТОРЫ. Бары: bolshoy (ВО, в таплисте bar1), ligovskiy (Лиг, bar2), kremenchugskaya (Крем,
-bar3), varshavskaya (Вар, bar4), all — вся сеть; справочник — common_bars_reference. Время —
+ИДЕНТИФИКАТОРЫ. Бары: @@BAR_IDS@@,
+all — вся сеть; справочник — common_bars_reference. Время —
 Москва: дата YYYY-MM-DD, время HH:MM, месяц YYYY-MM, день недели 0 = понедельник. Id: материал m_...,
 размещение p_..., отзыв r_...
 """
+# Подстановки из таблицы баров (не str.format: в тексте есть фигурные скобки).
+INSTRUCTIONS = INSTRUCTIONS.replace('@@BAR_RANGE@@', _BAR_ID_RANGE).replace('@@BAR_IDS@@', _BAR_IDS_TEXT)
 
 
 # ---------------------------------------------------------------------------
@@ -1632,7 +1642,7 @@ def _render_plan_month(args: dict) -> str:
     lines = []
     if _MONTH_RE.match(month) and 1 <= int(month[5:7]) <= 12:
         lines.append('Задача: подготовить черновик контент-плана на ' + _month_label(month) + ' (' + month
-                     + ') для четырёх баров сети. Утверждает только владелец — ничего не утверждать.')
+                     + ') для всех баров сети. Утверждает только владелец — ничего не утверждать.')
         month_arg = month
         prev_arg = _prev_month(month)
     else:
@@ -1664,7 +1674,7 @@ def _render_plan_month(args: dict) -> str:
         "3. content_plan_get(month='" + month_arg + "', compact=true) — что уже есть: существующие темы не "
         'дублировать, чужие материалы не менять; детали — content_material_get. '
         "content_plan_get(state='overdue') без month — хвосты прошлых месяцев (только упомянуть).",
-        '4. Факты: краны и пиво — stocks_taps_bar(bar_id=bar1..bar4); меню кухни — stocks_feed_kitchen_yml; '
+        '4. Факты: краны и пиво — stocks_taps_bar(bar_id=' + _BAR_ID_RANGE + '); меню кухни — stocks_feed_kitchen_yml; '
         'гости — analytics_guests_summary (активность, сегменты); хорошие отзывы прошлого месяца — '
         "content_reviews_list(month='" + prev_arg + "', rating='high') как кандидаты (только предложить: "
         'цитата гостя — решение владельца).',

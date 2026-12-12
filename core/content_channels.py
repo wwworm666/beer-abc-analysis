@@ -41,8 +41,8 @@
      bot_identity: {username, token_hash, at},       последний ответ getMe
      updated_at, updated_by, history: [{at, by, text}]}
 
-Бар — ключ core/content_plan.BAR_KEYS (bolshoy, ligovskiy, kremenchugskaya,
-varshavskaya). Время — Москва, 'YYYY-MM-DDTHH:MM' (как в контент-плане).
+Бар — ключ core/content_plan.BAR_KEYS (ключи таблицы баров core/venues_config:
+bolshoy, ligovskiy, ...). Время — Москва, 'YYYY-MM-DDTHH:MM' (как в контент-плане).
 
 Адрес чата (`parse_chat`): '@имя' публичного канала (5–32 знака: латиница, цифры,
 «_», первая — буква; так устроены имена Telegram), ссылка t.me/имя (сводится к

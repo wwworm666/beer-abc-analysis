@@ -31,6 +31,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from core import msk_time
 from core.taplist import full_taplist, product_catalog
 from core.untappd_registry import load_registry, resolve_beer
+from core.venues_config import BAR_IDS
 
 NAMES_PATH = Path(__file__).resolve().parents[1] / 'resources/taplist_post_names.json'
 PHRASES_PATH = Path(__file__).resolve().parents[1] / 'resources/taplist_post_phrases.json'
@@ -39,7 +40,7 @@ PHRASES_PATH = Path(__file__).resolve().parents[1] / 'resources/taplist_post_phr
 # тот на стыке лет прыгает с 52 или 53 на 1, и в первую неделю года повторилась бы фраза.
 PHRASE_EPOCH = date(2026, 1, 5)
 # Бары по порядку сдвига: в одну пятницу у каждого бара свой вариант.
-PHRASE_BARS = ('bar1', 'bar2', 'bar3', 'bar4')
+PHRASE_BARS = BAR_IDS   # бары сети по порядку (core/venues_config)
 # Подстановки внутри фраз (значения даёт вызывающий: core/content_plan.render_live).
 PHRASE_TOKENS = ('{где}', '{бар}', '{дата}')
 PHRASE_INTRO_MAX = 80       # вступление — одна строка над списком
@@ -167,12 +168,12 @@ def _load_phrases(path: str) -> Tuple[Tuple[str, str], ...]:
 def phrase_index(day: date, bar_id: str, total: int) -> int:
     """Номер варианта (с нуля) для поста бара в этот день.
 
-    Неделя (номер недели от PHRASE_EPOCH) плюс сдвиг бара на четверть набора:
-    bar1 — 0, bar2 — total // 4, bar3 — 2 × total // 4, bar4 — 3 × total // 4.
-    Так в одну пятницу у четырёх баров разные фразы (если вариантов не меньше четырёх),
+    Неделя (номер недели от PHRASE_EPOCH) плюс сдвиг бара на долю набора, n — число
+    баров (PHRASE_BARS из таблицы баров): bar1 — 0, bar2 — total // n, bar3 — 2 × total // n…
+    Так в одну пятницу у баров разные фразы (если вариантов не меньше, чем баров),
     в своём баре фраза повторяется через total недель, а в соседнем встречается не
-    раньше чем через total // 4 недель. Пример при 16 вариантах: пятница 9 октября
-    2026 — неделя 39, у bar1 вариант 39 mod 16 = 7, у bar3 — (39 + 8) mod 16 = 15.
+    раньше чем через total // n недель. Пример при 16 вариантах и пяти барах (шаг 16 // 5 = 3):
+    пятница 9 октября 2026 — неделя 39, у bar1 вариант 39 mod 16 = 7, у bar3 — (39 + 6) mod 16 = 13.
     Бар не из PHRASE_BARS — без сдвига."""
     week = (day - PHRASE_EPOCH).days // 7
     position = PHRASE_BARS.index(bar_id) if bar_id in PHRASE_BARS else 0

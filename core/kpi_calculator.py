@@ -39,17 +39,11 @@ import os
 from typing import Dict, List, Optional, Tuple
 
 from core.employee_plans import BAR_NAME_MAPPING, normalize_bar_name
+from core.venues_config import bar_field
 
-# Обратный маппинг: английские ключи → русские названия (для kpi_targets.json)
-REVERSE_BAR_NAME_MAPPING = {v: k for k, v in BAR_NAME_MAPPING.items()}
-
-# Маппинг популярных русских названий для поиска в kpi_targets.json
-RUSSIAN_BAR_NAMES = {
-    'kremenchugskaya': 'Кременчугская',
-    'varshavskaya': 'Варшавская',
-    'bolshoy': 'Большой пр В.О.',
-    'ligovskiy': 'Лиговский',
-}
+# Ключ бара -> имя точки в kpi_targets.json (поле kpi_name таблицы баров
+# core/venues_config.SITE_BARS: у Большого — «Большой пр В.О.», у остальных — имя бара).
+RUSSIAN_BAR_NAMES = bar_field('kpi_name')
 
 KPI_KEYS = ['kpi1', 'kpi2', 'kpi3']
 

@@ -80,16 +80,17 @@ def test_broken_gif_set_rejected(items):
 # --------------------------------------------------------------------------- выбор
 
 def test_gif_rule_example_from_docs():
-    # пятница 9 октября 2026 — неделя 39: (39 × 7 + сдвиг бара × 6) mod 25
+    # пятница 9 октября 2026 — неделя 39: (39 × 7 + позиция бара × (25 // 5)) mod 25, пять баров
     numbers = [tg.gif_for(date(2026, 10, 9), bar)['number'] for bar in tg.GIF_BARS]
-    assert numbers == [24, 5, 11, 17]
-    assert tg.gif_for(date(2026, 10, 9), 'bar2')['title'] == 'Побег из Шоушенка'
+    assert numbers == [24, 4, 9, 14, 19]
+    assert tg.gif_for(date(2026, 10, 9), 'bar2')['title'] == 'Властелин колец'
+    assert tg.gif_for(date(2026, 10, 9), 'bar5')['title'] == 'Зомби по имени Шон — план вечера'
 
 
 def test_gif_rule_distinct_bars_and_full_cycle():
     for offset in range(0, 730):
         day = tg.GIF_EPOCH + timedelta(days=offset)
-        assert len({tg.gif_index(day, bar, 25) for bar in tg.GIF_BARS}) == 4, day
+        assert len({tg.gif_index(day, bar, 25) for bar in tg.GIF_BARS}) == len(tg.GIF_BARS), day
     for bar in tg.GIF_BARS:
         weeks = {tg.gif_index(date(2026, 10, 9) + timedelta(weeks=w), bar, 25) for w in range(25)}
         assert len(weeks) == 25, bar          # в своём баре повтор — через 25 недель

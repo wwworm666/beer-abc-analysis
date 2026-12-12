@@ -6,7 +6,7 @@ https://yandex.ru/maps/org/<id>/prices/. В неё Яндекс встраива
 («relevance»): lastUploadTime — когда Яндекс скачал файл, lastUpdateTime — когда
 опубликовал. Кабинет Яндекс Бизнеса не используется (он только с «ок» владельца).
 
-Раз в 3 часа поток сверки скачивает страницы четырёх баров и хранит, что на
+Раз в 3 часа поток сверки скачивает страницы баров (с номером организации) и хранит, что на
 Картах (yml_maps_status.json). Сравнение с нашим файлом — при каждом открытии
 /yandex, по текущему файлу бара. Правила — docs/yandex-feeds.md, раздел
 «Сверка с Яндекс Картами».
@@ -27,11 +27,12 @@ from core.storage_paths import get_data_path
 # Заголовки браузера и признаки капчи — общие для страниц Карт (отзывы и прайс).
 from core.yandex_maps_reviews import CAPTCHA_MARKERS as _CAPTCHA_MARKERS, HEADERS
 from core.yandex_reviews_sync import BAR_BY_PERMANENT_ID
+from core.venues_config import bar_field
 
 MOSCOW = ZoneInfo('Europe/Moscow')
 MAPS_PRICES_URL = 'https://yandex.ru/maps/org/{org_id}/prices/'
-# Ключ заведения (как в отзывах) -> bar1..bar4 (как в фидах и кранах).
-VENUE_TO_BAR = {'bolshoy': 'bar1', 'ligovskiy': 'bar2', 'kremenchugskaya': 'bar3', 'varshavskaya': 'bar4'}
+# Ключ заведения (как в отзывах) -> bar_id (как в фидах и кранах).
+VENUE_TO_BAR = bar_field('bar_id')   # таблица баров core/venues_config
 # Организация на Картах для фида бара. Соответствие подтверждено владельцем
 # 2026-09-28 для отзывов (core/yandex_reviews_sync.BAR_BY_PERMANENT_ID).
 ORG_BY_BAR = {VENUE_TO_BAR[venue]: org_id for org_id, venue in BAR_BY_PERMANENT_ID.items()

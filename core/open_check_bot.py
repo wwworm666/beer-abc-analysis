@@ -1,4 +1,4 @@
-"""Ежедневная проверка открытых смен в 4 барах KULT.
+"""Ежедневная проверка открытых смен во всех барах сети (таблица core/venues_config.SITE_BARS).
 
 Вызывается из core/open_check_scheduler.py в 14:59 МСК и из админ-эндпоинта
 routes/open_check.py для ручного теста.
@@ -17,7 +17,7 @@ status=OPEN, чей pointOfSaleId маппится в имя бара через
 
 Матрица результата → действие:
 - iiko_error=True         → получатели тревог: «!!! ОШИБКА: iiko недоступен !!!»
-- closed_keys == []       → получатели "всё открыто": «Все 4 бара открыты — HH:MM МСК»
+- closed_keys == []       → получатели "всё открыто": «Все 5 баров открыты — HH:MM МСК» (число — из таблицы)
 - closed_keys != []       → получатели тревог: «!!! ALARM !!!» + «ЗАКРЫТ(Ы) — …»
 
 Тревога и ошибка идут с parse_mode=HTML (<b>жирный заголовок</b>), динамический
@@ -33,7 +33,7 @@ from typing import Callable, List, Optional
 
 from core.iiko_api import IikoAPI
 from core.employee_plans import BAR_NAME_MAPPING, normalize_bar_name
-from core.venues_config import PHYSICAL_VENUES
+from core.venues_config import PHYSICAL_VENUES, SITE_BARS, bar_field
 from core.storage_paths import get_data_path
 from core.json_store import atomic_write_json
 
@@ -44,13 +44,9 @@ from core.json_store import atomic_write_json
 
 MOSCOW_TZ = timezone(timedelta(hours=3))
 
-# Короткие имена баров для сообщений.
-BAR_SHORT_NAMES = {
-    'bolshoy': 'ВО',
-    'ligovskiy': 'Лиг',
-    'kremenchugskaya': 'Крем',
-    'varshavskaya': 'Варш',
-}
+# Короткие имена баров для сообщений — как у персонала (short_staff таблицы баров
+# core/venues_config.SITE_BARS): ВО, Лиг, Крем, Варш.
+BAR_SHORT_NAMES = bar_field('short_staff')
 
 log = logging.getLogger("open-check")
 
@@ -87,12 +83,19 @@ _POS_MAP_FILE = 'open_check_pos_map.json'
 # learned-кэша ПЕРЕКРЫВАЕТ эти значения — при смене pos_id бар переучится с
 # первой же полной выдачи, а устаревшая seed-запись просто перестанет совпадать
 # с реальными сменами и ни на что не повлияет.
-_SEED_POS_MAP = {
-    '1bad0cb6-d514-4133-8254-1c19c0ebc32a': 'bolshoy',
-    '842eb54e-9903-48b1-ba58-56a6235a494a': 'ligovskiy',
-    '9ad18ed4-e837-4d3f-90ba-1bcbd2749320': 'kremenchugskaya',
-    'f4099015-5072-4652-a10c-e5638ca1dd53': 'varshavskaya',
-}
+# Сами id — поле pos_ids таблицы баров (core/venues_config.SITE_BARS); у нового бара его
+# может не быть — тогда бот выучит id с первой полной выдачи /corporation/groups.
+_SEED_POS_MAP = {pos_id: b['key'] for b in SITE_BARS for pos_id in b['pos_ids']}
+
+
+def _bars_word(n: int) -> str:
+    """«бар» в нужном падеже после числа: 1 бар, 2–4 бара, 5–20 баров, 21 бар…"""
+    n10, n100 = n % 10, n % 100
+    if n10 == 1 and n100 != 11:
+        return 'бар'
+    if 2 <= n10 <= 4 and not 12 <= n100 <= 14:
+        return 'бара'
+    return 'баров'
 
 
 def _load_pos_map() -> dict:
@@ -122,7 +125,7 @@ def check_bars_state(
     check_dt: datetime,
     api_factory: Callable[[], IikoAPI] = IikoAPI,
 ) -> dict:
-    """Опросить iiko и сказать, какие из 4 баров открыты на момент check_dt.
+    """Опросить iiko и сказать, какие бары сети открыты на момент check_dt.
 
     Args:
         check_dt: момент проверки (naive МСК).
@@ -132,9 +135,9 @@ def check_bars_state(
         {
             'iiko_error': bool,
             'error_msg': str | None,
-            'open_keys': set[str],     # подмножество PHYSICAL_VENUES (4 бара)
+            'open_keys': set[str],     # подмножество PHYSICAL_VENUES
             'closed_keys': list[str],  # PHYSICAL_VENUES минус open_keys, в порядке PHYSICAL_VENUES
-            'other_open': list[str],   # открытые точки вне 4 баров (например planernaya)
+            'other_open': list[str],   # открытые точки вне баров сети (например planernaya)
             'unknown_pos': list[str],  # имена POS из iiko, которые не маппятся вообще
             'check_dt': datetime,
         }
@@ -242,7 +245,8 @@ def _short(key: str) -> str:
 def format_positive_message(state: dict, check_dt: datetime) -> str:
     """Все бары открыты — спокойный тон, построчно: <код> — <время открытия>."""
     times = state.get('open_times', {})
-    lines = [f"Все 4 бара открыты — {_fmt_time(check_dt)} МСК"]
+    n = len(PHYSICAL_VENUES)
+    lines = [f"Все {n} {_bars_word(n)} открыты — {_fmt_time(check_dt)} МСК"]
     for k in PHYSICAL_VENUES:
         lines.append(f"{_short(k)} — {times.get(k, '—')}")
     return "\n".join(lines)
@@ -500,7 +504,7 @@ def run_check(check_dt: Optional[datetime] = None, note: Optional[str] = None,
 
     state = check_bars_state(check_dt)
     if state.get('other_open'):
-        log.info("открыты точки вне 4 баров: %s", state['other_open'])
+        log.info("открыты точки вне баров сети: %s", state['other_open'])
     if state['unknown_pos']:
         log.info("unknown_pos в iiko (не маппятся): %s", state['unknown_pos'])
 

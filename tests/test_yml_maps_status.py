@@ -137,7 +137,12 @@ def test_routes_show_state_and_check_button(tmp_path, monkeypatch):
     assert client.post('/api/yml/maps/check', data='x').status_code == 415
     assert client.post('/api/yml/maps/check', json={'bar_id': 'bar9'}).status_code == 404
     checked = client.post('/api/yml/maps/check', json={})
-    assert checked.status_code == 200 and set(checked.get_json()['bars']) == {'bar1', 'bar2', 'bar3', 'bar4'}
+    assert checked.status_code == 200 and list(checked.get_json()['bars']) == list(feeds.FEED_ORDER)
+    # бар без карточки на Картах (yandex_org_id пуст, 2026-12 «Марата») не проверяется,
+    # страница прячет блок Карт: state no_card
+    for bar_id in [b for b in feeds.FEED_ORDER if b not in maps.ORG_BY_BAR]:
+        assert checked.get_json()['bars'][bar_id] == {'error': None, 'attempt_at': None}
+        assert client.get('/api/yml/feeds/' + bar_id).get_json()['maps'] == {'state': 'no_card'}
     detail = client.get('/api/yml/feeds/bar1').get_json()['maps']
     assert detail['state'] == 'review'
     assert 'Картофель фри' not in detail['diff']['missing']
