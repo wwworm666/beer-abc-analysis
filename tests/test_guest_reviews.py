@@ -302,7 +302,8 @@ def test_filters_and_metrics_scope():
     assert all_payload['from'] is None and all_payload['to'] is None and all_payload['all'] is True
     assert base['now'] == '2026-09-26T15:00'
     assert base['sources'] == [{'key': 'yandex', 'name': 'Яндекс Карты'}, {'key': 'bot', 'name': 'Бот'}]
-    assert [b['short'] for b in base['bars']] == ['ВО', 'Лиг', 'Крем', 'Вар']
+    assert [b['short'] for b in base['bars']][:4] == ['ВО', 'Лиг', 'Крем', 'Вар']
+    assert [b['key'] for b in base['bars']] == [b['key'] for b in BARS]      # все бары таблицы
     assert base['formulas'] == FORMULAS
     # неверные параметры
     for bad in ({'rating': 'good'}, {'status': 'done'}, {'source': 'vk'}, {'bar': 'x'},

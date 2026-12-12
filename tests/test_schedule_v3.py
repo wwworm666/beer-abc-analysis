@@ -11,6 +11,7 @@ import sqlite3
 import pytest
 
 from core.shifts_manager import ShiftsManager
+from core.venues_config import SITE_BARS
 from core.schedule_plans import (
     build_month_plans,
     compute_month_summary,
@@ -70,18 +71,23 @@ def test_fresh_db_creates_v3_schema(tmp_path):
     mgr = ShiftsManager(db_path=str(tmp_path / 'shifts.db'))
 
     locations = mgr.get_locations()
-    assert len(locations) == 4
+    assert len(locations) == len(SITE_BARS)          # точка на каждый бар таблицы баров
     # venue_key проставлен всем сидовым точкам
     keys = {loc['name']: loc['venue_key'] for loc in locations}
     assert keys['Варшавская'] == 'varshavskaya'
     assert keys['Большой пр. В.О'] == 'bolshoy'
     assert keys['Кременчугская'] == 'kremenchugskaya'
     assert keys['Лиговский'] == 'ligovskiy'
+    assert keys['Марата'] == 'marata'                # добавлена _ensure_bar_locations
 
-    # Канонические сокращения владельца: Варш, Крем, ВО, Лиг
+    # Исторический порядок id: Варш = 1, ВО = 2, Крем = 3, Лиг = 4, новые бары — дальше
+    assert [loc['venue_key'] for loc in sorted(locations, key=lambda loc: loc['id'])][:4] == [
+        'varshavskaya', 'bolshoy', 'kremenchugskaya', 'ligovskiy']
+
+    # Канонические сокращения владельца: Варш, Крем, ВО, Лиг; у нового бара — short_staff
     shorts = {loc['name']: loc['short_name'] for loc in locations}
     assert shorts == {'Варшавская': 'Варш', 'Большой пр. В.О': 'ВО',
-                      'Кременчугская': 'Крем', 'Лиговский': 'Лиг'}
+                      'Кременчугская': 'Крем', 'Лиговский': 'Лиг', 'Марата': 'Марата'}
 
     conn = sqlite3.connect(mgr.db_path)
     assert conn.execute("PRAGMA user_version").fetchone()[0] == ShiftsManager.SCHEMA_VERSION

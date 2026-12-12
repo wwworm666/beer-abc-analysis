@@ -60,6 +60,7 @@ os.environ['SESSION_COOKIE_SECURE'] = '0'
 from flask import Flask  # noqa: E402
 import core.content_media as cm  # noqa: E402
 import core.content_plan as cp  # noqa: E402
+from core.venues_config import PHYSICAL_VENUES  # noqa: E402
 import routes.content_plan as rcp  # noqa: E402
 from routes.content_plan import content_plan_bp  # noqa: E402
 
@@ -1172,7 +1173,7 @@ def test_taplist_gif_in_preview():
     from core import taplist_gifs as tg
     r = _render('varshavskaya', template=cp.TAPLIST_TEMPLATE, pub_date='2026-10-09', channel='telegram')
     expected = dict(tg.gif_for(date(2026, 10, 9), 'bar4'), separate=False)
-    assert r['gif'] == expected and expected['number'] == 17
+    assert r['gif'] == expected and expected['number'] == 14      # пять баров: (273 + 3 × 5) mod 25 = 13
     assert _render('varshavskaya', template=cp.TAPLIST_TEMPLATE, pub_date='2026-10-09')['gif'] == expected  # без площадки
     # текст длиннее подписи 1024 — гифка отдельным сообщением перед ним
     long = _render('varshavskaya', template='x' * 1100 + '\n{таплист}', channel='telegram')
@@ -1189,7 +1190,7 @@ def test_taplist_gif_choice_in_render():
     from core import taplist_gifs as tg
     gifs = tg.load_gifs()
     auto = _render('varshavskaya', template=cp.TAPLIST_TEMPLATE, pub_date='2026-10-09', channel='telegram')
-    assert auto['gif_choice'] == 'auto' and auto['gif']['number'] == 17
+    assert auto['gif_choice'] == 'auto' and auto['gif']['number'] == 14
     manual = _render('varshavskaya', template=cp.TAPLIST_TEMPLATE, pub_date='2026-10-09', channel='telegram',
                      gif_choice=gifs[0]['page'])
     assert manual['gif_choice'] == 'manual' and manual['gif']['number'] == 1
@@ -1199,7 +1200,7 @@ def test_taplist_gif_choice_in_render():
     # гифки, которой больше нет в наборе, — автоматическая
     gone = _render('varshavskaya', template=cp.TAPLIST_TEMPLATE, pub_date='2026-10-09', channel='telegram',
                    gif_choice='https://tenor.com/view/old-gif-1')
-    assert gone['gif_choice'] == 'auto' and gone['gif']['number'] == 17
+    assert gone['gif_choice'] == 'auto' and gone['gif']['number'] == 14
     # не к месту — ни гифки, ни выбора
     assert _render('varshavskaya', channel='instagram', gif_choice=gifs[0]['page'])['gif_choice'] is None
 
@@ -1809,7 +1810,7 @@ def test_month_scope_and_payload():
         assert oct_['stats'] == {'materials': 2, 'placements': 2, 'by_state': {'ready': 2}}
         default = c.get('/api/content-plan').get_json()
         assert (default['month'], default['now'], default['today']) == (MONTH, NOW_STR, '2026-10-07')
-        assert [b_['key'] for b_ in default['bars']] == ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']
+        assert [b_['key'] for b_ in default['bars']] == list(PHYSICAL_VENUES)      # порядок сети
         assert default['bars'][0] == {'key': 'bolshoy', 'name': 'Большой пр. В.О', 'short': 'ВО',
                                       'where': 'на Васильевском'}
         channels = {ch['key']: ch for ch in default['channels']}

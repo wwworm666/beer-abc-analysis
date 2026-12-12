@@ -30,7 +30,7 @@
     // Ключи баров. Источник — таблица баров сайта (core/venues_config.SITE_BARS): nav.html
     // передаёт её в configure({bars}); этот список — запасной для страниц без nav.html и
     // Node-тестов, его сверяет с таблицей tests/test_bar_table.py.
-    var BARS = ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya'];
+    var BARS = ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya', 'marata'];
     var ISO = /^\d{4}-\d{2}-\d{2}$/;
     var cfg = {
         user: null,

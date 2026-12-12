@@ -288,8 +288,6 @@ def _bars_reference(args: Dict[str, Any], principal: Principal) -> Dict[str, Any
     reviews = _module('core.guest_reviews')
     plans = _module('core.employee_plans')
 
-    bar_names = dict(getattr(taplist, 'BAR_NAMES', {}) or {})           # bar1 -> имя iiko
-    bar_by_iiko = {name: bid for bid, name in bar_names.items()}
     taps_config = dict(getattr(getattr(taps_manager, 'TapsManager', None), 'BARS_CONFIG', {}) or {})
     stock_ids = dict(getattr(stocks, '_BAR_ID_MAP', {}) or {})           # имя iiko -> bar1 / None (Общая)
     store_ids = dict(getattr(stocks, '_STORE_ID_MAP', {}) or {})         # bar1 -> GUID склада iiko
@@ -308,30 +306,36 @@ def _bars_reference(args: Dict[str, Any], principal: Principal) -> Dict[str, Any
                 locations.append({k: row.get(k) for k in ('id', 'name', 'short_name', 'venue_key') if k in row})
     except Exception as exc:  # noqa: BLE001
         locations_note = f'точки графика не прочитаны: {type(exc).__name__}: {exc}'
+    loc_by_key = {row.get('venue_key'): row for row in locations if row.get('venue_key')}
     loc_by_name = {row.get('name'): row for row in locations}
 
     table = []
     for key in vc.PHYSICAL_VENUES:
         venue = vc.VENUES[key]
+        row = vc.site_bar(key) or {}
         iiko = vc.KEY_TO_IIKO_NAME.get(key)
-        bid = bar_by_iiko.get(iiko)
-        loc = loc_by_name.get(iiko) or {}
+        # Имя бара на сайте и имя склада iiko могут различаться («Марата» / «Паб Культура
+        # Марата»): bar_id берём из таблицы, точку графика — по ключу (запасной путь — имя).
+        name = venue.get('name')
+        bid = row.get('bar_id')
+        loc = loc_by_key.get(key) or loc_by_name.get(name) or {}
         table.append({
             'venue_key': key,
             'iiko_name': iiko,
             'full_name': venue.get('full_name'),
             'address': venue.get('address'),
-            'opened': (vc.site_bar(key) or {}).get('opened'),
-            'cash_name': (vc.site_bar(key) or {}).get('cash_name'),
+            'opened': row.get('opened'),
+            'cash_name': row.get('cash_name'),
             'taps': venue.get('taps'),
             'bar_id': bid,
+            'taplist_name': dict(getattr(taplist, 'BAR_NAMES', {}) or {}).get(bid),
             'taps_in_monitor': (taps_config.get(bid) or {}).get('taps') if bid else None,
             'stocks_bar_param': iiko if iiko in stock_ids else None,
             'store_id': store_ids.get(bid) if bid else None,
             'kpp': kpps.get(bid) if bid else None,
             'schedule_location_id': loc.get('id'),
             'schedule_short_name': loc.get('short_name'),
-            'schedule_venue_key': location_keys.get(iiko),
+            'schedule_venue_key': loc.get('venue_key') or location_keys.get(name),
             'open_check_short': oc_short.get(key),
             'content_plan_short': (cp_bars.get(key) or {}).get('short'),
             'reviews_short': rv_short.get(key),

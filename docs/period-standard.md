@@ -359,7 +359,7 @@
    элемента подключает сама полоса.
 3. Страница берёт бар и период из `window.KStrip.get()` и слушает `KStrip.onChange(fn)`; запросы —
    `date_from` и `date_to`, сервер разбирает их `periods.parse_period`. Имя бара для iiko и номер
-   bar1…bar4 — `KStrip.barInfo(ключ)` (`iiko_name`, `bar_id`); выбрать период из кода страницы —
+   bar1… — `KStrip.barInfo(ключ)` (`iiko_name`, `bar_id`); выбрать период из кода страницы —
    `KStrip.setPeriod(период)`.
 4. Тяжёлая страница (живой iiko, секунды и дольше) считает сразу при открытии и при смене выбора
    (ответ Р5) через `KStripRunner` (`static/js/shared/strip_runner.js`): `runner.now()` при открытии,

@@ -35,10 +35,11 @@
   const COLOR_TOKEN = {
     accent: 'ev', base: 'base', greige: 'greige', other: 'other',
     part_light: 'chk-ev', part_dark: 'chk-rest',
-    bolshoy: 'vo', ligovskiy: 'lig', kremenchugskaya: 'krem', varshavskaya: 'var',
+    bolshoy: 'vo', ligovskiy: 'lig', kremenchugskaya: 'krem', varshavskaya: 'var', marata: 'mar',
   };
   const TWO_PARTS = ['part_light', 'part_dark'];
-  const CYCLE = ['accent', 'varshavskaya', 'ligovskiy', 'kremenchugskaya', 'bolshoy', 'greige', 'part_dark', 'other'];
+  const CYCLE = ['accent', 'varshavskaya', 'ligovskiy', 'kremenchugskaya', 'bolshoy', 'marata', 'greige', 'part_dark',
+    'other'];
   const TOKENS = ['ink', 'ink-2', 'muted', 'grid', 'hover', 'card', 'track', 'up', 'down', 'tip', 'tip-line',
     'tip-shadow'].concat(...Object.values(COLOR_TOKEN).map(t => [t, t + '-ink']));
   const MONTHS = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];

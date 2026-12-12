@@ -406,9 +406,13 @@
         }
         .kpi-split-label strong { color: var(--accent); }
 
+        /* Колонка подписей и по колонке на бар. Число баров ставит renderTargetsGrid в --tg-bars
+           (баров столько, сколько в таблице баров; с «Марата» — пять). Узкое окно не сжимает
+           поля ввода, а прокручивает сетку вбок. */
+        #targets-grid-container { overflow-x: auto; }
         .targets-grid {
             display: grid;
-            grid-template-columns: 140px repeat(4, 1fr);
+            grid-template-columns: 140px repeat(var(--tg-bars, 5), minmax(110px, 1fr));
             gap: 8px;
             align-items: center;
         }
@@ -443,7 +447,7 @@
             .emp-details { padding: 12px 16px 16px; }
             .summary-row { grid-template-columns: repeat(2, 1fr); }
             .kpi-config-grid { grid-template-columns: 1fr; }
-            .targets-grid { grid-template-columns: 90px repeat(4, 1fr); gap: 6px; }
+            .targets-grid { grid-template-columns: 90px repeat(var(--tg-bars, 5), minmax(124px, 1fr)); gap: 6px; }
             .tg-input { padding: 6px 2px; }
             .tg-input-group { gap: 4px; }
             .defaults-row { grid-template-columns: 1fr; }
@@ -640,7 +644,8 @@
             : [{ key: 'bolshoy', kpi_name: 'Большой пр В.О.', short_staff: 'ВО' },
                { key: 'ligovskiy', kpi_name: 'Лиговский', short_staff: 'Лиг' },
                { key: 'kremenchugskaya', kpi_name: 'Кременчугская', short_staff: 'Крем' },
-               { key: 'varshavskaya', kpi_name: 'Варшавская', short_staff: 'Варш' }];
+               { key: 'varshavskaya', kpi_name: 'Варшавская', short_staff: 'Варш' },
+               { key: 'marata', kpi_name: 'Марата', short_staff: 'Марата' }];
         const LOCATIONS = KPI_BARS.map(b => b.kpi_name);
         const LOC_SHORT = Object.fromEntries(KPI_BARS.map(b => [b.kpi_name, b.short_staff]));
         const DEFAULT_KPI_KEYS = ['kpi1', 'kpi2', 'kpi3'];
@@ -2133,7 +2138,8 @@
         function renderTargetsGrid(monthData) {
             const kpiConfig = monthData.kpi_config || {};
             const norm = currentNorm();
-            let html = '<div class="targets-grid">';
+            // Колонок столько, сколько баров (CSS берёт число из --tg-bars).
+            let html = `<div class="targets-grid" style="--tg-bars:${LOCATIONS.length}">`;
 
             html += '<div class="tg-cell tg-header"></div>';
             LOCATIONS.forEach(loc => {

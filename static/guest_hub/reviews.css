@@ -13,8 +13,14 @@
 
 /* ==================== Показатели ==================== */
 
-/* Пять плиток в ряд: вся сеть и четыре бара. */
-.gh-rv-tiles { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+/* Плитки в один ряд: «Все бары» и по плитке на бар, сколько бы баров ни было в таблице баров
+   (с «Марата» — шесть плиток). Колонки заводит сама сетка: каждая плитка — новая колонка равной
+   ширины, число в CSS не зашито. */
+.gh-rv-tiles {
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+}
 .gh-rv-tile > span { display: block; }
 .gh-rv-tile .gh-tile-cap {
     white-space: nowrap;
@@ -267,11 +273,10 @@
 
 /* ==================== Средняя ширина ==================== */
 
-/* Пять плиток в ряд перестают помещаться: «Вся сеть» — строкой сверху,
-   бары — по четыре. */
+/* Все плитки в один ряд перестают помещаться: по три в ряд («Все бары» и пять баров —
+   два полных ряда). */
 @media (max-width: 1100px) {
-    .gh-rv-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-    .gh-rv-tiles > :first-child { grid-column: 1 / -1; }
+    .gh-rv-tiles { grid-auto-flow: row; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
 /* ==================== Телефон (<=768px) ==================== */

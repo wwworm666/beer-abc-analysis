@@ -8,7 +8,7 @@
  *     год), без выбора — последний закрытый месяц (в январе — декабрь прошлого года).
  *   - Месяц ТОП-10 — показанный месяц, если он закрыт; иначе последний закрытый месяц того же
  *     года с подписью (у года — его декабрь или последний закрытый месяц).
- *   - Бар: ЛИНЕЙНЫЕ графики (одна метрика) при «Все бары» накладывают четыре бара (линия на
+ *   - Бар: ЛИНЕЙНЫЕ графики (одна метрика) при «Все бары» накладывают все бары сети (линия на
  *     бар, цвет = цвет бара), при выбранном баре — только его линию (ответ владельца Р9);
  *     графики С РАЗБИВКОЙ по категориям, СТОЛБЧАТЫЕ и ТОП-10 — по выбранному бару или всей
  *     сети ('all' при «Все бары»).
@@ -34,12 +34,14 @@ const BAR_COLORS = {
     ligovskiy: '#7BD957',        // зелёный
     kremenchugskaya: '#D9B857',  // жёлтый
     varshavskaya: '#57B8D9',     // синий
+    marata: '#7957D9',           // фиолетовый
 };
 const NO_COLOR = '#9CA3AF';
-// Бары — таблица баров сайта (core/bars.js): ключ -> подпись + цвет. Подписи — короткие
-// имена (в полосе — KStrip.barInfo(ключ).short).
-const BARS = [{ key: 'all', label: 'Все бары', color: BAR_COLORS.all }].concat(
-    siteBars().map((b) => ({ key: b.key, label: b.short, color: BAR_COLORS[b.key] || NO_COLOR })));
+// Бары — таблица баров сайта (core/bars.js): ключ -> подпись + цвет + дата открытия.
+// Подписи — короткие имена (в полосе — KStrip.barInfo(ключ).short).
+const BARS = [{ key: 'all', label: 'Все бары', color: BAR_COLORS.all, opened: null }].concat(
+    siteBars().map((b) => ({ key: b.key, label: b.short, color: BAR_COLORS[b.key] || NO_COLOR,
+                             opened: b.opened || null })));
 
 // Бары для ЛИНЕЙНЫХ графиков (наложение): без всей сети — её сумма кратно выше
 // выручки/чеков отдельных баров и сплющивает их линии у нижней границы, ничего не
@@ -75,6 +77,21 @@ function lastClosedMonth() {
  * Показанный месяц недели или своего периода — месяц его середины (у недели — четверга),
  * у длинного — последний (ответ Р3, как KPeriod.monthOf).
  */
+/**
+ * Линия бара начинается с месяца открытия: месяцы года до него -> null (точки нет), а не 0.
+ * opened — 'ГГГГ-ММ-ДД' из таблицы баров (core/venues_config.SITE_BARS), у старых баров пусто.
+ * Ноль рисовал бы выручку, которой не могло быть, и тянул вниз ось «уровневых» графиков
+ * (средний чек, наценка — не от нуля). Пример: «Марата», opened 2026-12-11: в 2026 году
+ * январь..ноябрь — null, декабрь — как пришло; в 2025 году — все null; в 2027 — все как есть.
+ */
+export function sinceOpening(values, opened, year) {
+    const m = /^(\d{4})-(\d{2})/.exec(opened || '');
+    if (!m) return values;
+    const openYear = Number(m[1]);
+    const openMonth = Number(m[2]);
+    return (values || []).map((v, i) => (year < openYear || (year === openYear && i + 1 < openMonth) ? null : v));
+}
+
 export function monthlyScope(period, closed) {
     let year, month;
     if (period && period.granularity === 'year') {
@@ -247,7 +264,7 @@ class MonthlyReportModule {
         return info ? info.name : this._label(BARS.find((b) => b.key === this.venue) || BARS[0]);
     }
 
-    // Линии наложения: при «Все бары» — четыре бара, при выбранном баре — только он (Р9).
+    // Линии наложения: при «Все бары» — все бары сети, при выбранном баре — только он (Р9).
     _lineBars() {
         return this.venue === 'all' ? LINE_BARS : LINE_BARS.filter((b) => b.key === this.venue);
     }
@@ -261,7 +278,7 @@ class MonthlyReportModule {
 
     // ----------------------------- Контролы ----------------------------- //
 
-    // Легенда (цвет -> бар) линий наложения: четыре бара при «Все бары», иначе выбранный.
+    // Легенда (цвет -> бар) линий наложения: все бары сети при «Все бары», иначе выбранный.
     _buildBarLegend() {
         const container = document.getElementById('mr-bar-buttons');
         if (!container) return;
@@ -634,7 +651,7 @@ class MonthlyReportModule {
             const raw = source === 'loyalty' ? this._loyaltySeries(b.key, key) : this._coreSeries(b.key, key);
             return {
                 label: this._label(b),
-                data: this._clip(raw),
+                data: this._clip(sinceOpening(raw, b.opened, this.year)),
                 borderColor: b.color,
                 backgroundColor: hexToRgba(b.color, 0.06),
                 fill: false,

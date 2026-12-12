@@ -183,14 +183,17 @@ class DailyPlansViewer {
     createDayRow(day, editable, maxPlan) {
         const tr = document.createElement('tr');
         if (day.weekday === 4 || day.weekday === 5) tr.classList.add('weekend-day');
-        if (day.is_override) tr.classList.add('override-day');
+        // Новый бар: дни до открытия весят 0 и не правятся (сервер: before_opening).
+        const beforeOpening = Boolean(day.before_opening);
+        if (day.is_override && !beforeOpening) tr.classList.add('override-day');
 
         const weightText = day.weight == null ? '—' : String(day.weight);
-        const weightCls = day.is_override ? 'daily-weight is-override' : 'daily-weight';
-        const tag = day.is_override ? '<span class="daily-tag">особый</span>' : '';
+        const weightCls = day.is_override && !beforeOpening ? 'daily-weight is-override' : 'daily-weight';
+        const tag = beforeOpening ? '<span class="daily-tag">до открытия</span>'
+            : (day.is_override ? '<span class="daily-tag">особый</span>' : '');
 
         let actionHtml = '<span class="daily-muted">—</span>';
-        if (editable) {
+        if (editable && !beforeOpening) {
             actionHtml = `<button class="btn btn-secondary btn-day" data-edit-date="${day.date}">Изменить</button>`;
             if (day.is_override) {
                 actionHtml += `<button class="btn btn-secondary btn-day" data-reset-date="${day.date}">Сброс</button>`;

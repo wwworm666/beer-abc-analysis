@@ -4,7 +4,7 @@
 схема, что у core/guest_store). Часы подменяются (детерминированно).
 Что проверяется:
 - канон телефона совпадает с guest_id витрины (normalize_guest_id), в том числе лишняя 7;
-- выбор баров: проверка, порядок, «все четыре = все бары», маска кнопок, переключение;
+- выбор баров: проверка, порядок, «отмечены все = все бары», маска кнопок, переключение;
 - согласие: запись версии и времени, повторное «Согласен» его не переписывает, после
   отписки — новое согласие;
 - отписка стирает телефон и связку с гостем; блокировка и разблокировка;
@@ -89,19 +89,22 @@ def test_phone_canon_matches_guest_base():
 def test_bars_normalize_mask_toggle():
     assert gs.normalize_bars(None) == [] and gs.normalize_bars([]) == []
     assert gs.normalize_bars(['varshavskaya', 'bolshoy', 'bolshoy']) == ['bolshoy', 'varshavskaya']
-    assert gs.normalize_bars(list(gs.BAR_KEYS)) == []                 # все четыре = все бары
+    assert gs.normalize_bars(list(gs.BAR_KEYS)) == []                 # отмечены все = все бары
     with pytest.raises(ValueError):
         gs.normalize_bars(['nope'])
     with pytest.raises(ValueError):
         gs.normalize_bars('bolshoy')
     assert gs.bars_to_mask([]) == 0 and gs.bars_to_mask(['ligovskiy', 'varshavskaya']) == 0b1010
-    assert gs.mask_to_bars(0b1010) == ['ligovskiy', 'varshavskaya'] and gs.mask_to_bars(15) == []
-    for bad in (-1, 16, 'x', '1e1', True):
+    every = (1 << len(gs.BAR_KEYS)) - 1                                  # все биты — все бары
+    assert gs.mask_to_bars(0b1010) == ['ligovskiy', 'varshavskaya'] and gs.mask_to_bars(every) == []
+    # новый бар встаёт в конец сети: маски старых кнопок (биты 0..3) значат те же бары
+    assert gs.mask_to_bars(0b1111) == ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']
+    for bad in (-1, every + 1, 'x', '1e1', True):
         with pytest.raises(ValueError):
             gs.mask_to_bars(bad)
     assert gs.toggle_bar([], 'ligovskiy') == ['ligovskiy']
     assert gs.toggle_bar(['ligovskiy'], 'ligovskiy') == []           # снят последний -> все бары
-    assert gs.toggle_bar(['bolshoy', 'ligovskiy', 'kremenchugskaya'], 'varshavskaya') == []
+    assert gs.toggle_bar(list(gs.BAR_KEYS[:-1]), gs.BAR_KEYS[-1]) == []  # отмечен последний -> все
     assert gs.bars_label([]) == 'все бары' and gs.bars_label(['varshavskaya', 'bolshoy']) == 'Большой пр. В.О, Варшавская'
     assert gs.wants_bar([], 'bolshoy') and gs.wants_bar(['bolshoy'], 'bolshoy') and not gs.wants_bar(['bolshoy'], 'ligovskiy')
 
@@ -326,7 +329,9 @@ def test_stats(tmp_path, clock):
     s = _population(tmp_path, clock)
     st = s.stats()
     assert st == {'total': 11, 'subscribed': 9, 'with_phone': 8, 'linked': 7, 'all_bars': 4,
-                  'by_bar': {'bolshoy': 7, 'ligovskiy': 6, 'kremenchugskaya': 4, 'varshavskaya': 5},
+                  # бары после первых четырёх (новые, «Марата») получают только те, кто выбрал «Все бары»
+                  'by_bar': {'bolshoy': 7, 'ligovskiy': 6, 'kremenchugskaya': 4, 'varshavskaya': 5,
+                             **{k: 4 for k in gs.BAR_KEYS[4:]}},
                   'unsubscribed': 1, 'blocked': 1, 'consent_version': gs.CONSENT_VERSION}
     assert st['by_bar']['bolshoy'] == s.audience_size('bot_bar', 'bolshoy')
     assert set(gs.STATS_RULES) == set(st) - {'consent_version'}

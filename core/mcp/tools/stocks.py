@@ -73,7 +73,7 @@ stocks_beers_draft, stocks_menu_items — q и limit (total, matched). Флаг�
 from typing import Dict, List, Tuple
 
 from core.mcp.spec import PromptArg, PromptSpec, ToolSpec
-from core.venues_config import PHYSICAL_VENUES, SITE_BARS
+from core.venues_config import PHYSICAL_VENUES, SITE_BARS, bar_key, site_bar
 
 DOMAIN = 'stocks'
 ALSO_CONTENT = ('content',)     # контент-агенту нужны таплист, меню кухни и фиды (контракт, раздел 3)
@@ -1488,8 +1488,9 @@ def _arg(args, key) -> str:
 def _bar_scope(raw: str) -> Tuple[str, str]:
     """(для текста задачи, строка про идентификаторы) по аргументу bar.
 
-    Принимает bar_id (bar1, bar2, ...) или русское имя бара; неизвестное значение
-    передаётся как есть с просьбой сверить по common_bars_reference; пусто — все бары.
+    Принимает bar_id (bar1, bar2, ...) или любое написание бара (имя iiko, имя на сайте,
+    «Культура Марата» — core/venues_config.bar_key); неизвестное значение передаётся как
+    есть с просьбой сверить по common_bars_reference; пусто — все бары.
     """
     if not raw:
         return ('по всем барам',
@@ -1500,11 +1501,12 @@ def _bar_scope(raw: str) -> Tuple[str, str]:
         return ('по бару «{0}»'.format(name),
                 'Бар: {0} = «{1}» (русское имя — для остатков и заказов, {0} — для кранов, сроков и '
                 'фидов).'.format(key, name))
-    for name, bar_id in BAR_NAME_TO_ID.items():
-        if raw.lower() == name.lower():
-            return ('по бару «{0}»'.format(name),
-                    'Бар: {0} = «{1}» (русское имя — для остатков и заказов, {0} — для кранов, сроков '
-                    'и фидов).'.format(bar_id, name))
+    row = site_bar(bar_key(raw))
+    if row:
+        bar_id, name = row['bar_id'], row['iiko_name']
+        return ('по бару «{0}»'.format(name),
+                'Бар: {0} = «{1}» (русское имя — для остатков и заказов, {0} — для кранов, сроков '
+                'и фидов).'.format(bar_id, name))
     return ('по бару «{0}»'.format(raw),
             'Бар «{0}» не из списка: сверь его по common_bars_reference; если не найдёшь — спроси '
             'владельца.'.format(raw))

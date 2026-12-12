@@ -396,11 +396,14 @@ class PlansViewer {
                 ? ' — сумма баров (считается автоматически)'
                 : ' (выбирается селектором «Бар» вверху)');
             if (this.isYearView) {
-                // «Общее» за год складывает 12 месяцев x 4 бара, поэтому _months_used
-                // делим на число баров — иначе подпись показала бы «48 месяцев».
+                // «Общее» за год складывает планы баров по месяцам: _months_used считает
+                // пары бар × месяц, поэтому подпись берёт _months_covered — сколько календарных
+                // месяцев покрыто хотя бы одним планом (бар, открытый среди года, счёт не сбивает).
+                // Старый ответ без _months_covered: у одного бара это _months_used, у «Общее» — без числа.
                 const isAgg = ['all', 'total', ''].includes(state.currentVenue);
-                const used = this.currentPlan?._months_used;
-                const months = used ? Math.round(used / (isAgg ? 4 : 1)) : 0;
+                const plan = this.currentPlan || {};
+                const months = plan._months_covered != null ? plan._months_covered
+                    : (isAgg ? 0 : (plan._months_used || 0));
                 parts.push(months
                     // Месяцы без заведённого плана в сумму не попадают — говорим прямо,
                     // иначе неполный год выглядит как заниженный годовой план.

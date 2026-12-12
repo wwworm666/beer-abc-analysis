@@ -14,9 +14,10 @@
     // Цвет точки по venue_key; запасной — по порядку колонки.
     var BAR_COLORS = {
         varshavskaya: '#6f93a6', bolshoy: '#c08f9b',
-        kremenchugskaya: '#c3a55f', ligovskiy: '#7d9b6b'
+        kremenchugskaya: '#c3a55f', ligovskiy: '#7d9b6b',
+        marata: '#76599a'
     };
-    var FALLBACK = ['#6f93a6', '#c08f9b', '#c3a55f', '#7d9b6b'];
+    var FALLBACK = ['#6f93a6', '#c08f9b', '#c3a55f', '#7d9b6b', '#76599a'];
     var ACCENT = '#c0673a', AMBER = '#c98a32', RED = '#c0492f';
     var NORM_SHIFTS = 15, NORM_HOURS = 113; // месячная норма: смен / часов
     // Норма — фоллбэк. Актуальные значения приходят с бэка

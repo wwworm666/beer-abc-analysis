@@ -7,7 +7,7 @@
 - авто-оповещения (см. core/open_check_bot.py) шлются на чаты из env и на тех,
   кто сам подписался кнопкой в боте (core/open_check_subscribers.py);
 - отвечает на команды /start (меню: подписаться/отписаться + статус) и /status
-  (опросить iiko и показать статус 4 баров прямо сейчас).
+  (опросить iiko и показать статус баров сети прямо сейчас).
 
 Меню простое: одна кнопка-переключатель подписки + «Статус баров сейчас».
 Подписчик получает все типы уведомлений (раздельный выбор positive/alarm убран).
@@ -602,11 +602,12 @@ def _live_temperature_text() -> str:
 
     Формат как у /status: короткие имена баров, html, проблемные строки жирным.
     «Проблема» здесь — температура вне нормы (холодно/тепло/жарко) или нет данных.
+    Бар, за которым не закреплён датчик, — обычная строка «датчика нет», не проблема.
     Показания берутся живым опросом Tuya (см. core/tuya_temperature.py); та же
     логика, что на странице /temperature.
     """
     import html as _html
-    from core.tuya_temperature import read_all, is_configured
+    from core.tuya_temperature import read_all, is_configured, venues_with_sensor
     from core.venues_config import PHYSICAL_VENUES
     from core.open_check_bot import now_msk, BAR_SHORT_NAMES
 
@@ -623,8 +624,12 @@ def _live_temperature_text() -> str:
     band_label = {"cold": "холодно", "warm": "тепло", "hot": "жарко"}
     lines = [f"Температура на {dt.strftime('%H:%M')} МСК"]
     any_ok = False
+    with_sensor = venues_with_sensor()
     for k in PHYSICAL_VENUES:
         short = BAR_SHORT_NAMES.get(k, k)
+        if k not in with_sensor and k not in data:
+            lines.append(f"{short} — датчика нет")
+            continue
         r = data.get(k) or {}
         t = r.get("temperature")
         if t is None:

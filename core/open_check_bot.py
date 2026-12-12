@@ -1,4 +1,4 @@
-"""Ежедневная проверка открытых смен в 4 барах KULT.
+"""Ежедневная проверка открытых смен во всех барах сети (таблица core/venues_config.SITE_BARS).
 
 Вызывается из core/open_check_scheduler.py в 14:59 МСК и из админ-эндпоинта
 routes/open_check.py для ручного теста.
@@ -17,7 +17,7 @@ status=OPEN, чей pointOfSaleId маппится в имя бара через
 
 Матрица результата → действие:
 - iiko_error=True         → получатели тревог: «!!! ОШИБКА: iiko недоступен !!!»
-- closed_keys == []       → получатели "всё открыто": «Все 4 бара открыты — HH:MM МСК»
+- closed_keys == []       → получатели "всё открыто": «Все 5 баров открыты — HH:MM МСК» (число — из таблицы)
 - closed_keys != []       → получатели тревог: «!!! ALARM !!!» + «ЗАКРЫТ(Ы) — …»
 
 Тревога и ошибка идут с parse_mode=HTML (<b>жирный заголовок</b>), динамический
@@ -125,7 +125,7 @@ def check_bars_state(
     check_dt: datetime,
     api_factory: Callable[[], IikoAPI] = IikoAPI,
 ) -> dict:
-    """Опросить iiko и сказать, какие из 4 баров открыты на момент check_dt.
+    """Опросить iiko и сказать, какие бары сети открыты на момент check_dt.
 
     Args:
         check_dt: момент проверки (naive МСК).
@@ -135,9 +135,9 @@ def check_bars_state(
         {
             'iiko_error': bool,
             'error_msg': str | None,
-            'open_keys': set[str],     # подмножество PHYSICAL_VENUES (4 бара)
+            'open_keys': set[str],     # подмножество PHYSICAL_VENUES
             'closed_keys': list[str],  # PHYSICAL_VENUES минус open_keys, в порядке PHYSICAL_VENUES
-            'other_open': list[str],   # открытые точки вне 4 баров (например planernaya)
+            'other_open': list[str],   # открытые точки вне баров сети (например planernaya)
             'unknown_pos': list[str],  # имена POS из iiko, которые не маппятся вообще
             'check_dt': datetime,
         }
@@ -504,7 +504,7 @@ def run_check(check_dt: Optional[datetime] = None, note: Optional[str] = None,
 
     state = check_bars_state(check_dt)
     if state.get('other_open'):
-        log.info("открыты точки вне 4 баров: %s", state['other_open'])
+        log.info("открыты точки вне баров сети: %s", state['other_open'])
     if state['unknown_pos']:
         log.info("unknown_pos в iiko (не маппятся): %s", state['unknown_pos'])
 

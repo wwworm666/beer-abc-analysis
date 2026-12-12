@@ -639,10 +639,15 @@ def _daily_breakdown_payload(venue_key: str, year: int, month: int) -> dict:
     is_aggregate = venue_key in ('all', 'total', 'общая', '')
 
     if not is_aggregate:
+        from core.day_weight_overrides import opening_date
         mp = plans_manager.get_monthly_plan(venue_key, year, month)
         monthly_revenue = float(mp.get('revenue', 0.0)) if mp else 0.0
         overrides = day_weight_overrides_manager.get_for_venue_month(venue_key, year, month)
         days = month_breakdown(year, month, monthly_revenue, overrides)
+        # Новый бар: дни до открытия (venues_config, opened) весят 0 и не правятся.
+        opened = opening_date(venue_key)
+        for day in days:
+            day['before_opening'] = bool(opened and day['date'] < opened.isoformat())
         mw = compute_month_weight(year, month, overrides)
         daily_sum = round(sum(d['daily_plan'] for d in days), 2)
         tolerance = 1.0
@@ -651,6 +656,7 @@ def _daily_breakdown_payload(venue_key: str, year: int, month: int) -> dict:
             'year': year,
             'month': month,
             'editable': True,
+            'opened': opened.isoformat() if opened else None,
             'monthly_revenue': round(monthly_revenue, 2),
             'month_weight': mw,
             'days': days,
@@ -673,10 +679,14 @@ def _daily_breakdown_payload(venue_key: str, year: int, month: int) -> dict:
         per_venue_days[v] = month_breakdown(year, month, rev, ov)
 
     template = per_venue_days[REAL_VENUES[0]]
+    # Дни до открытия нового бара — правило, а не особый вес: в «особые» дни сети не идут.
+    from core.day_weight_overrides import opening_overrides
+    opening_days = {v: opening_overrides(v, year, month) for v in REAL_VENUES}
     days = []
     for idx, ref in enumerate(template):
         daily = round(sum(per_venue_days[v][idx]['daily_plan'] for v in REAL_VENUES), 2)
-        any_override = any(per_venue_days[v][idx]['is_override'] for v in REAL_VENUES)
+        any_override = any(per_venue_days[v][idx]['is_override'] and ref['date'] not in opening_days[v]
+                           for v in REAL_VENUES)
         days.append({
             'date': ref['date'],
             'weekday': ref['weekday'],
@@ -1217,8 +1227,8 @@ WIDGET_CACHE_TTL = 300  # 5 минут
 @dashboard_bp.route('/api/widget/revenue', methods=['GET'])
 def widget_revenue():
     """
-    API для PWA виджета — 5 баров с процентами выполнения
-    ОПТИМИЗАЦИЯ: ОДИН OLAP запрос на все бары вместо пяти
+    API для PWA виджета — «Общая» и все бары таблицы баров с процентами выполнения
+    ОПТИМИЗАЦИЯ: ОДИН OLAP запрос на все бары вместо запроса на каждый
     """
     try:
         # Проверяем кэш

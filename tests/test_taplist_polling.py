@@ -21,8 +21,12 @@ from core import msk_time
 from core import taplist_polling as tp
 from core.guest_reviews import ReviewStore
 from core.guest_store import GuestStore
-from core.guest_subscribers import CONSENT_TEXT, CONSENT_VERSION, SubscriberStore
+from core.guest_subscribers import BAR_KEYS, CONSENT_TEXT, CONSENT_VERSION, SubscriberStore
 from core.taplist_polling import WebhookConflict, consume_batch, plan_update
+
+# Кнопки баров строятся по таблице core/venues_config.SITE_BARS, по строке на бар: число
+# баров — из неё же, чтобы новый бар (2026-12 «Марата») не ломал номера кнопок.
+NB = len(BAR_KEYS)
 
 
 def test_empty_and_error_keep_offset():
@@ -147,6 +151,7 @@ def say(text, chat_id=CHAT):
 def test_taplist_plans_unchanged_in_private_chat():
     assert plan_update(pm('/start')) == [{'op': 'menu', 'chat_id': CHAT}]
     assert plan_update(pm('/taplist3')) == [{'op': 'taplist', 'chat_id': CHAT, 'bar_id': 'bar3'}]
+    assert plan_update(pm('/taplist5')) == [{'op': 'taplist', 'chat_id': CHAT, 'bar_id': 'bar5'}]   # «Марата»
     assert plan_update(cb('taplist_bar1')) == [ACK, {'op': 'taplist', 'chat_id': CHAT, 'bar_id': 'bar1'}]
     assert plan_update(pm('привет')) == [say(tp.TEXT_HINT)]          # подсказка, а не молчание
     assert plan_update(pm('привет'), signup=False) == [say(tp.TEXT_HINT_CLOSED)]
@@ -189,7 +194,7 @@ def test_subscription_plan():
 
 def test_malformed_buttons_only_ack():
     for data in ('sb:99:1', 'sb:0:7', 'sb:x:ok', 'sb:0', 'sb:1:2:3', 'sb:٣:ok', 'sb: 2:ok', 'sb:-1:ok',
-                 'rv:r:0:9', 'rv:r:0:0', 'rv:b:4',
+                 'rv:r:0:9', 'rv:r:0:0', 'rv:b:%d' % NB,
                  'rv:b:-1', 'rv:zz', 'rv:r:1', 'rv:s:\u0663:4', 'sub_nope'):
         assert plan_update(cb(data)) == [ACK], data
 
@@ -220,6 +225,8 @@ def test_review_plan():
     assert plan_update(pm('/start review')) == [{'op': 'rev_start', 'chat_id': CHAT}]
     assert plan_update(pm('/start review_varshavskaya')) == [
         {'op': 'rev_bar', 'chat_id': CHAT, 'message_id': None, 'bar': 'varshavskaya'}]
+    assert plan_update(pm('/start review_marata')) == [
+        {'op': 'rev_bar', 'chat_id': CHAT, 'message_id': None, 'bar': 'marata'}]
     assert plan_update(pm('/start review_nowhere')) == [{'op': 'menu', 'chat_id': CHAT}]
     assert plan_update(cb('rv:b:1', message_id=30)) == [
         ACK, {'op': 'rev_bar', 'chat_id': CHAT, 'message_id': 30, 'bar': 'ligovskiy'}]
@@ -278,18 +285,20 @@ def test_dialog_store_timeout_and_forget():
 def test_keyboards_and_commands():
     kb = tp.bars_select_keyboard([])['inline_keyboard']
     assert kb[0] == [{'text': 'Большой пр. В.О', 'callback_data': 'sb:0:0'}]
-    assert kb[4] == [{'text': '✓ Все бары', 'callback_data': 'sb:0:a'}]
-    assert kb[5] == [{'text': 'Готово', 'callback_data': 'sb:0:ok'}]
+    assert kb[4] == [{'text': 'Марата', 'callback_data': 'sb:0:4'}]
+    assert kb[NB] == [{'text': '✓ Все бары', 'callback_data': 'sb:0:a'}]
+    assert kb[NB + 1] == [{'text': 'Готово', 'callback_data': 'sb:0:ok'}]
     kb = tp.bars_select_keyboard(['ligovskiy'])['inline_keyboard']
-    assert kb[1] == [{'text': '✓ Лиговский', 'callback_data': 'sb:2:1'}] and kb[4][0]['text'] == 'Все бары'
-    assert tp.bars_select_keyboard(['?'])['inline_keyboard'][4][0]['text'] == '✓ Все бары'
+    assert kb[1] == [{'text': '✓ Лиговский', 'callback_data': 'sb:2:1'}] and kb[NB][0]['text'] == 'Все бары'
+    assert tp.bars_select_keyboard(['?'])['inline_keyboard'][NB][0]['text'] == '✓ Все бары'
     phone = tp.phone_keyboard()
     assert phone['keyboard'][0][0] == {'text': 'Поделиться телефоном', 'request_contact': True}
     assert phone['one_time_keyboard'] is True
     menu = [b['callback_data'] for row in tp.menu_keyboard(False)['inline_keyboard'] for b in row]
-    assert menu[:5] == ['taplist_bar1', 'taplist_bar2', 'taplist_bar3', 'taplist_bar4', 'taplist_all']
-    assert menu[5:] == ['sub_start', 'rev_start']
-    assert [b['callback_data'] for row in tp.menu_keyboard(True)['inline_keyboard'] for b in row][5] == 'sub_stop'
+    assert menu[:NB + 1] == ['taplist_bar%d' % i for i in range(1, NB + 1)] + ['taplist_all']
+    assert menu[:5] == ['taplist_bar1', 'taplist_bar2', 'taplist_bar3', 'taplist_bar4', 'taplist_bar5']
+    assert menu[NB + 1:] == ['sub_start', 'rev_start']
+    assert [b['callback_data'] for row in tp.menu_keyboard(True)['inline_keyboard'] for b in row][NB + 1] == 'sub_stop'
     everything = [tp.bars_select_keyboard(['bolshoy', 'varshavskaya']), tp.review_bar_keyboard(),
                   tp.rating_keyboard(3), tp.review_text_keyboard(3, 5), tp.consent_keyboard(), tp.menu_keyboard()]
     for keyboard in everything:
@@ -297,8 +306,9 @@ def test_keyboards_and_commands():
             for button in row:
                 assert len(button['callback_data'].encode('utf-8')) <= 64
     names = [c['command'] for c in tp._COMMANDS]
-    assert {'subscribe', 'review', 'stop'} <= set(names) and names[:7] == [
-        'start', 'taplist', 'taplist1', 'taplist2', 'taplist3', 'taplist4', 'taplistall']
+    assert {'subscribe', 'review', 'stop'} <= set(names) and names[:NB + 3] == [
+        'start', 'taplist'] + ['taplist%d' % i for i in range(1, NB + 1)] + ['taplistall']
+    assert 'taplist5' in names
     assert 'my_chat_member' in tp.ALLOWED_UPDATES
     assert tp._plural(1, 'а', 'б', 'в') == 'а' and tp._plural(3, 'а', 'б', 'в') == 'б'
     assert tp._plural(11, 'а', 'б', 'в') == 'в' and tp._plural(22, 'а', 'б', 'в') == 'б'
@@ -376,7 +386,7 @@ def _buttons(payload):
 def test_subscription_flow_end_to_end(bot):
     bot.run(pm('/start'))
     menu = bot.api.last('sendMessage')
-    assert menu['text'] == 'Нажми бар:' and [b['text'] for b in _buttons(menu)][5:] == [
+    assert menu['text'] == 'Нажми бар:' and [b['text'] for b in _buttons(menu)][NB + 1:] == [
         'Подписаться на новости', 'Оставить отзыв']
     bot.run(cb('sub_start', message_id=1))
     assert bot.api.calls[-2] == ('answerCallbackQuery', {'callback_query_id': 'q'})
@@ -388,11 +398,12 @@ def test_subscription_flow_end_to_end(bot):
     row = bot.subs.get(CHAT)
     assert row['subscribed'] and row['consent_at'] == '2026-09-28T12:00:00' and row['username'] == 'anna_p'
     prompt = bot.api.last('sendMessage')
-    assert prompt['text'] == tp.TEXT_SUB_BARS and _buttons(prompt)[4]['text'] == '✓ Все бары'
+    assert prompt['text'] == tp.TEXT_SUB_BARS and _buttons(prompt)[NB]['text'] == '✓ Все бары'
     bot.run(cb('sb:0:1', message_id=3))
     bot.run(cb('sb:2:3', message_id=3))
     marks = [b['text'] for b in _buttons(bot.api.last('editMessageReplyMarkup'))]
-    assert marks[:5] == ['Большой пр. В.О', '✓ Лиговский', 'Кременчугская', '✓ Варшавская', 'Все бары']
+    assert marks[:4] == ['Большой пр. В.О', '✓ Лиговский', 'Кременчугская', '✓ Варшавская']
+    assert marks[NB] == 'Все бары'
     assert bot.subs.get(CHAT)['bars'] == []                             # сохраняется только по «Готово»
     bot.run(cb('sb:10:ok', message_id=3))
     assert bot.subs.get(CHAT)['bars'] == ['ligovskiy', 'varshavskaya']
@@ -408,7 +419,7 @@ def test_subscription_flow_end_to_end(bot):
     assert done['reply_markup'] == {'remove_keyboard': True}
     assert done['text'] == 'Телефон сохранён.\n\n' + tp.TEXT_SUB_DONE.format(bars='Лиговский, Варшавская')
     bot.run(pm('/start'))
-    assert [b['text'] for b in _buttons(bot.api.last('sendMessage'))][5] == 'Отписаться от новостей'
+    assert [b['text'] for b in _buttons(bot.api.last('sendMessage'))][NB + 1] == 'Отписаться от новостей'
     assert not any('parse_mode' in p for _, p in bot.api.calls)          # тексты гостю — без разметки
 
 
@@ -456,7 +467,7 @@ def test_subscribed_guest_can_change_bars(bot):
 def test_review_with_text_end_to_end(bot):
     bot.run(cb('rev_start', message_id=40))
     ask_bar = bot.api.last('sendMessage')
-    assert ask_bar['text'] == tp.TEXT_REV_BAR and len(_buttons(ask_bar)) == 5
+    assert ask_bar['text'] == tp.TEXT_REV_BAR and len(_buttons(ask_bar)) == NB + 1     # бары и «Отмена»
     bot.run(cb('rv:b:1', message_id=41))
     rating = bot.api.last('editMessageText')
     assert rating['text'] == 'Лиговский: оцените визит от 1 до 5, где 5 — отлично.'
@@ -564,7 +575,7 @@ def test_broken_subscriber_base_does_not_break_taplist_menu(bot):
     bot.ctx._subs = BrokenSubs()
     bot.run(pm('/start'))
     menu = bot.api.last('sendMessage')
-    assert menu['text'] == 'Нажми бар:' and _buttons(menu)[5]['callback_data'] == 'sub_start'
+    assert menu['text'] == 'Нажми бар:' and _buttons(menu)[NB + 1]['callback_data'] == 'sub_start'
     bot.run(cb(AGREE))
     assert bot.api.last('sendMessage')['text'] == tp.TEXT_ERROR
 
@@ -686,7 +697,7 @@ def test_signup_off_plan():
 def test_signup_off_menu_keyboards():
     assert tp.menu_keyboard(False, signup=False) == tp.bar_keyboard()
     rows = tp.menu_keyboard(True, signup=False)['inline_keyboard']
-    assert [b['callback_data'] for row in rows for b in row][5:] == ['sub_stop']
+    assert [b['callback_data'] for row in rows for b in row][NB + 1:] == ['sub_stop']
     assert tp.menu_keyboard(True, guest_buttons=False, signup=False) == tp.bar_keyboard()
 
 
@@ -708,7 +719,7 @@ def test_signup_off_end_to_end(bot):
     assert bot.subs.is_subscribed(CHAT)
     bot.run(pm('/start'))
     buttons = [b['callback_data'] for b in _buttons(bot.api.last('sendMessage'))]
-    assert buttons[5:] == ['sub_stop']            # подписанному — «Отписаться»: её обещает текст согласия
+    assert buttons[NB + 1:] == ['sub_stop']       # подписанному — «Отписаться»: её обещает текст согласия
     bot.run(cb('sub_stop'))
     assert not bot.subs.is_subscribed(CHAT) and bot.api.last('sendMessage')['text'] == tp.TEXT_UNSUB_DONE_CLOSED
     bot.run(pm('/stop'))

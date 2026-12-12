@@ -9,6 +9,13 @@
 эти override. Файл data/daily_plans.json — лишь производный кэш, который
 пересобирается после любого изменения override (см. регенерацию ниже).
 
+Новый бар (поле opened таблицы баров core/venues_config): дни до открытия весят 0 — плана
+в эти дни нет, весь месячный план ложится на дни с открытия. Это правило не хранится в
+файле: get_for_venue_month добавляет такие дни сам (opening_overrides) и они сильнее
+записанных override; задать вес дню до открытия нельзя (ValueError -> 400). Пример: бар
+открылся 11.12.2026, план декабря 2 100 000 руб. — 1–10 декабря по 0 руб., сумма
+11–31 декабря = 2 100 000 руб. (пт/сб весят вдвое, как обычно).
+
 Файл: data/day_weight_overrides.json (на проде — /kultura/day_weight_overrides.json).
 Структура:
 {
@@ -31,12 +38,27 @@ from typing import Dict, Optional
 import portalocker
 
 from core.storage_paths import get_data_path
-from core.day_weights import default_day_weight
-from core.venues_config import PHYSICAL_VENUES
+from core.day_weights import default_day_weight, iter_month_days
+from core.venues_config import PHYSICAL_VENUES, site_bar
 
 
 # Реальные заведения (для агрегата 'all' и валидации). 'all' здесь не хранится.
 REAL_VENUES = list(PHYSICAL_VENUES)   # бары сети по порядку (core/venues_config)
+
+
+def opening_date(venue_key: str) -> Optional[date]:
+    """Дата открытия нового бара (таблица баров, поле opened) или None — бар работает давно."""
+    bar = site_bar(venue_key)
+    opened = bar.get('opened') if bar else None
+    return date.fromisoformat(opened) if opened else None
+
+
+def opening_overrides(venue_key: str, year: int, month: int) -> Dict[str, float]:
+    """Дни месяца до открытия бара -> вес 0.0: {"YYYY-MM-DD": 0.0}; бар давно открыт — {}."""
+    first = opening_date(venue_key)
+    if first is None:
+        return {}
+    return {d.isoformat(): 0.0 for d in iter_month_days(year, month) if d < first}
 
 
 class DayWeightOverridesManager:
@@ -134,11 +156,16 @@ class DayWeightOverridesManager:
             return data.get('overrides', {})
 
     def get_for_venue_month(self, venue_key: str, year: int, month: int) -> Dict[str, float]:
-        """Override одного заведения за месяц: {"YYYY-MM-DD": weight}."""
+        """Override одного заведения за месяц: {"YYYY-MM-DD": weight}.
+
+        Плюс дни до открытия нового бара с весом 0 (opening_overrides) — они сильнее
+        записанных: до открытия плана нет.
+        """
         prefix = f"{year}-{month:02d}-"
         all_overrides = self.get_all()
         venue_overrides = all_overrides.get(venue_key, {})
-        return {d: w for d, w in venue_overrides.items() if d.startswith(prefix)}
+        explicit = {d: w for d, w in venue_overrides.items() if d.startswith(prefix)}
+        return {**explicit, **opening_overrides(venue_key, year, month)}
 
     # ------------------------------------------------------------------ запись
 
@@ -165,6 +192,10 @@ class DayWeightOverridesManager:
         weight = float(weight)
         if weight < 0:
             raise ValueError(f"Вес дня не может быть отрицательным: {weight}")
+        first = opening_date(venue_key)
+        if first is not None and d < first:
+            raise ValueError(f"Бар открылся {first.strftime('%d.%m.%Y')}: до этой даты плана нет, "
+                             f"вес дня не задаётся")
 
         is_default = (weight == default_day_weight(d))
 

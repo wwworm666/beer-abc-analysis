@@ -175,7 +175,7 @@ def expiration_board():
     """Сводный board по 1..N барам.
 
     Параметры:
-        bars=bar1,bar2 — список ID, либо bars=all → все 4 бара.
+        bars=bar1,bar2 — список ID, либо bars=all → все бары сети.
 
     Ответ:
         {

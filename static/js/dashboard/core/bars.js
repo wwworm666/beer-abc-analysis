@@ -7,7 +7,8 @@
  * когда window.KULTURA_SCOPE уже есть. Запасной список ниже — только для страницы без
  * nav.html; его сверяет с таблицей tests/test_bar_table.py.
  *
- * Новый бар добавляется строкой в core/venues_config.py — здесь ничего менять не нужно.
+ * Новый бар добавляется строкой в core/venues_config.py; модули дашборда получают его сами,
+ * здесь дописывается только запасной список (тест укажет, если забыли).
  */
 
 const FALLBACK_BARS = [
@@ -15,6 +16,7 @@ const FALLBACK_BARS = [
     { key: 'ligovskiy', name: 'Лиговский', short: 'Лиг' },
     { key: 'kremenchugskaya', name: 'Кременчугская', short: 'Крем' },
     { key: 'varshavskaya', name: 'Варшавская', short: 'Вар' },
+    { key: 'marata', name: 'Марата', short: 'Марата', opened: '2026-12-11' },
 ];
 
 /** Бары в порядке таблицы: [{key, name, short, ...}]. */

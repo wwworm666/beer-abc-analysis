@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from core.auth_guard import PUBLIC_ENDPOINTS
 from core.taplist_yml import build_yml, offers_for
-from core.yml_feeds import feed_catalog
+from core.yml_feeds import FEED_ORDER, feed_catalog
 from core.yml_overrides import normalize_override, save_overrides
 
 
@@ -99,7 +99,7 @@ def test_yml_route_is_public():
 def test_page_lists_one_combined_feed_per_bar():
     from core.yml_feeds import combine_offers, overrides_for_bar
     feeds = feed_catalog()
-    assert [feed['id'] for feed in feeds] == ['bar1', 'bar2', 'bar3', 'bar4']
+    assert [feed['id'] for feed in feeds] == list(FEED_ORDER) and FEED_ORDER[-1] == 'bar5'
     assert feeds[1]['public_path'] == '/feeds/kitchen/bar2'
     combined = combine_offers(
         [

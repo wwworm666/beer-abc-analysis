@@ -176,6 +176,7 @@ class PeriodCalculation(PlansDefaultsCase):
         self.assertEqual(70.0, plan['cardChecksShare'])
         self.assertEqual(45.0, plan['draftShare'])  # остальные относительные не задеты
         self.assertEqual(1, plan['_months_used'])
+        self.assertEqual(1, plan['_months_covered'])
 
     def test_two_months_weighted_average(self):
         # Два полных месяца: доли по 1 -> (70 + 55) / 2
@@ -196,7 +197,8 @@ class PeriodCalculation(PlansDefaultsCase):
         for venue in ('all', ''):
             plan = self.manager.calculate_plan_for_period(venue, '2026-01-01', '2026-01-31')
             self.assertEqual(62.5, plan['cardChecksShare'], venue)
-            self.assertEqual(2, plan['_months_used'])
+            self.assertEqual(2, plan['_months_used'])           # пары бар × месяц
+            self.assertEqual(1, plan['_months_covered'])        # календарный месяц — один
             self.assertEqual(2000000.0, plan['revenue'])
 
 

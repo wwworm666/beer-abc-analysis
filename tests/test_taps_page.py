@@ -20,6 +20,7 @@ from flask import Flask
 from core.taplist import BAR_NAMES
 from core.taps_manager import TapsManager
 from core.untappd_registry import load_registry
+from core.venues_config import PHYSICAL_VENUES
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -176,7 +177,7 @@ class TapsPageTests(unittest.TestCase):
             client.set_cookie(scope.COOKIE_BAR, '7:kremenchugskaya')
             main = client.get('/taps').get_data(as_text=True)
             hidden = re.findall(r'data-key="(\w+)" data-taps="\d+" hidden', main)
-            self.assertEqual(sorted(hidden), ['bolshoy', 'ligovskiy', 'varshavskaya'])
+            self.assertEqual(sorted(hidden), sorted(set(PHYSICAL_VENUES) - {'kremenchugskaya'}))
             # страница бара: бар — из адреса, а не из cookie; своих ссылок на бары нет
             bar = client.get('/taps/bar2').get_data(as_text=True)
             self.assertIn('id="ks-bar-name">Лиговский<', bar)

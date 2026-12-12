@@ -525,6 +525,7 @@ test('GH.BARS — ключи и порядок core/venues_config.PHYSICAL_VENUE
         { key: 'ligovskiy', name: 'Лиговский', short: 'Лиг' },
         { key: 'kremenchugskaya', name: 'Кременчугская', short: 'Крем' },
         { key: 'varshavskaya', name: 'Варшавская', short: 'Вар' },
+        { key: 'marata', name: 'Марата', short: 'Марата' },
     ]);
     assert.equal(GH.barName('all'), 'Вся сеть');
     assert.equal(GH.barShort('all'), 'Сеть');

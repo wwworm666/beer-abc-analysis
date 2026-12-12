@@ -47,6 +47,7 @@ from core.dashboard_details import (  # noqa: E402
     section_draft_liters, section_taps,
 )
 from core.taps_manager import TapsManager  # noqa: E402
+from core.venues_config import SITE_BARS  # noqa: E402
 from extensions import DASHBOARD_OLAP_CACHE  # noqa: E402
 from core.plans_manager import BUDGET_METRICS, plan_score  # noqa: E402
 from routes.analysis import analysis_bp  # noqa: E402
@@ -444,12 +445,15 @@ class LazySources(unittest.TestCase):
         self.assertEqual(round(16 / (24 * 7) * 100, 2), detail["percent"])
         self.assertEqual(detail["percent"], manager.calculate_tap_activity_for_period("bar2", "2026-08-24", "2026-08-30"))
         self.assertEqual(0.0, manager.calculate_tap_activity_for_period("bar9", "2026-08-24", "2026-08-30"))
-        # Все бары: 84 крана (24 + 24 + 12 + 24), те же 16 активных кран-дней
+        # Все бары: краны всех баров таблицы (24 + 24 + 12 + 24 + 12 у «Марата» = 96),
+        # те же 16 активных кран-дней
+        total = sum(b["taps"] for b in SITE_BARS)
+        self.assertEqual(96, total)
         all_bars = manager.tap_activity_by_tap(None, "2026-08-24", "2026-08-30")
-        self.assertEqual(84, all_bars["total_taps"])
-        self.assertEqual(84, len(all_bars["taps"]))
+        self.assertEqual(total, all_bars["total_taps"])
+        self.assertEqual(total, len(all_bars["taps"]))
         self.assertEqual(all_bars["active_tap_days"], sum(t["active_days"] for t in all_bars["taps"]))
-        self.assertEqual(round(16 / (84 * 7) * 100, 2), all_bars["percent"])
+        self.assertEqual(round(16 / (total * 7) * 100, 2), all_bars["percent"])
 
         sec = section_taps(detail, bar_names={"bar2": "Лиговский"}, link_href="/taps/bar2")
         self.assertEqual("Кран 4 · Лиговский", sec["rows"][0]["name"])  # простой - первым

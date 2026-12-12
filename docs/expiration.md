@@ -189,7 +189,7 @@ risk_rub = surplus × price                           # ₽ ожидаемого
 ### Endpoint `GET /api/expiration/board?bars=…`
 
 Параметры:
-- `bars=all` — все 4 бара (default)
+- `bars=all` — все бары сети (default)
 - `bars=bar1,bar2` — выбранные
 - `force=1` — игнорировать кеш
 

@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from core import guest_analytics as ga           # noqa: E402
 from core.guest_store import GuestStore           # noqa: E402
+from core.venues_config import PHYSICAL_VENUES     # noqa: E402
 
 
 class RfmVenueBase(unittest.TestCase):
@@ -114,8 +115,7 @@ class TestRfmVenueFilter(RfmVenueBase):
         self.add_guest('79001', '2001', [('2026-08-01', 'bolshoy', 1000.0)])
         d = self.rfm()
         keys = [v['key'] for v in d['venues']]
-        self.assertEqual(keys, ['bolshoy', 'ligovskiy',
-                                'kremenchugskaya', 'varshavskaya'])
+        self.assertEqual(keys, list(PHYSICAL_VENUES))       # бары сети по порядку таблицы
         self.assertTrue(all(v['name'] for v in d['venues']))
 
 

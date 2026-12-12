@@ -757,6 +757,7 @@ class PlansManager:
             planned_weights = {metric: 0.0 for metric in planned_only_metrics}
             total_weight = 0.0
             months_found = 0
+            months_covered = set()   # календарные месяцы, где нашёлся план хотя бы одного бара
 
             # «Общее» считается как сумма баров: нормализуем агрегатные ключи к пустому.
             if venue_key in ('all', 'total', 'общая'):
@@ -776,6 +777,7 @@ class PlansManager:
 
                     if month_plan:
                         months_found += 1
+                        months_covered.add((year, month))
 
                         # Суммируем абсолютные метрики пропорционально
                         for metric in absolute_metrics:
@@ -817,6 +819,11 @@ class PlansManager:
             result['_calculated'] = True
             result['_period'] = f"{start_date_str}_{end_date_str}"
             result['_months_used'] = months_found
+            # Сколько календарных месяцев покрыто планами (у «Общее» — хотя бы одного бара):
+            # подпись годового плана «сумма N мес. из 12». _months_used у «Общее» считает пары
+            # бар × месяц, и делить его на число баров нельзя: у бара, открытого среди года
+            # (2026-12 «Марата»), планов меньше, чем у остальных.
+            result['_months_covered'] = len(months_covered)
             result['_total_days'] = (end_date - start_date).days + 1
 
             print(f"[PLANS] Рассчитан план для {venue_key or 'общая'} на {start_date_str} - {end_date_str}: "

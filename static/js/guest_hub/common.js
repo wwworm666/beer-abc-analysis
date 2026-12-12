@@ -47,7 +47,8 @@
         { key: 'bolshoy', name: 'Большой пр. В.О', short: 'ВО' },
         { key: 'ligovskiy', name: 'Лиговский', short: 'Лиг' },
         { key: 'kremenchugskaya', name: 'Кременчугская', short: 'Крем' },
-        { key: 'varshavskaya', name: 'Варшавская', short: 'Вар' }
+        { key: 'varshavskaya', name: 'Варшавская', short: 'Вар' },
+        { key: 'marata', name: 'Марата', short: 'Марата' }
     ];
     var siteBars = root && root.KULTURA_SCOPE && root.KULTURA_SCOPE.bars;
     if (siteBars && siteBars.length) {

@@ -313,10 +313,11 @@ def test_phrase_bank_is_valid():
 def test_phrase_rotation_by_week_and_bar():
     total = len(tp.load_phrases())
     friday = date(2026, 10, 9)
-    # пример из докстроки phrase_index: неделя 39, у bar1 — 39 mod 16, у bar3 — (39 + 8) mod 16
-    assert (tp.phrase_index(friday, 'bar1', 16), tp.phrase_index(friday, 'bar3', 16)) == (7, 15)
-    # в одну пятницу у четырёх баров разные фразы
-    assert len({tp.phrase_index(friday, bar, total) for bar in tp.PHRASE_BARS}) == 4
+    # пример из докстроки phrase_index: неделя 39, пять баров — шаг 16 // 5 = 3;
+    # у bar1 — 39 mod 16, у bar3 — (39 + 6) mod 16
+    assert (tp.phrase_index(friday, 'bar1', 16), tp.phrase_index(friday, 'bar3', 16)) == (7, 13)
+    # в одну пятницу у всех баров разные фразы
+    assert len({tp.phrase_index(friday, bar, total) for bar in tp.PHRASE_BARS}) == len(tp.PHRASE_BARS)
     for bar in tp.PHRASE_BARS:
         seen = [tp.phrase_index(friday + timedelta(weeks=week), bar, total) for week in range(total)]
         assert sorted(seen) == list(range(total)), 'за total недель — каждый вариант по разу'
