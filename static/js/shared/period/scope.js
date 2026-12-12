@@ -27,6 +27,9 @@
     'use strict';
 
     var KEY = 'kultura.bar';
+    // Ключи баров. Источник — таблица баров сайта (core/venues_config.SITE_BARS): nav.html
+    // передаёт её в configure({bars}); этот список — запасной для страниц без nav.html и
+    // Node-тестов, его сверяет с таблицей tests/test_bar_table.py.
     var BARS = ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya'];
     var ISO = /^\d{4}-\d{2}-\d{2}$/;
     var cfg = {
@@ -43,6 +46,14 @@
                             barSingle: c.cookies.barSingle || cfg.cookies.barSingle };
         }
         if (c.ttl) cfg.ttl = { period: c.ttl.period || cfg.ttl.period, bar: c.ttl.bar || cfg.ttl.bar };
+        if (c.bars && c.bars.length) {
+            var keys = [];
+            for (var i = 0; i < c.bars.length; i++) {
+                if (c.bars[i] && c.bars[i].key) keys.push(String(c.bars[i].key));
+            }
+            // Тот же массив (KScope.BARS — ссылка на него), содержимое — из таблицы сайта.
+            if (keys.length) { BARS.length = 0; Array.prototype.push.apply(BARS, keys); }
+        }
     }
 
     // ---------------------------------------------------------------- хранилища

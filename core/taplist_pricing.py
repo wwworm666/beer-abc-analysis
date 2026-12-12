@@ -7,8 +7,10 @@ from decimal import Decimal, InvalidOperation
 import re
 import xml.etree.ElementTree as ET
 
-GROUP_NAMES = {'bar1': 'Большой пр. В.О', 'bar2': 'Лиговский',
-               'bar3': 'Пивная культура', 'bar4': 'Варшавская'}
+from core.venues_config import bar_id_field
+
+# bar1… -> группа касс iiko (подразделение с прайсом); таблица — core/venues_config.SITE_BARS.
+GROUP_NAMES = bar_id_field('cash_name')
 # Live iiko nomenclature group "Напитки Розлив", verified 2026-09-20.
 DRAFT_GROUP_ID = '12369d54-4fac-41cf-904a-707fe09a8105'
 

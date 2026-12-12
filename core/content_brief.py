@@ -32,7 +32,7 @@ lock-файл `content_brief.json.lock`.
      sections: {network, tone, rubrics, rhythm, taboo, alcohol_ads_rules,
                 photo_rules, notes: str,
                 examples: [str],
-                bars: {bolshoy|ligovskiy|kremenchugskaya|varshavskaya:
+                bars: {<ключ бара из core/venues_config.SITE_BARS: bolshoy|...>:
                        {character, audience, hours, kitchen, events, photo_spots: str}}},
      updated_at: 'YYYY-MM-DDTHH:MM' (МСК) | null,
      updated_by: 'anna' | 'anna · агент' (правка через MCP) | null}

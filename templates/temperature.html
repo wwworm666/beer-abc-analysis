@@ -362,15 +362,20 @@ function histFull(ts) {
     return pad2(d.getDate()) + '.' + pad2(d.getMonth() + 1) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
 }
 
-const HIST_ORDER = ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya'];
+// Порядок линий — таблица баров сайта (core/venues_config.SITE_BARS, из shared/nav.html —
+// window.KULTURA_SCOPE.bars); запасной порядок — без таблицы. Цвет нужен каждому бару
+// таблицы (сверяет tests/test_bar_table.py); бар без цвета рисуется серым.
+const HIST_ORDER = ((window.KULTURA_SCOPE && window.KULTURA_SCOPE.bars) || []).map(b => b.key);
+if (!HIST_ORDER.length) HIST_ORDER.push('bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya');
 const HIST_COLORS = { bolshoy: '#2563eb', ligovskiy: '#16a34a', kremenchugskaya: '#f59e0b', varshavskaya: '#db2777' };
+const HIST_NO_COLOR = '#9ca3af';
 const HIST = { series: [], hours: 168, geo: null, raw: null };
 
 function renderHistory(bars, hours, source) {
     HIST.hours = hours;
     HIST.raw = { bars: bars, hours: hours, source: source };   // перерисовка при смене бара
     HIST.series = HIST_ORDER.filter(barVisible).map(vk => ({
-        key: vk, name: STATE.names[vk] || vk, color: HIST_COLORS[vk],
+        key: vk, name: STATE.names[vk] || vk, color: HIST_COLORS[vk] || HIST_NO_COLOR,
         points: (bars[vk] || []).filter(p => p.temperature != null).sort((a, b) => a.ts - b.ts)
     }));
     document.getElementById('hist-legend').innerHTML = HIST.series.map(s =>

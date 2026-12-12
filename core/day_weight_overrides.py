@@ -32,10 +32,11 @@ import portalocker
 
 from core.storage_paths import get_data_path
 from core.day_weights import default_day_weight
+from core.venues_config import PHYSICAL_VENUES
 
 
 # Реальные заведения (для агрегата 'all' и валидации). 'all' здесь не хранится.
-REAL_VENUES = ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']
+REAL_VENUES = list(PHYSICAL_VENUES)   # бары сети по порядку (core/venues_config)
 
 
 class DayWeightOverridesManager:

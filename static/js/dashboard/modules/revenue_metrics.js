@@ -1,16 +1,28 @@
 /**
  * Модуль отображения 5 ключевых метрик выручки
- * 5 рядов (Общая + 4 бара) × 5 карточек в ряду
+ * Ряды: «Общая» + по ряду на каждый бар таблицы баров сайта, × 5 карточек в ряду
  */
 
 import { state } from '../core/state.js';
 import { fetchAPI } from '../core/api.js';
 import { formatMoney, getStatus } from '../core/utils.js';
 import { toISO, today } from '../core/period_model.js';
+import { siteBars } from '../core/bars.js';
 
 /** Сегодняшняя дата в 'YYYY-MM-DD' — строки этого формата сравнимы лексикографически. */
 function todayISO() {
     return toISO(today());
+}
+
+/**
+ * Бары рядов: '' (вся сеть, «Общая») и бары таблицы баров сайта в её порядке (core/bars.js).
+ * @returns {{bars: string[], barNames: Object<string, string>}}
+ */
+function revenueBars() {
+    const list = siteBars();
+    const barNames = { '': 'Общая' };
+    list.forEach((b) => { barNames[b.key] = b.name; });
+    return { bars: [''].concat(list.map((b) => b.key)), barNames };
 }
 
 class RevenueMetricsModule {
@@ -110,14 +122,7 @@ class RevenueMetricsModule {
         this.showLoading();
 
         // Бары для загрузки
-        const bars = ['', 'bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya'];
-        const barNames = {
-            '': 'Общая',
-            'bolshoy': 'Большой пр. В.О',
-            'ligovskiy': 'Лиговский',
-            'kremenchugskaya': 'Кременчугская',
-            'varshavskaya': 'Варшавская'
-        };
+        const { bars, barNames } = revenueBars();
 
         // Параллельная загрузка
         const promises = bars.map(bar =>
@@ -154,14 +159,14 @@ class RevenueMetricsModule {
             return;
         }
 
-        // Рендерим все 5 рядов карточек
+        // Рендерим все ряды карточек (сеть и бары)
         this.renderAllRows(results);
 
         this.showContent();
     }
 
     /**
-     * Рендерит все ряды карточек (5 баров × 5 карточек)
+     * Рендерит все ряды карточек (сеть и бары × 5 карточек)
      */
     renderAllRows(results) {
         const container = this.elements.metricsRows;
@@ -169,14 +174,7 @@ class RevenueMetricsModule {
 
         container.innerHTML = '';
 
-        const bars = ['', 'bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya'];
-        const barNames = {
-            '': 'Общая',
-            'bolshoy': 'Большой пр. В.О',
-            'ligovskiy': 'Лиговский',
-            'kremenchugskaya': 'Кременчугская',
-            'varshavskaya': 'Варшавская'
-        };
+        const { bars, barNames } = revenueBars();
 
         for (const bar of bars) {
             const data = results[bar];

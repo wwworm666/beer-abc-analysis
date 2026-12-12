@@ -11,6 +11,7 @@ import threading
 from copy import deepcopy
 
 from core.taplist import BAR_NAMES, legacy_product_id
+from core.venues_config import SITE_BARS
 
 from core.json_store import file_lock
 
@@ -69,18 +70,12 @@ class Tap:
 class TapsManager:
     """Менеджер для управления всеми кранами"""
 
-    # Конфигурация баров: число кранов — единственный источник для страниц /taps.
-    # Названия — как везде в проекте (core/taplist.BAR_NAMES); до 2026-09-27 здесь
-    # были «Бар 1»…«Бар 4», и их видели выгрузка CSV и события кранов.
-    # С 2026-11-09 на Лиговском и Варшавской по 24 крана (было по 12): новые краны 13–24
-    # появляются пустыми, состояние кранов 1–12 из файла сохраняется (_load_data).
-    # Число кранов сверяется тестами с core/venues_config.VENUES и MCP (stocks.TAP_COUNTS).
-    BARS_CONFIG = {
-        'bar1': {'name': BAR_NAMES['bar1'], 'taps': 24},
-        'bar2': {'name': BAR_NAMES['bar2'], 'taps': 24},
-        'bar3': {'name': BAR_NAMES['bar3'], 'taps': 12},
-        'bar4': {'name': BAR_NAMES['bar4'], 'taps': 24},
-    }
+    # Конфигурация баров для страниц /taps: число кранов и имена — из таблицы баров
+    # core/venues_config.SITE_BARS (имена — core/taplist.BAR_NAMES; до 2026-09-27 здесь
+    # были «Бар 1»…«Бар 4», и их видели выгрузка CSV и события кранов).
+    # Прибавились краны или бары (2026-11-09 Лиговский и Варшавская стали по 24) — новые
+    # краны появляются пустыми, состояние прежних из файла сохраняется (_load_data).
+    BARS_CONFIG = {b['bar_id']: {'name': BAR_NAMES[b['bar_id']], 'taps': b['taps']} for b in SITE_BARS}
 
     # Максимум событий в истории одного крана (защита от неограниченного роста файла)
     MAX_TAP_HISTORY = 200

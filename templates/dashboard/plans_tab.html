@@ -176,11 +176,12 @@
                     </div>
                     <div class="form-group">
                         <label>Заведение</label>
+                        <!-- Бары — таблица баров сайта (core/venues_config.SITE_BARS, kultura_scope.bars
+                             из core/scope.py): новый бар появляется здесь сам. -->
                         <select id="plan-venue-select" class="form-input">
-                            <option value="bolshoy">Большой пр. В.О</option>
-                            <option value="ligovskiy">Лиговский</option>
-                            <option value="kremenchugskaya">Кременчугская</option>
-                            <option value="varshavskaya">Варшавская</option>
+                            {%- for bar in (kultura_scope or {}).get('bars', []) %}
+                            <option value="{{ bar.key }}">{{ bar.name }}</option>
+                            {%- endfor %}
                         </select>
                     </div>
                 </div>

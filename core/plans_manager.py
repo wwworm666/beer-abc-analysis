@@ -30,7 +30,7 @@ from core import msk_time
 from core.json_store import atomic_write_json, file_lock
 from core.storage_paths import get_data_path
 from core.day_weights import weighted_days
-from core.venues_config import VENUES
+from core.venues_config import VENUES, PHYSICAL_VENUES
 
 
 # Бюджетные метрики: план — потолок, а не цель, меньше плана хорошо.
@@ -689,7 +689,7 @@ class PlansManager:
         Получить месячный план для заведения
 
         Args:
-            venue_key: Ключ заведения (bolshoy, ligovskiy, kremenchugskaya, varshavskaya)
+            venue_key: Ключ заведения (core/venues_config.PHYSICAL_VENUES: bolshoy, ...)
             year: Год
             month: Месяц (1-12)
 
@@ -763,7 +763,7 @@ class PlansManager:
                 venue_key = ''
 
             # Если venue_key пустой - суммируем по всем заведениям
-            venues_to_check = [venue_key] if venue_key else ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']
+            venues_to_check = [venue_key] if venue_key else list(PHYSICAL_VENUES)
 
             for venue in venues_to_check:
                 # Доли месяцев считаем с override весов ИМЕННО этого заведения,

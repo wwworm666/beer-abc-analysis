@@ -74,6 +74,7 @@ from core import yandex_maps_reviews as maps_reviews
 from core.guest_reviews import BAR_KEYS, BARS, get_review_store
 from core.json_store import atomic_write_json
 from core.storage_paths import get_data_path
+from core.venues_config import SITE_BARS
 
 SOURCE = 'yandex'                  # source отзыва в хранилище
 STATE_SOURCE = 'maps'              # source файла состояния: загрузка с Карт
@@ -81,13 +82,9 @@ SYNC_BY = 'Яндекс Карты'           # подпись загрузки 
 QUICK, FULL = 'quick', 'full'
 KINDS = (QUICK, FULL)
 
-# Организация на Картах -> наш бар. Подтверждено владельцем 2026-09-28.
-BAR_BY_PERMANENT_ID = {
-    31434555884: 'kremenchugskaya',    # «Культура», Кременчугская ул., 11 к1
-    48832698165: 'bolshoy',            # «Культура», Большой пр. В.О., 18
-    149836365055: 'varshavskaya',      # «Культура», Варшавская ул., 6 к1
-    161689116864: 'ligovskiy',         # «Каск», Лиговский пр., 271
-}
+# Организация на Картах -> наш бар. Подтверждено владельцем 2026-09-28. Номера — поле
+# yandex_org_id таблицы баров core/venues_config.SITE_BARS; бар без номера не загружается.
+BAR_BY_PERMANENT_ID = {b['yandex_org_id']: b['key'] for b in SITE_BARS if b['yandex_org_id']}
 BAR_NAMES = {b['key']: b['name'] for b in BARS}
 
 # Граница истории: «первая загрузка − 30 дней» (решение владельца 2026-09-28).

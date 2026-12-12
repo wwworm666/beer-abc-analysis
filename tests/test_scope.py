@@ -157,7 +157,12 @@ class TestStrip(unittest.TestCase):
     def test_client_bar_table_has_iiko_names_and_bar_ids(self):
         bars = scope.build_strip(7, {}, {})['client']['bars']
         self.assertEqual(bars[0], {'key': 'bolshoy', 'name': 'Большой пр. В.О', 'short': 'ВО',
-                                   'iiko_name': 'Большой пр. В.О', 'bar_id': 'bar1'})
+                                   'iiko_name': 'Большой пр. В.О', 'bar_id': 'bar1',
+                                   'short_staff': 'ВО', 'kpi_name': 'Большой пр В.О.', 'taps': 24,
+                                   'opened': None})
+        # Вся таблица баров сайта, в её порядке (core/venues_config.SITE_BARS).
+        from core.venues_config import PHYSICAL_VENUES
+        self.assertEqual([b['key'] for b in bars], PHYSICAL_VENUES)
 
     def test_now_mode_title(self):
         strip = scope.build_strip(7, {}, {}, mode='now')

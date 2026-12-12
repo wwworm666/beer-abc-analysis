@@ -76,7 +76,7 @@ export async function getPlan(venueKey, periodKey) {
  * Рассчитать план для произвольного периода (новый endpoint)
  * Использует месячные планы и пропорционально делит их на выбранный период
  *
- * @param {string} venueKey - ключ заведения (bolshoy, ligovskiy, kremenchugskaya, varshavskaya) или пустая строка для "Общая"
+ * @param {string} venueKey - ключ заведения (таблица баров core/venues_config: bolshoy, ...) или пустая строка для "Общая"
  * @param {string} startDate - дата начала в формате YYYY-MM-DD
  * @param {string} endDate - дата конца в формате YYYY-MM-DD
  * @returns {Object|null} - рассчитанный план или null если нет данных

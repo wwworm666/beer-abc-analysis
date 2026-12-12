@@ -7,14 +7,10 @@
 import { state } from '../core/state.js';
 import { getDailyBreakdown, setDayWeight, resetDayWeight } from '../core/api.js';
 import { formatMoney, formatValue } from '../core/utils.js';
+import { venueNames } from '../core/bars.js';
 
-const VENUE_NAMES = {
-    'all': 'Все заведения',
-    'bolshoy': 'Большой пр. В.О',
-    'ligovskiy': 'Лиговский',
-    'kremenchugskaya': 'Кременчугская',
-    'varshavskaya': 'Варшавская'
-};
+// Ключ -> имя бара из таблицы баров сайта (core/bars.js); 'all' — «Все заведения».
+const VENUE_NAMES = venueNames();
 
 class DailyPlansViewer {
     constructor() {

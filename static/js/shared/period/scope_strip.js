@@ -17,7 +17,7 @@
  *   KStrip.showPeriod(period)          -> показать период, не меняя общий выбор (показ — не выбор)
  *   KStrip.setBar(ключ)                -> сменить бар из кода страницы (сохраняется для сайта)
  *   KStrip.setPeriod(период)           -> выбрать период из кода страницы (как выбор в элементе)
- *   KStrip.barInfo(ключ)               -> {key, name, short, iiko_name, bar_id} или null
+ *   KStrip.barInfo(ключ)               -> {key, name, short, iiko_name, bar_id, short_staff, kpi_name, taps, opened} или null
  *
  * Режим бара (cfg.barMode): all — «Все бары» и бары; single — страница «по одному бару»: при
  * «Все бары» на сайте сервер показывает последний бар таких страниц с подписью (ответ Р4), выбор

@@ -16,6 +16,7 @@ from core import msk_time
 from core.olap_reports import OlapReports
 from core.daily_plans_generator import get_daily_plan_for_date
 from core.storage_paths import get_data_path
+from core.venues_config import bar_key
 
 
 class RevenueMetricsCalculator:
@@ -53,29 +54,16 @@ class RevenueMetricsCalculator:
         Рассчитать плановую выручку за период из daily_plans.json
 
         Args:
-            bar_name: Ключ заведения ('bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya') или '' для общей
+            bar_name: Ключ заведения (core/venues_config: 'bolshoy', ...) или '' для общей
             date_from: Начало периода 'YYYY-MM-DD'
             date_to: Конец периода 'YYYY-MM-DD'
 
         Returns:
             Плановая выручка за период или None
         """
-        # Маппинг старых названий на новые ключи
-        venue_key_map = {
-            'Кременчугская': 'kremenchugskaya',
-            'Варшавская': 'varshavskaya',
-            'Большой пр В.О.': 'bolshoy',
-            'Большой пр В.О': 'bolshoy',
-            'Большой пр': 'bolshoy',
-            'Лиговский': 'ligovskiy',
-            'bolshoy': 'bolshoy',
-            'ligovskiy': 'ligovskiy',
-            'kremenchugskaya': 'kremenchugskaya',
-            'varshavskaya': 'varshavskaya',
-        }
-
-        # Определяем ключ заведения
-        venue_key = venue_key_map.get(bar_name, bar_name) if bar_name else None
+        # Определяем ключ заведения: любое написание бара (ключ, имя сайта или iiko,
+        # «Большой пр В.О.», «Большой пр») -> ключ по таблице баров; неизвестное — как есть.
+        venue_key = (bar_key(bar_name) or bar_name) if bar_name else None
 
         # Для "общей" используем 'all'
         if not venue_key:

@@ -7,14 +7,10 @@ import { state } from '../core/state.js';
 import { getPlan, calculatePlan, savePlan, deletePlan, fetchAPI } from '../core/api.js';
 import { METRICS } from '../core/config.js';
 import { formatValue } from '../core/utils.js';
+import { venueNames } from '../core/bars.js';
 
-const VENUE_NAMES = {
-    'all': 'Все заведения',
-    'bolshoy': 'Большой пр. В.О',
-    'ligovskiy': 'Лиговский',
-    'kremenchugskaya': 'Кременчугская',
-    'varshavskaya': 'Варшавская'
-};
+// Ключ -> имя бара из таблицы баров сайта (core/bars.js); 'all' — «Все заведения».
+const VENUE_NAMES = venueNames();
 
 const MONTH_NAMES = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
     'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
@@ -639,15 +635,8 @@ class PlansViewer {
                 const monthNames = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
                                    'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
                 const monthName = monthNames[parseInt(month) - 1];
-                const venueNames = {
-                    'all': 'Все заведения',
-                    'bolshoy': 'Большой пр. В.О',
-                    'ligovskiy': 'Лиговский',
-                    'kremenchugskaya': 'Кременчугская',
-                    'varshavskaya': 'Варшавская'
-                };
                 if (this.modalPeriodDisplay) {
-                    this.modalPeriodDisplay.textContent = `${venueNames[venue] || venue} — ${monthName} ${year}`;
+                    this.modalPeriodDisplay.textContent = `${VENUE_NAMES[venue] || venue} — ${monthName} ${year}`;
                     this.modalPeriodDisplay.classList.remove('error');
                 }
 

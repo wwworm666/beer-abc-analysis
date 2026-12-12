@@ -10,42 +10,22 @@ from typing import Dict, List, Optional
 import os
 
 from core.storage_paths import get_data_path
+from core.venues_config import SITE_BARS
 
 
-# Маппинг названий баров из iiko API на ключи в daily_plans.json
-# ВАЖНО: daily_plans.json использует английские ключи: kremenchugskaya, bolshoy, varshavskaya, ligovskiy
-# Данные о реальной точке работы берутся из кассовых смен (/v2/cashshifts),
-# а не из attendance API (который возвращает только "Пивная культура").
-BAR_NAME_MAPPING = {
-    # === ИЗ КАССОВЫХ СМЕН (группы iiko) ===
-    # "Пивная культура" - это Кременчугская (основная точка, она же доставка)
-    'пивная культура': 'kremenchugskaya',
-    # Большой пр. В.О (в iiko с точкой после В.О)
-    'большой пр. в.о': 'bolshoy',
-    # Варшавская
-    'варшавская': 'varshavskaya',
-    # Лиговский
-    'лиговский': 'ligovskiy',
-    # Планерная (новая точка - пока без плана)
-    'планерная': 'planernaya',
-
-    # === LEGACY (из attendance API и других источников) ===
-    'пивной бутик': 'kremenchugskaya',
-    'пивной бутик кременчугская': 'kremenchugskaya',
-    'кременчугская': 'kremenchugskaya',
-    'кременчуг': 'kremenchugskaya',
-    'варшавка': 'varshavskaya',
-    'пивной бутик варшавская': 'varshavskaya',
-    'большой пр в.о.': 'bolshoy',
-    'большой': 'bolshoy',
-    'большой пр': 'bolshoy',
-    'большой проспект': 'bolshoy',
-    'пивной бутик большой': 'bolshoy',
-    'в.о.': 'bolshoy',
-    'во': 'bolshoy',
-    'лиговка': 'ligovskiy',
-    'пивной бутик лиговский': 'ligovskiy',
-}
+# Маппинг названий точек из iiko на ключи в daily_plans.json (kremenchugskaya, bolshoy, ...).
+# Данные о реальной точке работы берутся из кассовых смен (/v2/cashshifts), а не из
+# attendance API (который возвращает только "Пивная культура"). Имена точек в кассовых
+# сменах НЕ всегда совпадают с OLAP Store.Name: "Пивная культура" в сменах — это
+# Кременчугская (основная точка, она же доставка). Поэтому маппинг строится из таблицы
+# баров core/venues_config.SITE_BARS: группа касс (cash_name), имя склада iiko, имя на
+# сайте и старые написания из посещаемости (cash_aliases). Ключ — нормализованное имя.
+BAR_NAME_MAPPING = {}
+for _bar in SITE_BARS:
+    for _name in [_bar['cash_name'], _bar['iiko_name'], _bar['name']] + _bar['cash_aliases']:
+        BAR_NAME_MAPPING[_name.lower().strip()] = _bar['key']
+# Планерная — точка продаж iiko вне баров сети (своего плана нет): смены там -> 'planernaya'.
+BAR_NAME_MAPPING['планерная'] = 'planernaya'
 
 
 def normalize_bar_name(name: str) -> str:

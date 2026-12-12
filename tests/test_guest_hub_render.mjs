@@ -432,7 +432,7 @@ function jsonResponse(status, body) {
 
 // Загружает common.js в отдельном vm-контексте. dom=false — как в Node без
 // браузера (document нет), dom=true — с поддельным документом и узлами полосы.
-function loadCommon({ dom = false, storage = 'memory', respond } = {}) {
+function loadCommon({ dom = false, storage = 'memory', respond, scope } = {}) {
     const calls = [];
     const store = {};
     let localStorage;
@@ -457,6 +457,8 @@ function loadCommon({ dom = false, storage = 'memory', respond } = {}) {
         location: { search: '', pathname: '/content-plan', hash: '' },
         history: { replaceState() {}, pushState() {} },
     };
+    // Настройки страницы из shared/nav.html (таблица баров сайта) — если тест их передал.
+    if (scope) window.KULTURA_SCOPE = scope;
     const ids = {};
     let document;
     if (dom) {
@@ -514,8 +516,9 @@ test('GH отдаёт весь API из спецификации (п. 3)', () =>
 test('GH.BARS — ключи и порядок core/venues_config.PHYSICAL_VENUES, имена из спецификации', () => {
     const { GH } = loadCommon();
     const py = read('core/venues_config.py');
-    const m = /PHYSICAL_VENUES = \[([^\]]+)\]/.exec(py);
-    const keys = [...m[1].matchAll(/'([a-z]+)'/g)].map((x) => x[1]);
+    // Ключи — поле 'key' строк таблицы баров SITE_BARS, в её порядке (PHYSICAL_VENUES из неё же).
+    const keys = [...py.matchAll(/\{'key': '([a-z]+)'/g)].map((x) => x[1]);
+    assert.ok(keys.length >= 4, 'не нашёл строки таблицы баров в venues_config.py');
     assert.deepEqual(plain(GH.BARS.map((b) => b.key)), keys, 'ключи баров разошлись с venues_config');
     assert.deepEqual(plain(GH.BARS), [
         { key: 'bolshoy', name: 'Большой пр. В.О', short: 'ВО' },
@@ -530,6 +533,20 @@ test('GH.BARS — ключи и порядок core/venues_config.PHYSICAL_VENUE
     assert.equal(GH.barName('bolshoy'), 'Большой пр. В.О');
     assert.equal(GH.barShort('ligovskiy'), 'Лиг');
     assert.equal(GH.barShort('nowhere'), 'nowhere');
+});
+
+test('GH.BARS — из таблицы баров страницы (window.KULTURA_SCOPE.bars из shared/nav.html)', () => {
+    const bars = [
+        { key: 'bolshoy', name: 'Большой пр. В.О', short: 'ВО', iiko_name: 'Большой пр. В.О', bar_id: 'bar1' },
+        { key: 'newbar', name: 'Новый', short: 'Нов', iiko_name: 'Паб Новый', bar_id: 'bar9' },
+    ];
+    const { GH } = loadCommon({ scope: { bars } });
+    assert.deepEqual(plain(GH.BARS), [
+        { key: 'bolshoy', name: 'Большой пр. В.О', short: 'ВО' },
+        { key: 'newbar', name: 'Новый', short: 'Нов' },
+    ]);
+    assert.equal(GH.barName('newbar'), 'Новый');
+    assert.equal(GH.barShort('newbar'), 'Нов');
 });
 
 test('даты: fmtDate, fmtDateShort, fmtDateTime, monthLabel, weekday', () => {

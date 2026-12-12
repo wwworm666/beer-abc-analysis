@@ -14,6 +14,7 @@ from core.comparison_calculator import ComparisonCalculator
 from core.trends_analyzer import TrendsAnalyzer
 from core.export_manager import ExportManager
 from core.olap_reports import OlapReports
+from core.venues_config import SITE_BARS
 
 
 def get_git_commit_hash():
@@ -134,13 +135,8 @@ nomenclature_cache = {
     'expires_at': None
 }
 
-# Список баров
-BARS = [
-    "Большой пр. В.О",
-    "Лиговский",
-    "Кременчугская",
-    "Варшавская"
-]
+# Список баров: имена складов iiko (Store.Name) в порядке сети — из core/venues_config.
+BARS = [b['iiko_name'] for b in SITE_BARS]
 
 # Telegram бот
 TELEGRAM_BOT_ENABLED = False

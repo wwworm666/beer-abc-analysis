@@ -32,7 +32,7 @@ import threading
 import requests
 from dotenv import load_dotenv
 
-from core.venues_config import VENUES
+from core.venues_config import SITE_BARS, VENUES
 
 # Загружаем .env из каталога проекта (как config.py) — модуль самодостаточен и не
 # зависит от того, импортировался ли config ранее.
@@ -46,12 +46,8 @@ load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 # «Andr» (Андреевский, Васильевский остров) = бар «Большой пр. В.О» — единственный
 # оставшийся после трёх однозначных. Если устройство переедет в другой бар —
 # поправьте здесь (или задайте TUYA_DEVICE_MAP в .env).
-DEVICE_TO_VENUE = {
-    "bf8ab757f8944e3d8axvho": "bolshoy",          # «Andr»  -> Большой пр. В.О
-    "bf0f60c862cdea3c6ef4ns": "varshavskaya",     # «varsh» -> Варшавская
-    "bf3e8e6edadef4fe3c6duz": "ligovskiy",        # «lig»   -> Лиговский
-    "bf0ce7ccba0473fc0ecc0i": "kremenchugskaya",  # «krem»  -> Кременчугская
-}
+# Сами id — поле tuya_devices таблицы баров core/venues_config.SITE_BARS.
+DEVICE_TO_VENUE = {dev: b['key'] for b in SITE_BARS for dev in b['tuya_devices']}
 
 
 def _device_map():

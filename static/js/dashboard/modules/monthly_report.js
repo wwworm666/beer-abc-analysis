@@ -24,16 +24,22 @@
 
 import { fetchAPI } from '../core/api.js';
 import { formatMoney, formatNumber } from '../core/utils.js';
+import { siteBars } from '../core/bars.js';
 
-// Бары: ключ -> подпись + сигнатурный цвет (легенда сверху). Подписи — короткие имена из
-// таблицы баров полосы (KStrip.barInfo(ключ).short), здесь — запасные, если полосы нет.
-const BARS = [
-    { key: 'all', label: 'Все бары', color: '#D97757' },        // оранжевый
-    { key: 'bolshoy', label: 'ВО', color: '#D957A8' },           // розовый
-    { key: 'ligovskiy', label: 'Лиг', color: '#7BD957' },        // зелёный
-    { key: 'kremenchugskaya', label: 'Крем', color: '#D9B857' }, // жёлтый
-    { key: 'varshavskaya', label: 'Вар', color: '#57B8D9' },     // синий
-];
+// Сигнатурные цвета баров (легенда сверху). Цвет нужен каждому бару таблицы баров сайта —
+// это сверяет tests/test_bar_table.py; бар без цвета рисуется серым.
+const BAR_COLORS = {
+    all: '#D97757',              // оранжевый
+    bolshoy: '#D957A8',          // розовый
+    ligovskiy: '#7BD957',        // зелёный
+    kremenchugskaya: '#D9B857',  // жёлтый
+    varshavskaya: '#57B8D9',     // синий
+};
+const NO_COLOR = '#9CA3AF';
+// Бары — таблица баров сайта (core/bars.js): ключ -> подпись + цвет. Подписи — короткие
+// имена (в полосе — KStrip.barInfo(ключ).short).
+const BARS = [{ key: 'all', label: 'Все бары', color: BAR_COLORS.all }].concat(
+    siteBars().map((b) => ({ key: b.key, label: b.short, color: BAR_COLORS[b.key] || NO_COLOR })));
 
 // Бары для ЛИНЕЙНЫХ графиков (наложение): без всей сети — её сумма кратно выше
 // выручки/чеков отдельных баров и сплющивает их линии у нижней границы, ничего не

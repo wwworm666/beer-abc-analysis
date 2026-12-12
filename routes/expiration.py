@@ -21,6 +21,7 @@ from core.expiry_recommend import recommend
 from core.stock_consumption import WINDOW_DAYS, aggregate_consumption, window_meta
 from core.stock_snapshot import get_stock_snapshot, get_stocks_nomenclature
 from extensions import BARS
+from core.venues_config import SITE_BARS
 
 expiration_bp = Blueprint('expiration', __name__)
 
@@ -35,24 +36,11 @@ _BOARD_CACHE_LOCK = threading.Lock()
 _BASE_DIR = Path(__file__).resolve().parent.parent
 _CHZ_CACHE_FILE = _BASE_DIR / 'chz_test' / 'debug' / 'chz_stock.json'
 
-_BAR_ID_MAP = {
-    'Большой пр. В.О': 'bar1',
-    'Лиговский': 'bar2',
-    'Кременчугская': 'bar3',
-    'Варшавская': 'bar4',
-}
-_STORE_ID_MAP = {
-    'bar1': 'a4c88d1c-be9a-4366-9aca-68ddaf8be40d',
-    'bar2': '91d7d070-875b-4d98-a81c-ae628eca45fd',
-    'bar3': '1239d270-1bbe-f64f-b7ea-5f00518ef508',
-    'bar4': '1ebd631f-2e6d-4f74-8b32-0e54d9efd97d',
-}
-_BAR_KPP_MAP = {
-    'bar1': '780145001',
-    'bar2': '781645001',
-    'bar3': '784201001',
-    'bar4': '781045001',
-}
+# Бар -> склад -> КПП — из таблицы баров core/venues_config.SITE_BARS (как в routes/stocks.py).
+# КПП '' — у бара он не задан: своих партий ЧЗ нет, доска берёт партии юрлица («по юрлицу»).
+_BAR_ID_MAP = {b['iiko_name']: b['bar_id'] for b in SITE_BARS}
+_STORE_ID_MAP = {b['bar_id']: b['store_id'] for b in SITE_BARS}
+_BAR_KPP_MAP = {b['bar_id']: b['kpp'] or '' for b in SITE_BARS}
 _ID_TO_BAR = {v: k for k, v in _BAR_ID_MAP.items()}
 
 DAYS_IN_PERIOD = WINDOW_DAYS  # окно расхода задаёт снимок сети; здесь — только значение по умолчанию
@@ -161,9 +149,14 @@ def _shelf_batches(bar_batches: list[dict], stock: float) -> list[dict]:
 
 
 def _bar_batches_for(chz_item: dict, target_kpp: str | None):
-    """Партии этого GTIN для конкретного КПП (бара) или для всего юрлица."""
+    """Партии этого GTIN для конкретного КПП (бара) или для всего юрлица (None).
+
+    '' — у бара не задан КПП: своих партий нет (дальше сработает запасной вариант
+    «по юрлицу» с пометкой в интерфейсе)."""
     bar_count = 0
     bar_batches = []
+    if target_kpp == '':
+        return bar_count, bar_batches
     if target_kpp:
         for slot in chz_item.get('by_kpp', []):
             if slot.get('kpp') == target_kpp:

@@ -13,7 +13,8 @@ api.telegram.org не открывается.
 Отключение: TAPLIST_POLLING=0.
 
 ## Что умеет бот
-- Краны: /start, /taplist, /help — меню баров; /taplist1..4, /taplistall. С 2026-10-04 таплист —
+- Краны: /start, /taplist, /help — меню баров; /taplist1, /taplist2, … (номер из bar_id таблицы
+  баров), /taplistall. С 2026-10-04 таплист —
   из реестра Untappd (связь по GUID товара iiko, единственный источник правды) теми же строками,
   что «Таплист пятницы»: «{кран}. {пивоварня и название} — {стиль}, {крепость}%[, новинка]», имя —
   ссылка на Untappd (core/taplist_post.bar_message_html). Прежний справочник по названиям
@@ -31,7 +32,7 @@ api.telegram.org не открывается.
   подписчика, если он им делился}, created_at — время сообщения по Москве.
   /stop стирает телефон и в отзывах гостя (ReviewStore.clear_guest_phone).
 - Ссылки для QR-кодов: t.me/kult_taplist_bot?start=subscribe | review | review_<бар>
-  (бар — ключ сети: bolshoy, ligovskiy, kremenchugskaya, varshavskaya).
+  (бар — ключ сети из таблицы баров core/venues_config: bolshoy, ligovskiy, ...).
 - my_chat_member: гость заблокировал бота -> mark_blocked, разблокировал -> снять отметку.
 - Сразу после сохранения отзыва — уведомление владельцу (подписчикам бота
   kulturaopenclosed) в фоновом потоке: core/review_notify.notify_review_in_background,
@@ -121,6 +122,7 @@ import portalocker
 
 from core import guest_subscribers as gsubs
 from core import msk_time
+from core.venues_config import bar_id_field
 
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCK_PATH = os.path.join(_BASE_DIR, 'data', '.taplist_polling.lock')
@@ -130,20 +132,15 @@ HTTP_TIMEOUT = POLL_TIMEOUT + 15
 # my_chat_member — чтобы узнать о блокировке бота сразу, а не при следующей рассылке.
 ALLOWED_UPDATES = ['message', 'callback_query', 'my_chat_member']
 
-BAR_NAMES = {
-    'bar1': 'Большой пр. В.О',
-    'bar2': 'Лиговский',
-    'bar3': 'Кременчугская',
-    'bar4': 'Варшавская',
-}
+# Бары гостевого бота — из таблицы баров (core/venues_config.SITE_BARS): bar1… -> имя.
+BAR_NAMES = bar_id_field('name')
+# Команда таплиста бара: /taplist1 — bar1, /taplist2 — bar2… (номер из bar_id).
+TAPLIST_COMMANDS = {'taplist' + bar_id[len('bar'):]: bar_id for bar_id in BAR_NAMES}
 
 _COMMANDS = [
     {"command": "start", "description": "Кнопки баров"},
     {"command": "taplist", "description": "Выбрать бар"},
-    {"command": "taplist1", "description": "Большой пр. В.О"},
-    {"command": "taplist2", "description": "Лиговский"},
-    {"command": "taplist3", "description": "Кременчугская"},
-    {"command": "taplist4", "description": "Варшавская"},
+] + [{"command": cmd, "description": BAR_NAMES[bar_id]} for cmd, bar_id in TAPLIST_COMMANDS.items()] + [
     {"command": "taplistall", "description": "Все бары"},
     {"command": "subscribe", "description": "Подписаться на новости"},
     {"command": "review", "description": "Оставить отзыв"},
@@ -334,7 +331,7 @@ def consent_keyboard() -> dict:
 
 
 def _known_bars(bars) -> list:
-    """Выбор баров для кнопок: только известные ключи, все четыре -> [] (как normalize_bars)."""
+    """Выбор баров для кнопок: только известные ключи, все бары сети -> [] (как normalize_bars)."""
     chosen = [k for k in gsubs.BAR_KEYS if k in (bars or [])]
     return [] if len(chosen) == len(gsubs.BAR_KEYS) else chosen
 
@@ -658,8 +655,8 @@ def _plan_command(cmd, text, chat_id, private, dialog, flow, signup: bool = True
         payload = _start_payload(text) if cmd == 'start' else ''
         deep = _plan_deep_link(payload, chat_id) if (private and payload and signup) else None
         return pre + (deep if deep is not None else [_menu(chat_id, signup)])
-    if cmd in ('taplist1', 'taplist2', 'taplist3', 'taplist4'):
-        return pre + [{"op": "taplist", "chat_id": chat_id, "bar_id": "bar" + cmd[-1]}]
+    if cmd in TAPLIST_COMMANDS:
+        return pre + [{"op": "taplist", "chat_id": chat_id, "bar_id": TAPLIST_COMMANDS[cmd]}]
     if cmd == 'taplistall':
         return pre + [{"op": "taplist", "chat_id": chat_id, "bar_id": None}]
     if cmd in ('stop', 'unsubscribe'):

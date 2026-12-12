@@ -6,7 +6,7 @@
 План публикаций и рассылок на месяц. МАТЕРИАЛ — это тема/пост (название, текст,
 фото). РАЗМЕЩЕНИЕ — выход этого материала в конкретную площадку (Telegram-канал
 бара, Instagram сети, рассылка бота) в конкретный день и час. У одного материала
-может быть много размещений: «Октоберфест» — в четыре Telegram-канала баров и в
+может быть много размещений: «Октоберфест» — в Telegram-каналы всех баров и в
 Instagram сети.
 
 Этап «только интерфейс» (2026-09-26): хранение, статусы, проверки, предпросмотр,
@@ -417,6 +417,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 from core import content_beer, content_media, msk_time, taplist_gifs, taplist_post
 from core.json_store import atomic_write_json, file_lock
 from core.storage_paths import get_data_path
+from core.venues_config import SITE_BARS, bar_field
 
 SCHEMA_VERSION = 1
 DATA_FILE_NAME = 'content_plan.json'
@@ -425,20 +426,16 @@ DATA_FILE_NAME = 'content_plan.json'
 # Бары (ключи как в core/venues_config.PHYSICAL_VENUES), порядок отображения.
 # ---------------------------------------------------------------------------
 # where — бар во фразе поста («Пятничный таплист {где}!»): как его называют гости.
-BARS = (
-    {'key': 'bolshoy', 'name': 'Большой пр. В.О', 'short': 'ВО', 'where': 'на Васильевском'},
-    {'key': 'ligovskiy', 'name': 'Лиговский', 'short': 'Лиг', 'where': 'на Лиговском'},
-    {'key': 'kremenchugskaya', 'name': 'Кременчугская', 'short': 'Крем', 'where': 'на Кременчугской'},
-    {'key': 'varshavskaya', 'name': 'Варшавская', 'short': 'Вар', 'where': 'на Варшавской'},
-)
+# Строки — из таблицы баров core/venues_config.SITE_BARS.
+BARS = tuple({'key': b['key'], 'name': b['name'], 'short': b['short'], 'where': b['where']}
+             for b in SITE_BARS)
 BAR_KEYS = tuple(b['key'] for b in BARS)
 BAR_BY_KEY = {b['key']: b for b in BARS}
 BAR_ALL = 'all'                 # размещение на всю сеть (например, единый Instagram)
 BAR_ALL_NAME = 'Вся сеть'
 BAR_ALL_SHORT = 'Сеть'
 # Ключ бара → id бара в таплисте (core/taplist.BAR_NAMES).
-TAPLIST_BAR_IDS = {'bolshoy': 'bar1', 'ligovskiy': 'bar2',
-                   'kremenchugskaya': 'bar3', 'varshavskaya': 'bar4'}
+TAPLIST_BAR_IDS = bar_field('bar_id')
 
 # ---------------------------------------------------------------------------
 # Площадки. Числа — факты платформ (см. докстроку модуля).
@@ -628,7 +625,7 @@ MATERIAL_MEDIA_MAX = 20     # файлов у материала: 2 x макси
 LOG_MAX = 5000              # записей журнала (см. «Хранение» в докстроке)
 SHIFT_DAYS_MAX = 60         # сдвиг материала, дней в каждую сторону
 # Перенос размещений за раз (календарь): плашка — это размещения одного материала в одно время
-# на одной площадке, у таплиста на четыре бара — 4. 50 — с большим запасом, но не «весь план».
+# на одной площадке, у таплиста на все бары — по одному на бар. 50 — с большим запасом, но не «весь план».
 MOVE_MAX = 50
 YEAR_MIN, YEAR_MAX = 2020, 2100
 

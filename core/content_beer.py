@@ -79,12 +79,13 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 from core import taplist_post
 from core.taplist import full_taplist
+from core.venues_config import bar_field
 
 # Как бар назван в строке «Сегодня на N кране «…»». Лиговский — «Культура Каск» (бриф,
 # раздел бара: «Бар называется «Культура Каск»»), остальные — «Культура», как в
-# утверждённых владельцем постах октября 2026.
-BAR_POST_NAMES = {'bolshoy': 'Культуры', 'ligovskiy': 'Культуры Каск',
-                  'kremenchugskaya': 'Культуры', 'varshavskaya': 'Культуры'}
+# утверждённых владельцем постах октября 2026. Поле post_name таблицы баров
+# core/venues_config.SITE_BARS.
+BAR_POST_NAMES = bar_field('post_name')
 
 # Номер крана словом в предложном падеже: «на шестом кране». 24 — кранов на ВО (больше
 # всех в сети); дальше — «на кране № N».
@@ -258,7 +259,7 @@ class TapsContext:
     """Краны и реестр на один момент: строки бара, ключ сорта, известные имена.
 
     snapshot / registry — как у «Таплиста пятницы» (core/content_plan.load_live_data);
-    bar_ids — ключ бара -> id в таплисте (bar1..bar4); date_text — дата для текста о
+    bar_ids — ключ бара -> id в таплисте (bar_id: bar1, bar2, …); date_text — дата для текста о
     свежести кранов; error — краны не прочитались (тогда состояние no_data)."""
 
     def __init__(self, snapshot=None, registry=None, bar_ids=None, names=None,

@@ -631,8 +631,18 @@
         // вкладку МЕСЯЦА в таблицу бухгалтерии, и данными половины месяца её
         // затирать нельзя — сервер сверяет период с границами месяца
         let periodFrom = null, periodTo = null;
-        const LOCATIONS = ['Кременчугская', 'Варшавская', 'Лиговский', 'Большой пр В.О.'];
-        const LOC_SHORT = {'Кременчугская': 'Крем', 'Варшавская': 'Варш', 'Лиговский': 'Лиг', 'Большой пр В.О.': 'ВО'};
+        // Точки KPI-целей — имена баров в целях (kpi_name) и подписи персонала (short_staff) из
+        // таблицы баров сайта (core/venues_config.SITE_BARS; страница получает её из shared/nav.html
+        // как window.KULTURA_SCOPE.bars); порядок колонок — порядок таблицы. Запасной список —
+        // для страницы без таблицы, его сверяет tests/test_bar_table.py.
+        const KPI_BARS = (window.KULTURA_SCOPE && window.KULTURA_SCOPE.bars && window.KULTURA_SCOPE.bars.length)
+            ? window.KULTURA_SCOPE.bars
+            : [{ key: 'bolshoy', kpi_name: 'Большой пр В.О.', short_staff: 'ВО' },
+               { key: 'ligovskiy', kpi_name: 'Лиговский', short_staff: 'Лиг' },
+               { key: 'kremenchugskaya', kpi_name: 'Кременчугская', short_staff: 'Крем' },
+               { key: 'varshavskaya', kpi_name: 'Варшавская', short_staff: 'Варш' }];
+        const LOCATIONS = KPI_BARS.map(b => b.kpi_name);
+        const LOC_SHORT = Object.fromEntries(KPI_BARS.map(b => [b.kpi_name, b.short_staff]));
         const DEFAULT_KPI_KEYS = ['kpi1', 'kpi2', 'kpi3'];
         const MIN_KPI = 1;
         const MAX_KPI = 6;

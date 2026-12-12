@@ -3,8 +3,9 @@
 В карточке Яндекс Карт можно указать только одну ссылку на прайс-лист.
 """
 from core.taplist import BAR_NAMES
+from core.venues_config import BAR_IDS
 
-FEED_ORDER = ('bar1', 'bar2', 'bar3', 'bar4')
+FEED_ORDER = BAR_IDS   # порядок баров сети (core/venues_config)
 DRINKS_CATEGORY_ID = '100'
 # Меню кухни одно на все бары, поэтому и правки кухни общие: ключ 'kitchen'.
 # Правки пива — по бару: ключ 'bar1'…'bar4'.
