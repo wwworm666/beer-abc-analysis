@@ -12,7 +12,7 @@ docs/planning/period-widget-rollout.md, этапы 4 и 5; стандарт — 
    без кнопок «Рассчитать» / «Анализировать» (ответ владельца Р5), через общий запуск
    static/js/shared/strip_runner.js (пауза, отбрасывание устаревшего ответа).
 4. Node-проверки страниц (tests/test_strip_runner.mjs, tests/test_schedule_strip_runtime.mjs,
-   tests/test_cleanliness_strip_runtime.mjs) и синтаксис изменённых скриптов — когда node есть
+   tests/test_cleanliness_strip_runtime.mjs, tests/test_schedule_lanes_runtime.mjs) и синтаксис изменённых скриптов — когда node есть
    (в CI на ubuntu он есть).
 
 Шаблоны рендерятся голым Flask с core.scope.init_scope (как tests/test_scope.py): без app.py,
@@ -297,6 +297,11 @@ class NodeChecks(unittest.TestCase):
 
     def test_me_calendar_runtime(self):
         run = self.run_node('tests/test_me_calendar_runtime.mjs')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_schedule_lanes_runtime(self):
+        # сетка /schedule: статусы смен формой рамки, «Покрытие точек» строкой на точку
+        run = self.run_node('tests/test_schedule_lanes_runtime.mjs')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_changed_scripts_syntax(self):

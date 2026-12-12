@@ -1,5 +1,7 @@
 /* Экраны графика «kultura.os» — новая визуальная ДНК:
-     цвет = точка (бар), высота блока = смена (день/вечер), рамка = статус.
+     цвет = точка (бар), высота блока = смена (день/вечер), яркость = время
+     (прошедшая бледнее), форма рамки = статус (пунктир — ждёт факт, красная —
+     конфликт), сегодня — выделенный столбец дня.
    Три рендера на window.Schedule, всё из уже загруженного state (без новых
    запросов): renderLanes (полосы по людям), renderTodayBoard (сегодня вживую),
    renderMyShifts (мобильный «мои смены»). Источник идеи — Claude Design
@@ -32,7 +34,7 @@
     // getComputedStyle на каждый блок календаря — это десятки reflow.
     function themeTokens() {
         var t = { today: ACCENT, nofact: AMBER, conflict: RED,
-                  hairline: 'rgba(0,0,0,.08)', fillSoon: 0.5, fillDone: 0.92 };
+                  hairline: 'rgba(0,0,0,.08)', fillAhead: 0.9, fillPast: 0.5 };
         try {
             var cs = getComputedStyle(document.body);
             var pick = function (name, fallback) {
@@ -43,8 +45,8 @@
             t.nofact = pick('--sh-ring-nofact', t.nofact);
             t.conflict = pick('--sh-ring-conflict', t.conflict);
             t.hairline = pick('--sh-hairline', t.hairline);
-            t.fillSoon = parseFloat(pick('--sh-fill-soon', t.fillSoon)) || t.fillSoon;
-            t.fillDone = parseFloat(pick('--sh-fill-done', t.fillDone)) || t.fillDone;
+            t.fillAhead = parseFloat(pick('--sh-fill-ahead', t.fillAhead)) || t.fillAhead;
+            t.fillPast = parseFloat(pick('--sh-fill-past', t.fillPast)) || t.fillPast;
         } catch (e) { /* нет DOM/темы — работаем на фоллбэках */ }
         return t;
     }
@@ -96,23 +98,42 @@
         if (ds < today) return shift.fact_minutes != null ? 'done' : 'nofact';
         return 'soon';
     }
-    // Статус смены — кольцо вокруг блока (box-shadow): видно поверх любого цвета
-    // точки, в отличие от тонкой рамки. Сегодня — терракот, ждёт факт — янтарь,
-    // конфликт — красный. Отработана/предстоит — без кольца (различаются яркостью).
-    function statusRing(st) {
-        if (st === 'today') return '0 0 0 2px ' + TH.today;
-        if (st === 'nofact') return '0 0 0 2px ' + TH.nofact;
-        if (st === 'conflict') return '0 0 0 2px ' + TH.conflict;
+    // Статус смены — ФОРМОЙ рамки, а не оттенком. Раньше «сегодня», «ждёт факт» и
+    // «конфликт» были тремя тёплыми кольцами (терракот / янтарь / красный) одной
+    // толщины и на экране не различались. Теперь: ждёт факт — янтарный пунктир,
+    // конфликт (смена в день, когда просил выходной) — сплошная красная рамка; у
+    // остальных статусов рамки нет ('' — вызывающий ставит свою волосяную). «Сегодня» —
+    // не состояние смены, а день: его выделяет столбец (сетка) или рамка ячейки
+    // (календарь), сама смена рисуется как предстоящая. Одна функция для сетки,
+    // легенды и календаря — образец в легенде не разойдётся с клеткой.
+    function statusBorder(st) {
+        if (st === 'nofact') return '2px dashed ' + TH.nofact;
+        if (st === 'conflict') return '2px solid ' + TH.conflict;
         return '';
     }
-    function blockStyle(col, op, eve, st) {
-        var ring = statusRing(st);
-        return 'height:' + (eve ? '56%' : '100%') + ';background:' + rgba(col, op)
-            + ';border:1px solid ' + TH.hairline + (ring ? ';box-shadow:' + ring : '');
+    // Волосяная рамка блока в сетке без статуса (и у образцов легенды).
+    var EDGE = '1px solid rgba(0,0,0,.06)';
+    // Яркость = время: сегодня и впереди — ярко, прошедшая смена — бледнее
+    // (прозрачность заливки — токены темы --sh-fill-ahead / --sh-fill-past).
+    function fillAlpha(ds, today) {
+        return ds < today ? TH.fillPast : TH.fillAhead;
     }
-    // Прозрачность заливки блока по статусу — из токенов темы.
-    function fillOpacity(st) {
-        return st === 'soon' ? TH.fillSoon : TH.fillDone;
+    function blockStyle(col, op, eve, st) {
+        return 'height:' + (eve ? '56%' : '100%') + ';background:' + rgba(col, op)
+            + ';border:' + (statusBorder(st) || '1px solid ' + TH.hairline);
+    }
+    // Метка дыры в «Покрытии точек» (подвал сетки и легенда): капсула размера смены в
+    // красной обводке, внутри — цвета точек без дневной смены равными долями. Размер
+    // один при любом числе точек — строка ровная; рисуются только дыры, а не всё
+    // покрытие, иначе сигнал тонет среди закрытых точек. dims[i] — доля приглушена
+    // (выбран другой бар).
+    function holeMark(cols, dims) {
+        return '<span class="el-hcap">' + cols.map(function (c, i) {
+            // штриховка цветом точки — «пустое место этой точки», как штриховка выходного;
+            // сплошная заливка в красной рамке читалась бы как смена-конфликт
+            return '<span style="background:repeating-linear-gradient(135deg,' + c + ' 0 2.5px,'
+                + rgba(c, 0.22) + ' 2.5px 5px)' + (dims && dims[i] ? ';opacity:' + DIM : '') + '"></span>';
+        }).join('') + '</span>';
     }
 
     function empKey(shiftOrEmp) {
@@ -168,18 +189,19 @@
             var cells = days.map(function (x) {
                 var s = byDate[x.ds];
                 if (s) { run++; if (run > maxRun) maxRun = run; } else { run = 0; }
-                if (!s) return '<div class="ln-c"><span class="ln-empty"></span></div>';
+                var cCls = 'ln-c' + (x.today ? ' is-today' : '');
+                if (!s) return '<div class="' + cCls + '"><span class="ln-empty"></span></div>';
                 var st = shiftStatus(s, today);
                 var col = colorById(s.location_id);
                 var eve = isEvening(s);
-                var op = fillOpacity(st);
+                var op = fillAlpha(s.date, today);
                 var style = blockStyle(col, op, eve, st);
                 var loc = locById(s.location_id);
                 var title = emp.name + ' · ' + (loc ? loc.short_name || loc.name : '')
                     + ' · ' + (eve ? 'вечер' : 'день')
                     + (s.start_time ? ' · с ' + s.start_time : '')
                     + (s.fact_minutes != null ? ' · факт ' + S.minutesToHhMm(s.fact_minutes) : '');
-                return '<div class="ln-c"><span class="ln-slot"><span class="ln-blk" data-shift-id="' + esc(s.id)
+                return '<div class="' + cCls + '"><span class="ln-slot"><span class="ln-blk" data-shift-id="' + esc(s.id)
                     + '" title="' + esc(title) + '" style="' + style + '"></span></span></div>';
             }).join('');
 
@@ -350,8 +372,9 @@
     var DOW_HDR = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
 
     // Блок-смена внутри ячейки календаря (px, не %): высота — день/вечер,
-    // ширина — день/вечер, рамка-кольцо — статус (сегодня/ждёт факт/конфликт).
-    function calBarStyle(col, st, eve, flat) {
+    // ширина — день/вечер, форма рамки — статус (пунктир — ждёт факт, красная —
+    // конфликт), яркость — время.
+    function calBarStyle(col, st, eve, flat, past) {
         // flat — вид личной страницы /me: плотная плашка цвета точки без рамки
         // (макет владельца). Здесь только цвет и размер. Остальное делает CSS
         // страницы по классам ячейки (calendarHtml): прошедшая смена (.is-past)
@@ -361,16 +384,16 @@
             return 'width:100%;height:' + (eve ? '9px' : '17px')
                 + ';border-radius:5px;background:' + col;
         }
-        // Яркость: предстоящее (soon) — ярко, отработанное (done) — приглушённо.
-        // В тёмной теме все прозрачности поднимаются множителем: 18% цвета на
-        // тёмном фоне не видно вовсе, а «ждёт факт» — статус, требующий действия.
-        var k = TH.fillDone > 0.95 ? 1.6 : 1;
+        // Яркость = время, как в сетке: прошедшая смена (отработана, ждёт факт,
+        // прошедший конфликт) бледнее, сегодня и впереди — ярко. Статус — формой
+        // рамки (statusBorder): ждёт факт — пунктир, конфликт — красная. Сегодня
+        // рамкой плашки не отмечается: день уже обведён рамкой ячейки (.is-today).
+        // В тёмной теме прозрачности поднимаются множителем: 45% цвета на тёмном
+        // фоне почти не видно (тёмная тема узнаётся по токену --sh-fill-ahead = 1).
+        var k = TH.fillAhead > 0.95 ? 1.6 : 1;
         var a = function (v) { return Math.min(1, v * k); };
-        var bg = rgba(col, a(st === 'done' ? 0.45 : 0.9));
-        var bd = '1px solid ' + TH.hairline;
-        if (st === 'today') { bd = '2px solid ' + TH.today; bg = rgba(col, a(0.85)); }
-        else if (st === 'nofact') { bd = '2px solid ' + TH.nofact; bg = rgba(col, a(0.18)); }
-        else if (st === 'conflict') { bd = '2px solid ' + TH.conflict; bg = rgba(col, a(0.5)); }
+        var bg = rgba(col, a(past ? 0.45 : 0.9));
+        var bd = statusBorder(st) || '1px solid ' + TH.hairline;
         return 'width:' + (eve ? '58%' : '100%') + ';height:' + (eve ? '9px' : '17px')
             + ';background:' + bg + ';border:' + bd;
     }
@@ -468,14 +491,16 @@
         // Цвет колец — классами, не инлайном: у /me свои цвета колец (me.css),
         // и легенда обязана совпадать с тем, что нарисовано в ячейках.
         // Конфликт — только если он в месяце есть: редкий пункт не должен
-        // постоянно занимать строку.
+        // постоянно занимать строку. «Ждёт факт» на /me (flat) — кольцо ячейки
+        // (me.css), на /schedule — пунктирная рамка плашки (statusBorder).
         var hasConflict = mine.some(function (s) { return shiftStatus(s, today) === 'conflict'; });
         var legendHtml = '<div class="ms-leg">' + legVenues
             + '<span class="ms-lgi">высота — день/вечер</span>'
             + '<span class="ms-lgi">бледная — прошла</span>'
             + '<span class="ms-lgi ms-lg-today">кольцо — сегодня</span>'
-            + '<span class="ms-lgi ms-lg-nofact">кольцо — ждёт факт</span>'
-            + (hasConflict ? '<span class="ms-lgi ms-lg-conflict">кольцо — конфликт с выходным</span>' : '')
+            + '<span class="ms-lgi ms-lg-nofact">' + (opts.flatBars ? 'кольцо' : 'пунктир') + ' — ждёт факт</span>'
+            + (hasConflict ? '<span class="ms-lgi ms-lg-conflict">' + (opts.flatBars ? 'кольцо' : 'рамка')
+                + ' — конфликт с выходным</span>' : '')
             + '<span class="ms-lgi"><span class="ms-lgoff"></span>выходной по заявке</span>'
             + '</div>';
 
@@ -517,7 +542,8 @@
                 var inner;
                 if (s) {
                     var col = colorById(s.location_id), eve = isEvening(s);
-                    inner = '<span class="ms-cbar" style="' + calBarStyle(col, st, eve, opts.flatBars) + '"></span>';
+                    inner = '<span class="ms-cbar" style="'
+                        + calBarStyle(col, st, eve, opts.flatBars, ds < today) + '"></span>';
                 } else if (off) {
                     inner = '<span class="ms-coff"></span>';
                 } else {
@@ -649,7 +675,7 @@
         if (!host) return;
         var NEU = '#9a8f7f', SAMPLE = '#6f93a6';
 
-        // ТОЧКА — ЦВЕТ (из реальных локаций)
+        // ТОЧКА — ЦВЕТ (из реальных локаций) + дыра в «Покрытии точек» — это про точки
         var dots = S.state.locations.map(function (loc, i) {
             return '<div class="lg-item"><span class="lg-sq" style="background:' + locColor(loc, i)
                 + '"></span><span class="lg-t">' + esc(loc.short_name || loc.name) + '</span></div>';
@@ -665,19 +691,25 @@
             + '<div class="lg-item">' + slot('56%')
             + '<span class="lg-t">вечер <span class="lg-x">· 2-й бармен, с 18:00</span></span></div>';
 
-        // СТАТУС СМЕНЫ
-        var sts = [
-            { l: 'предстоит', s: 'ярко', r: '', o: 0.92 },
-            { l: 'отработана', s: 'факт есть, приглушена', r: '', o: 0.5 },
-            { l: 'сегодня', s: 'идёт', r: '0 0 0 2px ' + TH.today, o: 0.92 },
-            { l: 'ждёт факт', s: 'прошла без часов', r: '0 0 0 2px ' + TH.nofact, o: 0.5 },
-            { l: 'конфликт', s: 'просил выходной', r: '0 0 0 2px ' + TH.conflict, o: 0.92 }
-        ].map(function (x) {
-            return '<div class="lg-item"><span class="lg-sq" style="background:' + rgba(SAMPLE, x.o)
-                + ';border:1px solid rgba(0,0,0,.08)' + (x.r ? ';box-shadow:' + x.r : '')
-                + '"></span><span class="lg-t">' + x.l
-                + (x.s ? ' <span class="lg-x">· ' + x.s + '</span>' : '') + '</span></div>';
-        }).join('');
+        function item(sample, l, x) {
+            return '<div class="lg-item">' + sample + '<span class="lg-t">' + l
+                + (x ? ' <span class="lg-x">· ' + x + '</span>' : '') + '</span></div>';
+        }
+        // СТАТУС СМЕНЫ — образец рисуется тем же, что клетка сетки (statusBorder,
+        // fillAlpha, EDGE, столбец .is-today): легенда не покажет не то, что на экране.
+        function cell(alpha, st, today) {
+            return '<span class="lg-cell' + (today ? ' is-today' : '') + '"><span class="lg-sblk" style="background:'
+                + rgba(SAMPLE, alpha) + ';border:' + (statusBorder(st) || EDGE) + '"></span></span>';
+        }
+        var sts = item(cell(TH.fillAhead, ''), 'предстоит', 'ярко')
+            + item(cell(TH.fillPast, ''), 'отработана', 'факт есть, бледнее')
+            + item(cell(TH.fillPast, 'nofact'), 'ждёт факт', 'прошла без часов')
+            + item(cell(TH.fillAhead, 'conflict'), 'конфликт', 'просил выходной')
+            + item(cell(TH.fillAhead, '', true), 'сегодня', 'столбец дня выделен');
+
+        // Дыра в «Покрытии точек» — метка подвала сетки (holeMark), пунктом под точками
+        dots += '<div class="lg-item lg-gap">' + '<span class="lg-hcap">' + holeMark([SAMPLE]) + '</span>'
+            + '<span class="lg-t">дыра <span class="lg-x">· точка этого цвета без дневной смены</span></span></div>';
 
         // НАГРУЗКА
         var load = '<div class="lg-item"><span class="lg-gauge"><span style="width:100%;background:#5e8c4a"></span></span>'
@@ -686,7 +718,7 @@
             + '<span class="lg-t">переработка <span class="lg-x">· 6 смен подряд</span></span></div>'
             + '<div class="lg-item"><span class="lg-off"></span>'
             + '<span class="lg-t">обязательный выходной <span class="lg-x">· серый, кистью «Выходной»</span></span></div>'
-            + '<div class="lg-item"><span class="lg-dash"></span>'
+            + '<div class="lg-item"><span class="lg-cell"><span class="lg-blank"></span></span>'
             + '<span class="lg-t">пусто <span class="lg-x">· не назначен</span></span></div>';
 
         host.innerHTML = '<div class="lg-card">'
@@ -703,8 +735,9 @@
     // Та же ДНК, что в просмотре (цвет = точка, высота = день/вечер), но клетка
     // редактируема: страница (edit.js) держит «кисть» (точка + день/вечер) и
     // ластик и решает в onCell, что делать с кликом. Строка справа — гейдж
-    // 15/{смен} · 113/{факт ч}; снизу — «Покрытие точек» (по точке-цвету: дыра =
-    // красная обводка). Источник идеи — Claude Design «Редактор графика».
+    // 15/{смен} · 113/{факт ч}; снизу — «Покрытие точек»: одна строка, дыра — капсула
+    // в красной обводке с цветами точек без смены. Источник идеи — Claude Design
+    // «Редактор графика».
     function renderEditLanes(host, opts) {
         if (!host) return;
         opts = opts || {};
@@ -752,17 +785,18 @@
                 var dimmed = focus != null && s.location_id !== focus;
                 // ждёт факт: прошедшая смена без введённого факта часов (как в легенде)
                 var nofact = past && s.fact_minutes == null;
-                var bd = '1px solid rgba(0,0,0,.06)';
-                if (nofact) bd = '2px solid ' + TH.nofact;            // ждёт факт
-                if (x.ds === today) bd = '2px solid ' + TH.today;   // сегодня
-                if (off) bd = '2px solid ' + TH.conflict;                 // конфликт с выходным
+                // Статус — формой рамки (statusBorder): конфликт с выходным — красная,
+                // ждёт факт — пунктир. Сегодня у смены рамки нет: день выделен столбцом.
+                var bd = statusBorder(off ? 'conflict' : (nofact ? 'nofact' : '')) || EDGE;
                 var loc = locById(s.location_id);
                 var tip = (loc ? (loc.short_name || loc.name) : '') + ' · ' + (eve ? 'вечер' : 'день')
                     + (s.start_time ? ' · ' + s.start_time : '')
                     + (nofact ? ' · ждёт факт' : '') + (off ? ' · конфликт с выходным' : '');
-                // Яркость: предстоящее и сегодня — ярко, прошедшее (отработана/ждёт факт) — приглушённо.
+                // Яркость = время: предстоящее и сегодня — ярко, прошедшее (отработана/ждёт
+                // факт) — бледнее. Прозрачность — токены темы (fillAlpha), как у легенды.
                 var blk = '<span class="el-blk" style="height:' + (eve ? '9px' : '16px')
-                    + ';background:' + rgba(col, (past ? 0.5 : 0.9) * (dimmed ? DIM : 1)) + ';border:' + bd + '"></span>';
+                    + ';background:' + rgba(col, fillAlpha(x.ds, today) * (dimmed ? DIM : 1))
+                    + ';border:' + bd + '"></span>';
                 return '<div class="el-cell' + dayCls(x) + (dimmed ? ' is-dim' : (focus != null ? ' is-focus' : ''))
                     + '" data-emp="' + dataEmp + '" data-ds="' + x.ds
                     + '" data-day="' + x.d + '" data-shift-id="' + esc(s.id) + '" title="' + esc(tip) + '">' + blk + '</div>';
@@ -778,30 +812,40 @@
                 + '<span class="el-g2">' + NORM_HOURS + '/<b>' + hours + '</b> ч</span></div></div>';
         }).join('');
 
-        // подвал «Покрытие точек»: дыра = точка без дневной смены (сегодня и вперёд)
-        function covered(ds, locId) {
+        // Подвал «Покрытие точек» — одна строка. В клетке дня (сегодня и вперёд) —
+        // капсула-дыра (holeMark), если у каких-то точек нет дневной смены; все точки
+        // закрыты или день прошёл (прошлое не исправить) — клетка пустая. Раньше на день
+        // рисовались все точки сеткой 2×2 из точек 6px: пятая висела одна внизу, а дыра
+        // терялась среди закрытых точек. Строка на каждую точку (первая переделка
+        // 2026-12-12) оказалась перебором: пять строк цветных полос ради одного сигнала.
+        function hasDayShift(ds, locId) {
             return S.state.shifts.some(function (s) {
                 return s.date === ds && s.location_id === locId && !isEvening(s);
             });
         }
         var holeCount = 0;
         var cov = days.map(function (x) {
-            var future = x.ds >= today;
+            var cls = 'el-cov' + dayCls(x);
+            if (x.ds < today) return '<div class="' + cls + '"></div>';
+            var dd = pad2(x.d) + '.' + pad2(month);
             var miss = [];
-            var dots = locs.map(function (loc, i) {
-                var ok = covered(x.ds, loc.id);
-                if (!ok) { miss.push(loc.short_name || loc.name); if (future) holeCount++; }
-                var st = ok ? 'background:' + locColor(loc, i) + ';border:none'
-                    : (future ? 'background:#fff;border:1.5px solid ' + TH.conflict : 'background:#ece4d6;border:none');
-                if (focus != null && loc.id !== focus) st += ';opacity:.35';
-                return '<span class="el-cdot' + (focus != null && loc.id === focus ? ' is-focus' : '')
-                    + '" style="' + st + '"></span>';
-            }).join('');
-            var tip = (miss.length ? 'дыра: ' + miss.join(', ') : 'покрыто') + ' · ' + pad2(x.d) + '.' + pad2(month);
-            return '<div class="el-cov' + dayCls(x) + '" title="' + esc(tip) + '"><span class="el-cgrid">' + dots + '</span></div>';
+            locs.forEach(function (loc, i) {
+                if (!hasDayShift(x.ds, loc.id)) miss.push({ loc: loc, col: locColor(loc, i) });
+            });
+            if (!miss.length) {
+                return '<div class="' + cls + '" title="' + esc(dd + ' · у всех точек есть дневная смена') + '"></div>';
+            }
+            holeCount += miss.length;
+            var tip = dd + ' · нет дневной смены: '
+                + miss.map(function (m) { return m.loc.short_name || m.loc.name; }).join(', ');
+            return '<div class="' + cls + '" title="' + esc(tip) + '">'
+                + holeMark(miss.map(function (m) { return m.col; }),
+                    miss.map(function (m) { return focus != null && m.loc.id !== focus; }))
+                + '</div>';
         }).join('');
         var footer = '<div class="el-row el-foot"><div class="el-name">Покрытие точек'
-            + (holeCount ? '<span class="el-hole">' + holeCount + '</span>' : '') + '</div>'
+            + (holeCount ? '<span class="el-hole" title="Дыр сегодня и вперёд: точка без дневной смены">'
+                + holeCount + '</span>' : '') + '</div>'
             + '<div class="el-cells">' + cov + '</div><div class="el-gauge-h"></div></div>';
 
         var minW = 178 + dim * 38 + 104;

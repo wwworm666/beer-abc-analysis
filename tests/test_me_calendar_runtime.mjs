@@ -131,12 +131,26 @@ test('плоская плашка /me: только цвет и размер, я
     assert.match(me['26'].bar, /height:17px/, 'дневная смена — высокая плашка');
 });
 
-test('/schedule не задет: там статус по-прежнему рисует сама плашка', () => {
-    const sch = cells(render(boot({ dayOffs: DAYOFFS }), {}));
-    assert.match(sch['12'].bar, /border:2px solid/, 'ждёт факт — рамка на плашке');
-    assert.match(sch['23'].bar, /border:2px solid/, 'конфликт — рамка на плашке');
+test('/schedule: статус рисует сама плашка — формой рамки, яркость — время', () => {
+    // Три тёплых кольца одной толщины (сегодня / ждёт факт / конфликт) не различались
+    // на экране (2026-12-12): ждёт факт — пунктир, конфликт — сплошная, у «сегодня»
+    // рамки нет — день обводит ячейка (.ms-cell.is-today).
+    const schHtml = render(boot({ dayOffs: DAYOFFS }), {});
+    const sch = cells(schHtml);
+    assert.match(sch['12'].bar, /border:2px dashed/, 'ждёт факт — пунктирная рамка на плашке');
+    assert.match(sch['23'].bar, /border:2px solid/, 'конфликт — сплошная рамка на плашке');
+    assert.doesNotMatch(sch['26'].bar, /border:2px/, 'сегодня — без рамки статуса на плашке');
+    assert.ok(sch['26'].cls.has('is-today'), 'сегодня отмечает ячейка');
     assert.match(sch['18'].bar, /rgba\([^)]*,0\.45\)/, 'отработана — приглушена');
+    assert.match(sch['12'].bar, /rgba\([^)]*,0\.45\)/, 'ждёт факт — прошла, тоже приглушена');
     assert.match(sch['29'].bar, /rgba\([^)]*,0\.9\)/, 'предстоит — ярко');
+    assert.match(sch['26'].bar, /rgba\([^)]*,0\.9\)/, 'сегодня — ярко, как предстоящая');
+    assert.match(schHtml, /class="ms-lgi ms-lg-nofact">пунктир — ждёт факт/,
+        'на /schedule «ждёт факт» — пунктир, легенда говорит то же');
+    assert.match(schHtml, /class="ms-lgi ms-lg-conflict">рамка — конфликт с выходным/,
+        'на /schedule конфликт — рамка плашки, а не кольцо ячейки');
+    assert.match(scheduleCss, /\.ms-cell\.is-today\.is-sel\s*\{[^}]*var\(--accent\)/,
+        'выбор (по умолчанию — сегодня) не должен гасить рамку «сегодня»');
 });
 
 // ---------------------------------------------------------------- легенда
@@ -149,7 +163,8 @@ test('легенда: кольца классами, без инлайновог
 });
 
 test('легенда: пункт о конфликте — только если конфликт в месяце есть', () => {
-    assert.match(meHtml, /ms-lg-conflict/);
+    assert.match(meHtml, /class="ms-lgi ms-lg-conflict">кольцо — конфликт с выходным/,
+        'на /me конфликт — кольцо ячейки');
     const calm = render(boot({ dayOffs: [DAYOFFS[1]] }), ME_OPTS);
     assert.doesNotMatch(calm, /ms-lg-conflict/);
 });
