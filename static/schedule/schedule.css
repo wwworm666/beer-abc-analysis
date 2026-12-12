@@ -76,8 +76,6 @@ a.fb-ghost { text-decoration: none; }
 .tb-card.is-dim { opacity: .55; }
 .pf-table th.pf-focus { color: var(--accent); }
 .pf-table td.pf-focus { background: var(--accent-light); }
-.el-cov-row.is-focus .el-cv-nm { color: var(--accent); font-weight: 700; }
-.el-cov-row.is-dim .el-cv, .el-cov-row.is-dim .el-cv-sw, .el-cov-row.is-dim .el-cv-n { opacity: .35; }
 
 /* ==================== Двухколоночная раскладка ==================== */
 /* Широкий экран: сетка слева, справочный рейл (нагрузка + сводка) справа —
@@ -1387,6 +1385,9 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
    и тот же столбец «сегодня» — легенда совпадает с экраном. */
 .lg-cell { width: 34px; height: 26px; flex: none; display: flex; align-items: center; justify-content: center; }
 .lg-sblk { width: 26px; height: 16px; border-radius: 5px; box-sizing: border-box; }
+/* Дыра покрытия в колонке точек: отступ сверху отделяет её от списка точек. */
+.lg-gap { margin-top: 14px; }
+.lg-hcap { width: 30px; flex: none; display: flex; justify-content: center; }
 .lg-slot { width: 26px; height: 22px; display: flex; align-items: flex-end; flex: none; }
 .lg-blk { width: 100%; border-radius: 5px; }
 .lg-gauge { width: 40px; height: 6px; border-radius: 3px; background: var(--bg-tertiary); overflow: hidden; flex: none; }
@@ -1469,29 +1470,19 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
 .el-gauge { width: 104px; flex: none; padding: 7px 10px; display: flex; flex-direction: column;
     align-items: flex-end; justify-content: center; line-height: 1.25; }
 .el-g1, .el-g2 { font-size: 0.62rem; color: var(--text-tertiary); white-space: nowrap; }
-/* Подвал «Покрытие точек»: шапка (подпись + счёт дыр) и строка на каждую точку. */
-.el-foot { background: var(--bg-tertiary); }
-.el-foot-h { border-top: 2px solid var(--border-color); }
-.el-foot-h .el-name { align-items: flex-end; font-size: 0.62rem; font-weight: 700;
-    letter-spacing: .05em; color: var(--text-tertiary); padding-top: 8px; padding-bottom: 4px; }
-.el-foot-h .el-gauge-h { padding-top: 8px; padding-bottom: 4px; }
-.el-hole { font-size: 0.55rem; font-weight: 700; letter-spacing: 0; color: #fff;
-    background: var(--danger, #c0492f); border-radius: 7px; padding: 1px 6px; margin-left: 6px; }
-.el-cov { width: 38px; flex: none; border-left: 1px solid var(--border-light);
+/* Подвал «Покрытие точек» — одна строка: в клетке дня только дыры. */
+.el-foot { border-top: 2px solid var(--border-color); background: var(--bg-tertiary); }
+.el-foot .el-name { font-size: 0.62rem; font-weight: 600; color: var(--text-tertiary); }
+.el-hole { font-size: 0.55rem; font-weight: 700; color: #fff; background: var(--danger, #c0492f);
+    border-radius: 7px; padding: 1px 6px; margin-left: 6px; }
+.el-cov { width: 38px; flex: none; height: 32px; border-left: 1px solid var(--border-light);
     display: flex; align-items: center; justify-content: center; }
-.el-cov-row .el-cov { height: 22px; }
-.el-cov-row .el-name { padding-top: 0; padding-bottom: 0; gap: 7px; }
-.el-cv-sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
-.el-cv-nm { font-size: 0.7rem; color: var(--text-secondary); white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis; }
-.el-cov-row .el-gauge { padding-top: 0; padding-bottom: 0; }   /* счёт дыр не растягивает строку */
-.el-cv-n { font-size: 0.62rem; font-weight: 600; color: var(--sh-ring-conflict); white-space: nowrap; }
-/* Метка клетки: есть дневная смена — полоса цвета точки; дыра впереди — красная
-   обводка с лёгкой подложкой; прошедший день без смены — серый штрих. */
-.el-cv { display: block; width: 26px; height: 10px; border-radius: 3px; box-sizing: border-box; }
-.el-cv-hole { border: 1.5px solid var(--sh-ring-conflict);
-    background: color-mix(in srgb, var(--sh-ring-conflict) 12%, transparent); }
-.el-cv-gap { width: 10px; height: 2px; border-radius: 2px; background: var(--border-color); }
+/* Дыра: капсула размера смены в красной обводке, внутри — штриховка цветами точек без
+   дневной смены равными долями (щель в 1px между долями — фон). Одна точка — капсула целиком
+   в её штриховке. Ширина постоянная при любом числе долей: строка ровная. */
+.el-hcap { display: flex; gap: 1px; width: 26px; height: 12px; border-radius: 4px; overflow: hidden;
+    background: var(--bg-secondary); box-shadow: 0 0 0 2px var(--sh-ring-conflict); }
+.el-hcap > span { flex: 1; }
 
 /* Полный график на телефоне (body.ms-fullview): месячная сетка не влезает по ширине,
    поэтому колонку с сотрудником ЗАМОРАЖИВАЕМ слева (видно, кто это, при горизонтальной
@@ -1511,13 +1502,11 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
     }
     .el-foot .el-name { background: var(--bg-tertiary); }
     .el-nm { display: none; }                       /* только бейдж-инициалы */
-    .el-head .el-name, .el-foot .el-name {          /* «СОТРУДНИК»/«Покрытие точек»/точки — скрыть подпись */
+    .el-head .el-name, .el-foot .el-name {          /* «СОТРУДНИК»/«Покрытие точек» — скрыть подпись */
         font-size: 0; padding-left: 4px; padding-right: 4px;
     }
     .el-cell, .el-dh, .el-cov { width: 28px; }
-    .el-blk, .el-dayoff-blk, .el-cv:not(.el-cv-gap) { width: 18px; }
-    .el-cov-row .el-name { justify-content: center; }   /* на телефоне от точки — только цвет */
-    .el-cv-nm { display: none; }
+    .el-blk, .el-dayoff-blk, .el-hcap { width: 18px; }
     .el-gauge, .el-gauge-h { display: none; }       /* план/факт скрыт на телефоне ради ширины */
 }
 

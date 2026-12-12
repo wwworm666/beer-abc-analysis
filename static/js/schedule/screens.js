@@ -122,20 +122,18 @@
         return 'height:' + (eve ? '56%' : '100%') + ';background:' + rgba(col, op)
             + ';border:' + (statusBorder(st) || '1px solid ' + TH.hairline);
     }
-    // Метка клетки «Покрытия точек» (подвал сетки и легенда): ok — у точки есть
-    // дневная смена (цвет точки, яркость по времени); hole — дыра: сегодня или
-    // впереди нет дневной смены (красная обводка, идёт в счёт дыр); gap — прошедший
-    // день без дневной смены (серый штрих: прошлое не исправить, в счёт не идёт).
-    function covMark(kind, col, alpha) {
-        if (kind === 'ok') return '<span class="el-cv" style="background:' + rgba(col, alpha) + '"></span>';
-        return '<span class="el-cv el-cv-' + (kind === 'hole' ? 'hole' : 'gap') + '"></span>';
-    }
-    // 1 дыра, 2 дыры, 5 дыр, 21 дыра.
-    function holesWord(n) {
-        var m10 = n % 10, m100 = n % 100;
-        if (m10 === 1 && m100 !== 11) return 'дыра';
-        if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'дыры';
-        return 'дыр';
+    // Метка дыры в «Покрытии точек» (подвал сетки и легенда): капсула размера смены в
+    // красной обводке, внутри — цвета точек без дневной смены равными долями. Размер
+    // один при любом числе точек — строка ровная; рисуются только дыры, а не всё
+    // покрытие, иначе сигнал тонет среди закрытых точек. dims[i] — доля приглушена
+    // (выбран другой бар).
+    function holeMark(cols, dims) {
+        return '<span class="el-hcap">' + cols.map(function (c, i) {
+            // штриховка цветом точки — «пустое место этой точки», как штриховка выходного;
+            // сплошная заливка в красной рамке читалась бы как смена-конфликт
+            return '<span style="background:repeating-linear-gradient(135deg,' + c + ' 0 2.5px,'
+                + rgba(c, 0.22) + ' 2.5px 5px)' + (dims && dims[i] ? ';opacity:' + DIM : '') + '"></span>';
+        }).join('') + '</span>';
     }
 
     function empKey(shiftOrEmp) {
@@ -501,7 +499,8 @@
             + '<span class="ms-lgi">бледная — прошла</span>'
             + '<span class="ms-lgi ms-lg-today">кольцо — сегодня</span>'
             + '<span class="ms-lgi ms-lg-nofact">' + (opts.flatBars ? 'кольцо' : 'пунктир') + ' — ждёт факт</span>'
-            + (hasConflict ? '<span class="ms-lgi ms-lg-conflict">кольцо — конфликт с выходным</span>' : '')
+            + (hasConflict ? '<span class="ms-lgi ms-lg-conflict">' + (opts.flatBars ? 'кольцо' : 'рамка')
+                + ' — конфликт с выходным</span>' : '')
             + '<span class="ms-lgi"><span class="ms-lgoff"></span>выходной по заявке</span>'
             + '</div>';
 
@@ -676,7 +675,7 @@
         if (!host) return;
         var NEU = '#9a8f7f', SAMPLE = '#6f93a6';
 
-        // ТОЧКА — ЦВЕТ (из реальных локаций)
+        // ТОЧКА — ЦВЕТ (из реальных локаций) + дыра в «Покрытии точек» — это про точки
         var dots = S.state.locations.map(function (loc, i) {
             return '<div class="lg-item"><span class="lg-sq" style="background:' + locColor(loc, i)
                 + '"></span><span class="lg-t">' + esc(loc.short_name || loc.name) + '</span></div>';
@@ -708,11 +707,9 @@
             + item(cell(TH.fillAhead, 'conflict'), 'конфликт', 'просил выходной')
             + item(cell(TH.fillAhead, '', true), 'сегодня', 'столбец дня выделен');
 
-        // ПОКРЫТИЕ ТОЧЕК — метки подвала сетки (covMark)
-        function cov(kind) { return '<span class="lg-cell">' + covMark(kind, SAMPLE, TH.fillAhead) + '</span>'; }
-        var covLg = item(cov('ok'), 'есть дневная смена', '')
-            + item(cov('hole'), 'дыра', 'нет дневной смены')
-            + item(cov('gap'), 'прошло', 'смены не было');
+        // Дыра в «Покрытии точек» — метка подвала сетки (holeMark), пунктом под точками
+        dots += '<div class="lg-item lg-gap">' + '<span class="lg-hcap">' + holeMark([SAMPLE]) + '</span>'
+            + '<span class="lg-t">дыра <span class="lg-x">· точка этого цвета без дневной смены</span></span></div>';
 
         // НАГРУЗКА
         var load = '<div class="lg-item"><span class="lg-gauge"><span style="width:100%;background:#5e8c4a"></span></span>'
@@ -729,7 +726,6 @@
             + '<div class="lg-col"><div class="lg-h">СМЕНА — ВЫСОТА</div>' + height + '</div>'
             + '<div class="lg-col"><div class="lg-h">СТАТУС СМЕНЫ</div>' + sts + '</div>'
             + '<div class="lg-col"><div class="lg-h">НАГРУЗКА</div>' + load + '</div>'
-            + '<div class="lg-col"><div class="lg-h">ПОКРЫТИЕ ТОЧЕК</div>' + covLg + '</div>'
             + '</div>';
     }
 
@@ -739,8 +735,9 @@
     // Та же ДНК, что в просмотре (цвет = точка, высота = день/вечер), но клетка
     // редактируема: страница (edit.js) держит «кисть» (точка + день/вечер) и
     // ластик и решает в onCell, что делать с кликом. Строка справа — гейдж
-    // 15/{смен} · 113/{факт ч}; снизу — «Покрытие точек»: строка на каждую точку,
-    // дыра = красная обводка. Источник идеи — Claude Design «Редактор графика».
+    // 15/{смен} · 113/{факт ч}; снизу — «Покрытие точек»: одна строка, дыра — капсула
+    // в красной обводке с цветами точек без смены. Источник идеи — Claude Design
+    // «Редактор графика».
     function renderEditLanes(host, opts) {
         if (!host) return;
         opts = opts || {};
@@ -815,48 +812,41 @@
                 + '<span class="el-g2">' + NORM_HOURS + '/<b>' + hours + '</b> ч</span></div></div>';
         }).join('');
 
-        // Подвал «Покрытие точек»: строка на каждую точку, клетка дня — есть ли у точки
-        // дневная смена (covMark). Дыра считается сегодня и вперёд: прошлое не исправить.
-        // Раньше на день была сетка 2×2 из точек 6px без подписей: пятая точка висела
-        // одна внизу, какой бар где — не прочитать. Строка с именем точки читается
-        // при любом числе баров, а дыры точки видны подряд по месяцу.
-        function dayStaff(ds, locId) {
-            return S.state.shifts.filter(function (s) {
+        // Подвал «Покрытие точек» — одна строка. В клетке дня (сегодня и вперёд) —
+        // капсула-дыра (holeMark), если у каких-то точек нет дневной смены; все точки
+        // закрыты или день прошёл (прошлое не исправить) — клетка пустая. Раньше на день
+        // рисовались все точки сеткой 2×2 из точек 6px: пятая висела одна внизу, а дыра
+        // терялась среди закрытых точек. Строка на каждую точку (первая переделка
+        // 2026-12-12) оказалась перебором: пять строк цветных полос ради одного сигнала.
+        function hasDayShift(ds, locId) {
+            return S.state.shifts.some(function (s) {
                 return s.date === ds && s.location_id === locId && !isEvening(s);
-            }).map(function (s) { return S.employeeShortName(s.employee_name); });
+            });
         }
-        var holeTotal = 0;
-        var covRows = locs.map(function (loc, i) {
-            var col = locColor(loc, i), nm = loc.short_name || loc.name, holes = 0;
-            var cells = days.map(function (x) {
-                var who = dayStaff(x.ds, loc.id);
-                var kind = who.length ? 'ok' : (x.ds >= today ? 'hole' : 'gap');
-                if (kind === 'hole') holes++;
-                var tip = nm + ' · ' + pad2(x.d) + '.' + pad2(month) + ' · '
-                    + (kind === 'ok' ? 'день: ' + who.join(', ')
-                        : (kind === 'hole' ? 'дыра: нет дневной смены' : 'дневной смены не было'));
-                return '<div class="el-cov' + dayCls(x) + '" title="' + esc(tip) + '">'
-                    + covMark(kind, col, fillAlpha(x.ds, today)) + '</div>';
-            }).join('');
-            holeTotal += holes;
-            // выбран бар: его строка выделена, остальные приглушены (как смены в сетке)
-            var fCls = focus == null ? '' : (loc.id === focus ? ' is-focus' : ' is-dim');
-            return '<div class="el-row el-foot el-cov-row' + fCls + '">'
-                + '<div class="el-name"><span class="el-cv-sw" style="background:' + col + '"></span>'
-                + '<span class="el-cv-nm">' + esc(nm) + '</span></div>'
-                + '<div class="el-cells">' + cells + '</div>'
-                + '<div class="el-gauge el-cv-n">' + (holes ? holes + ' ' + holesWord(holes) : '') + '</div></div>';
+        var holeCount = 0;
+        var cov = days.map(function (x) {
+            var cls = 'el-cov' + dayCls(x);
+            if (x.ds < today) return '<div class="' + cls + '"></div>';
+            var dd = pad2(x.d) + '.' + pad2(month);
+            var miss = [];
+            locs.forEach(function (loc, i) {
+                if (!hasDayShift(x.ds, loc.id)) miss.push({ loc: loc, col: locColor(loc, i) });
+            });
+            if (!miss.length) {
+                return '<div class="' + cls + '" title="' + esc(dd + ' · у всех точек есть дневная смена') + '"></div>';
+            }
+            holeCount += miss.length;
+            var tip = dd + ' · нет дневной смены: '
+                + miss.map(function (m) { return m.loc.short_name || m.loc.name; }).join(', ');
+            return '<div class="' + cls + '" title="' + esc(tip) + '">'
+                + holeMark(miss.map(function (m) { return m.col; }),
+                    miss.map(function (m) { return focus != null && m.loc.id !== focus; }))
+                + '</div>';
         }).join('');
-        // Шапка подвала: подпись и общий счёт дыр; клетки — пустые, чтобы столбец
-        // «сегодня» шёл через всю сетку без разрыва.
-        var covHead = '<div class="el-row el-foot el-foot-h"><div class="el-name">ПОКРЫТИЕ ТОЧЕК'
-            + (holeTotal ? '<span class="el-hole" title="Дыр сегодня и вперёд: точка без дневной смены">'
-                + holeTotal + '</span>' : '') + '</div>'
-            + '<div class="el-cells">' + days.map(function (x) {
-                return '<div class="el-cov' + dayCls(x) + '"></div>';
-            }).join('') + '</div>'
-            + '<div class="el-gauge-h">' + (holeTotal ? 'ДЫРЫ' : '') + '</div></div>';
-        var footer = covHead + covRows;
+        var footer = '<div class="el-row el-foot"><div class="el-name">Покрытие точек'
+            + (holeCount ? '<span class="el-hole" title="Дыр сегодня и вперёд: точка без дневной смены">'
+                + holeCount + '</span>' : '') + '</div>'
+            + '<div class="el-cells">' + cov + '</div><div class="el-gauge-h"></div></div>';
 
         var minW = 178 + dim * 38 + 104;
         host.innerHTML = '<div class="el-wrap"><div class="el-tbl" style="min-width:' + minW + 'px">'

@@ -147,6 +147,8 @@ test('/schedule: статус рисует сама плашка — формо�
     assert.match(sch['26'].bar, /rgba\([^)]*,0\.9\)/, 'сегодня — ярко, как предстоящая');
     assert.match(schHtml, /class="ms-lgi ms-lg-nofact">пунктир — ждёт факт/,
         'на /schedule «ждёт факт» — пунктир, легенда говорит то же');
+    assert.match(schHtml, /class="ms-lgi ms-lg-conflict">рамка — конфликт с выходным/,
+        'на /schedule конфликт — рамка плашки, а не кольцо ячейки');
     assert.match(scheduleCss, /\.ms-cell\.is-today\.is-sel\s*\{[^}]*var\(--accent\)/,
         'выбор (по умолчанию — сегодня) не должен гасить рамку «сегодня»');
 });
@@ -161,7 +163,8 @@ test('легенда: кольца классами, без инлайновог
 });
 
 test('легенда: пункт о конфликте — только если конфликт в месяце есть', () => {
-    assert.match(meHtml, /ms-lg-conflict/);
+    assert.match(meHtml, /class="ms-lgi ms-lg-conflict">кольцо — конфликт с выходным/,
+        'на /me конфликт — кольцо ячейки');
     const calm = render(boot({ dayOffs: [DAYOFFS[1]] }), ME_OPTS);
     assert.doesNotMatch(calm, /ms-lg-conflict/);
 });

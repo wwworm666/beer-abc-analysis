@@ -1,6 +1,7 @@
 /**
  * Сетка графика «сотрудник × день» (/schedule): статусы смен различаются формой,
- * «Покрытие точек» — строка на каждую точку, легенда рисует то же, что сетка.
+ * «Покрытие точек» — одна строка, где в клетке дня рисуются только дыры;
+ * легенда рисует то же, что сетка.
  *
  *     node tests/test_schedule_lanes_runtime.mjs
  *
@@ -10,7 +11,9 @@
  * Зачем (2026-12-12, жалоба владельца «плохо видно, не симметрично, статус смен
  * практически не различается»): «сегодня», «ждёт факт» и «конфликт» были тремя
  * тёплыми кольцами одной толщины, а покрытие — сеткой 2×2 из точек 6px, где пятая
- * точка (бар «Марата») висела одна внизу. Тест держит новую раскладку.
+ * точка (бар «Марата») висела одна внизу. Первая переделка — строка на каждую точку —
+ * вышла «очень широким блоком, перебор»: теперь одна строка, дыра — капсула
+ * размера смены в красной обводке с цветами точек, у которых нет дневной смены.
  */
 
 import assert from 'node:assert/strict';
@@ -41,12 +44,15 @@ function test(name, fn) {
 // ---------------------------------------------------------------- стенд
 const TODAY = '2026-12-12';
 const LOCATIONS = [
-    { id: 1, name: 'Варшавская', short_name: 'Вар', venue_key: 'varshavskaya' },   // #6f93a6
-    { id: 2, name: 'Большой', short_name: 'ВО', venue_key: 'bolshoy' },             // #c08f9b
+    { id: 1, name: 'Варшавская', short_name: 'Вар', venue_key: 'varshavskaya' },
+    { id: 2, name: 'Большой', short_name: 'ВО', venue_key: 'bolshoy' },
     { id: 3, name: 'Кременчугская', short_name: 'Крем', venue_key: 'kremenchugskaya' },
     { id: 4, name: 'Лиговский', short_name: 'Лиг', venue_key: 'ligovskiy' },
     { id: 7, name: 'Марата', short_name: 'Марата', venue_key: 'marata' }
 ];
+// цвета точек (BAR_COLORS в screens.js)
+const COL = { 'Вар': '#6f93a6', 'ВО': '#c08f9b', 'Крем': '#c3a55f', 'Лиг': '#7d9b6b', 'Марата': '#76599a' };
+const cols = (...names) => names.map((n) => COL[n]);
 const A = 'Иванова Анна', P = 'Петров Пётр';
 
 function shift(id, emp, name, day, loc, opts = {}) {
@@ -87,9 +93,11 @@ function boot(bar) {
 function host() {
     return { innerHTML: '', querySelectorAll: () => [], style: { setProperty() {}, removeProperty() {} } };
 }
-function lanes(bar) {
+function lanes(bar, extraShifts) {
     const h = host();
-    boot(bar).renderEditLanes(h, {});
+    const S = boot(bar);
+    if (extraShifts) S.state.shifts = S.state.shifts.concat(extraShifts);
+    S.renderEditLanes(h, {});
     return h.innerHTML;
 }
 function legend() {
@@ -108,24 +116,42 @@ function blocks(html) {
 }
 const borderOf = (style) => (/border:([^;]*)/.exec(style) || [])[1];
 
-// [{ name, cls, cells, holes, gaps, ok, count }]
-function covRows(html) {
-    return html.split('<div class="el-row el-foot el-cov-row').slice(1).map((chunk) => {
-        const row = chunk.split('<div class="el-row')[0];
+// Метка дыры целиком: <span class="el-hcap"> + доли + </span>
+const CAP_RE = /<span class="el-hcap">(?:<span style="[^"]*"><\/span>)*<\/span>/;
+// доли капсулы: [{ color, dim, hatch }]
+function segs(cap) {
+    return [...cap.matchAll(/<span style="([^"]*)"><\/span>/g)].map((m) => ({
+        color: (/(#[0-9a-f]{6})/.exec(m[1]) || [])[1],
+        dim: /opacity:0\.35/.test(m[1]),
+        hatch: /repeating-linear-gradient\(135deg,/.test(m[1])
+    }));
+}
+// клетки подвала по дням: [{ cls, title, cap, segs }], cap/segs = null, если дыры нет
+function covCells(html) {
+    const foot = html.split('<div class="el-row el-foot">');
+    assert.equal(foot.length, 2, 'подвал «Покрытие точек» — ровно одна строка');
+    const cells = foot[1].split('<div class="el-cells">')[1].split('<div class="el-gauge-h">')[0];
+    return cells.split('<div class="el-cov').slice(1).map((chunk) => {
+        const cap = CAP_RE.exec(chunk);
         return {
-            cls: /^([^"]*)"/.exec(row)[1],
-            name: /<span class="el-cv-nm">([^<]*)<\/span>/.exec(row)[1],
-            cells: (row.match(/<div class="el-cov[ "]/g) || []).length,
-            holes: (row.match(/el-cv el-cv-hole/g) || []).length,
-            gaps: (row.match(/el-cv el-cv-gap/g) || []).length,
-            ok: (row.match(/<span class="el-cv" style="background:rgba/g) || []).length,
-            count: /<div class="el-gauge el-cv-n">([^<]*)<\/div>/.exec(row)[1]
+            cls: /^([^"]*)"/.exec(chunk)[1],
+            title: (/^[^>]*title="([^"]*)"/.exec(chunk) || [])[1] || '',
+            cap: cap ? cap[0] : null,
+            segs: cap ? segs(cap[0]) : null
         };
     });
 }
+const badge = (html) => {
+    const m = /<span class="el-hole"[^>]*>(\d+)<\/span>/.exec(html);
+    return m ? +m[1] : null;
+};
+const colorsOf = (cell) => cell.segs.map((s) => s.color);
 
 const html = lanes('');
 const B = blocks(html);
+// подвал разбирается внутри тестов: сломанная разметка — провал теста, а не падение файла
+let covMemo = null;
+const cov = () => covMemo || (covMemo = covCells(html));
 
 // ---------------------------------------------------------------- статусы
 test('статус — формой рамки: ждёт факт — пунктир, конфликт — сплошная красная', () => {
@@ -150,45 +176,52 @@ test('яркость = время: прошедшее бледнее, сегод
 });
 
 // ---------------------------------------------------------------- покрытие
-test('покрытие: строка на каждую точку, в каждой — все дни месяца', () => {
-    const rows = covRows(html);
-    assert.deepEqual(rows.map((r) => r.name), LOCATIONS.map((l) => l.short_name));
-    for (const r of rows) assert.equal(r.cells, 31, r.name + ': клетка на каждый день');
-    assert.doesNotMatch(html, /el-cgrid|el-cdot/, 'сетки 2×2 из точек больше нет');
+test('покрытие: одна строка, клетка на каждый день; ни сетки 2×2, ни строк на точку', () => {
+    assert.equal(cov().length, 31, 'клетка на каждый день месяца');
+    assert.match(cov()[11].cls, /\bis-today\b/, 'столбец «сегодня» проходит и через подвал');
+    assert.doesNotMatch(html, /el-cgrid|el-cdot|el-cov-row|el-cv[ -"]/, 'старых меток покрытия нет');
 });
 
-test('покрытие: дыра — только сегодня и вперёд, вечер точку не закрывает', () => {
-    const rows = Object.fromEntries(covRows(html).map((r) => [r.name, r]));
-    // дни 12..31 = 20; минус дни с дневной сменой точки
-    assert.equal(rows['Вар'].holes, 20, 'Вар: смены только в прошлом');
-    assert.equal(rows['Вар'].ok, 2, 'Вар: 9-е и 10-е закрыты');
-    assert.equal(rows['Вар'].gaps, 9, 'Вар: прошедшие дни без смены — штрих, не дыра');
-    assert.equal(rows['ВО'].holes, 19, 'ВО: сегодня закрыто');
-    assert.equal(rows['Крем'].holes, 19);
-    assert.equal(rows['Лиг'].holes, 19, 'смена-конфликт точку всё равно закрывает');
-    assert.equal(rows['Марата'].holes, 20, 'вечер 12-го — не дневная смена');
-    assert.equal(rows['Вар'].count, '20 дыр');
-    assert.equal(rows['ВО'].count, '19 дыр');
-    const total = +/<span class="el-hole"[^>]*>(\d+)<\/span>/.exec(html)[1];
-    assert.equal(total, 20 + 19 + 19 + 19 + 20, 'общий счёт = сумма строк');
+test('покрытие: дыра — только сегодня и вперёд, в капсуле — цвета точек без дневной смены', () => {
+    for (let d = 1; d <= 11; d++) assert.equal(cov()[d - 1].cap, null, d + '-е прошло — метки нет');
+    assert.deepEqual(colorsOf(cov()[11]), cols('Вар', 'Крем', 'Лиг', 'Марата'),
+        '12-е: ВО закрыта сменой, вечер Марата точку не закрывает');
+    assert.equal(cov()[11].title, '12.12 · нет дневной смены: Вар, Крем, Лиг, Марата');
+    assert.deepEqual(colorsOf(cov()[14]), cols('Вар', 'ВО', 'Лиг', 'Марата'), '15-е: Крем закрыта');
+    assert.deepEqual(colorsOf(cov()[15]), cols('Вар', 'ВО', 'Крем', 'Марата'),
+        '16-е: смена-конфликт точку всё равно закрывает');
+    assert.deepEqual(colorsOf(cov()[16]), cols('Вар', 'ВО', 'Крем', 'Лиг', 'Марата'), '17-е: дыра у всех');
+    assert.ok(cov().every((c) => !c.segs || c.segs.every((s) => s.hatch)),
+        'доля — штриховка цветом точки: сплошная заливка в красной рамке читалась бы как конфликт');
 });
 
-test('покрытие: выбран бар — его строка выделена, остальные приглушены', () => {
-    const rows = covRows(lanes('kremenchugskaya'));
-    assert.deepEqual(rows.map((r) => r.cls.trim()), ['is-dim', 'is-dim', 'is-focus', 'is-dim', 'is-dim']);
-    assert.ok(covRows(html).every((r) => r.cls.trim() === ''), '«Все бары» — без выделения');
+test('покрытие: счёт в подписи строки = число дыр (точка × день) сегодня и вперёд', () => {
+    const sum = cov().reduce((n, c) => n + (c.segs ? c.segs.length : 0), 0);
+    assert.equal(sum, 4 + 4 + 4 + 17 * 5, '12-е, 15-е, 16-е — по 4, остальные 17 дней — по 5');
+    assert.equal(badge(html), sum);
 });
 
-test('склонение счёта дыр', () => {
-    const h = host();
-    const S = boot('');
-    // одна дыра у Крем: закрываем все дни, кроме 20-го
-    const extra = [];
-    for (let d = 12; d <= 31; d++) if (d !== 15 && d !== 20) extra.push(shift(100 + d, 'e1', A, String(d), 3));
-    S.state.shifts = S.state.shifts.concat(extra);
-    S.renderEditLanes(h, {});
-    const krem = covRows(h.innerHTML).find((r) => r.name === 'Крем');
-    assert.equal(krem.count, '1 дыра');
+test('покрытие: у всех точек есть дневная смена — клетка пустая; дыр нет — нет и счёта', () => {
+    const day20 = LOCATIONS.map((l, i) => shift(200 + i, 'e1', A, '20', l.id));
+    const c = covCells(lanes('', day20));
+    assert.equal(c[19].cap, null);
+    assert.equal(c[19].title, '20.12 · у всех точек есть дневная смена');
+    assert.equal(badge(lanes('', day20)), 97 - 5);
+
+    const all = [];
+    for (let d = 12; d <= 31; d++) LOCATIONS.forEach((l, i) => all.push(shift(1000 + d * 10 + i, 'e1', A, String(d), l.id)));
+    const full = lanes('', all);
+    assert.ok(covCells(full).every((x) => x.cap === null), 'ни одной капсулы');
+    assert.equal(badge(full), null, 'счётчика «0» не рисуем');
+});
+
+test('покрытие: выбран бар — доли других точек приглушены, капсулы на своих местах', () => {
+    const c = covCells(lanes('kremenchugskaya'));
+    assert.deepEqual(c[11].segs.map((s) => s.dim), [true, false, true, true], '12-е: доля Крем — ярко');
+    assert.ok(c[14].segs.every((s) => s.dim), '15-е: у Крем смена есть — вся капсула приглушена');
+    assert.deepEqual(c.map((x) => x.segs && x.segs.length), cov().map((x) => x.segs && x.segs.length),
+        'выбор бара не меняет, где и сколько дыр');
+    assert.ok(cov().every((x) => !x.segs || x.segs.every((s) => !s.dim)), '«Все бары» — без приглушения');
 });
 
 // ---------------------------------------------------------------- легенда
@@ -206,11 +239,18 @@ test('легенда рисует статус тем же стилем, что 
     assert.doesNotMatch(lg, /box-shadow/, 'колец-теней в легенде нет');
 });
 
-test('легенда объясняет покрытие теми же метками, что подвал', () => {
+test('легенда: четыре колонки, дыра — пунктом под точками, той же меткой, что подвал', () => {
     const lg = legend();
-    assert.match(lg, /ПОКРЫТИЕ ТОЧЕК/);
-    assert.match(lg, /el-cv el-cv-hole/);
-    assert.match(lg, /el-cv el-cv-gap/);
+    assert.deepEqual([...lg.matchAll(/<div class="lg-h">([^<]*)<\/div>/g)].map((m) => m[1]),
+        ['ТОЧКА — ЦВЕТ', 'СМЕНА — ВЫСОТА', 'СТАТУС СМЕНЫ', 'НАГРУЗКА']);
+    const dotsCol = lg.split('<div class="lg-h">СМЕНА — ВЫСОТА</div>')[0];
+    const gap = /<div class="lg-item lg-gap"><span class="lg-hcap">(.*?)<\/span><span class="lg-t">дыра /.exec(dotsCol);
+    assert.ok(gap, 'пункт «дыра» — в колонке точек');
+    // в подвале без дневной смены одна Вар (цвет образца легенды) — метка должна совпасть
+    const onlyVar = LOCATIONS.filter((l) => l.id !== 1).map((l, i) => shift(300 + i, 'e1', A, '20', l.id));
+    const cell20 = covCells(lanes('', onlyVar))[19];
+    assert.deepEqual(colorsOf(cell20), cols('Вар'));
+    assert.equal(gap[1], cell20.cap, 'образец легенды = метка подвала');
 });
 
 // ---------------------------------------------------------------- CSS
@@ -224,7 +264,15 @@ test('schedule.css: токены яркости и столбца «сегодн
     for (const sel of ['.el-dh.is-today', '.el-cell.is-today', '.el-cov.is-today', '.lg-cell.is-today']) {
         assert.ok(rule[1].includes(sel), sel + ' — в общем правиле');
     }
-    assert.match(css, /\.el-cv-hole\s*\{[^}]*var\(--sh-ring-conflict\)/, 'дыра — цветом конфликта темы');
+});
+
+test('schedule.css: капсула-дыра — одной ширины, в обводке цвета конфликта темы', () => {
+    const cap = /\.el-hcap\s*\{([^}]*)\}/.exec(css);
+    assert.ok(cap, 'нет правила .el-hcap');
+    assert.match(cap[1], /width:\s*26px/, 'ширина смены при любом числе долей — строка ровная');
+    assert.match(cap[1], /var\(--sh-ring-conflict\)/, 'обводка — токен темы');
+    assert.match(css, /\.el-blk, \.el-dayoff-blk, \.el-hcap \{ width: 18px; \}/, 'на телефоне сужается вместе со сменой');
+    assert.doesNotMatch(css, /\.el-cov-row|\.el-cv\b|\.el-cv-|\.el-cgrid|\.el-cdot/, 'стилей старого покрытия нет');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
