@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { METRICS, METRIC_GROUPS, HEADLINE_METRIC_IDS } from '../static/js/dashboard/core/config.js';
-import { getStatus, scorePercent, isGroupVisible } from '../static/js/dashboard/core/utils.js';
+import { getStatus, scorePercent, hasOptionalData } from '../static/js/dashboard/core/utils.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -60,10 +60,25 @@ test('в каждой группе есть метрики', () => {
     }
 });
 
-test('четыре группы по 4 метрики заполняют ряд целиком, «Лояльность» — одна, «Крепкий алкоголь» — три', () => {
-    assert.equal(METRIC_GROUPS.length, 6);
-    const counts = METRIC_GROUPS.map(g => METRICS.filter(m => m.group === g.id).length);
-    assert.deepEqual(counts, [4, 4, 4, 4, 1, 3]);
+test('четыре группы по 4 метрики заполняют ряд целиком, «Лояльность» — одна; с крепким алкоголем — 5/4/5/5/1', () => {
+    assert.equal(METRIC_GROUPS.length, 5);
+    const count = (list) => METRIC_GROUPS.map(g => list.filter(m => m.group === g.id).length);
+    // Бар без крепкого алкоголя: необязательных карточек нет на экране.
+    assert.deepEqual(count(METRICS.filter(m => !m.optional)), [4, 4, 4, 4, 1]);
+    // Лиговский и «Все бары»: крепкий — пятый в рядах выручки, структуры и наценки (2026-12-13).
+    assert.deepEqual(count(METRICS), [5, 4, 5, 5, 1]);
+});
+
+test('колонок на странице — по самой длинной группе: 4 без крепкого, 5 с ним (cards.css знает обе)', () => {
+    const longest = (list) => Math.max(...METRIC_GROUPS.map(g => list.filter(m => m.group === g.id).length));
+    assert.equal(longest(METRICS.filter(m => !m.optional)), 4);
+    assert.equal(longest(METRICS), 5);
+    const js = read('static/js/dashboard/modules/analytics.js');
+    assert.ok(js.includes('root.dataset.cols = String(Math.max(4, ...sizes));'),
+        'renderDesktop не ставит число колонок по самой длинной группе');
+    const css = read('static/dashboard/styles/cards.css');
+    assert.ok(/\.mv-desktop\[data-cols="5"\] \.metrics-grid-row \{\s*grid-template-columns: repeat\(5, minmax\(0, 1fr\)\);/.test(css),
+        'в cards.css нет сетки из 5 колонок для data-cols="5"');
 });
 
 test('итог группы идёт первым', () => {
@@ -111,9 +126,10 @@ const LOYALTY_IDS = ['cardChecksShare'];
 /** Бывшие карточки лояльности — теперь вкладки внутри «Доли чеков с картой». */
 const FOLDED_LOYALTY_IDS = ['cardChecks', 'nocardChecks', 'cardRevenue'];
 
-test('группа «Лояльность» — последняя из постоянных, в ней одна карточка «Доля чеков с картой»', () => {
-    // С 2026-11-03 за ней стоит только необязательная группа «Крепкий алкоголь».
-    const loyalty = METRIC_GROUPS[METRIC_GROUPS.length - 2];
+test('группа «Лояльность» — последняя, в ней одна карточка «Доля чеков с картой»', () => {
+    // С 2026-11-03 по 2026-12-13 за ней стояла отдельная группа «Крепкий алкоголь»; теперь
+    // его карточки — в рядах выручки, структуры и наценки.
+    const loyalty = METRIC_GROUPS[METRIC_GROUPS.length - 1];
     assert.equal(loyalty.id, 'loyalty');
     assert.equal(loyalty.name, 'Лояльность');
     assert.ok(!loyalty.optional, 'лояльность показывается всегда');
@@ -171,18 +187,27 @@ test('comparison.js сравнивает метрики лояльности п�
 
 console.log('\n--- крепкий алкоголь (2026-11-03) ---');
 
-/** Карточки группы «Крепкий алкоголь» в порядке на экране. */
+/** Карточки крепкого алкоголя в порядке массива. */
 const STRONG_IDS = ['revenueStrong', 'strongShare', 'markupStrong'];
 
-test('группа «Крепкий алкоголь» последняя, необязательная, три карточки в конце массива', () => {
-    const last = METRIC_GROUPS[METRIC_GROUPS.length - 1];
-    assert.deepEqual([last.id, last.name, last.optional], ['strong', 'Крепкий алкоголь', true]);
-    // Только эта группа необязательная: остальные ряды на месте у любого бара.
-    assert.deepEqual(METRIC_GROUPS.filter(g => g.optional).map(g => g.id), ['strong']);
-    assert.deepEqual(METRICS.filter(m => m.group === 'strong').map(m => m.id), STRONG_IDS);
-    // Дописаны в конец: места прежних 17 карточек не сдвинулись.
+test('крепкий алкоголь — пятые карточки рядов выручки, структуры и наценки, необязательные', () => {
+    // С 2026-12-13 отдельной группы нет (решение владельца: ряд внизу неудобен): крепкий —
+    // направление, как розлив, фасовка и кухня, и стоит в ряду своего типа показателя.
+    assert.ok(!METRIC_GROUPS.some(g => g.id === 'strong'), 'отдельная группа «Крепкий алкоголь» вернулась');
+    assert.ok(!METRIC_GROUPS.some(g => g.optional), 'необязательными бывают карточки, а не группы');
+    const groupOf = Object.fromEntries(STRONG_IDS.map(id => [id, METRICS.find(m => m.id === id).group]));
+    assert.deepEqual(groupOf, { revenueStrong: 'revenue', strongShare: 'structure', markupStrong: 'markup' });
+    // Последняя в своей группе — пятая колонка; прежние карточки ряда не сдвигаются.
+    for (const id of STRONG_IDS) {
+        const ids = METRICS.filter(m => m.group === groupOf[id]).map(m => m.id);
+        assert.equal(ids.indexOf(id), 4, `${id}: не пятая в группе ${groupOf[id]} (${ids.join(', ')})`);
+    }
+    // Необязательные — ровно эти три, одним направлением: видны все вместе или ни одной.
+    assert.deepEqual(METRICS.filter(m => m.optional).map(m => [m.id, m.optional]),
+        STRONG_IDS.map(id => [id, 'strong']));
+    // Дописаны в конец массива: места прежних 17 карточек не сдвинулись.
     assert.deepEqual(METRICS.slice(-3).map(m => m.id), STRONG_IDS);
-    const formats = Object.fromEntries(METRICS.filter(m => m.group === 'strong').map(m => [m.id, m.format]));
+    const formats = Object.fromEntries(METRICS.filter(m => m.optional === 'strong').map(m => [m.id, m.format]));
     assert.deepEqual(formats, { revenueStrong: 'money', strongShare: 'percent', markupStrong: 'percent' });
     for (const id of STRONG_IDS) {
         const m = METRICS.find(x => x.id === id);
@@ -192,28 +217,24 @@ test('группа «Крепкий алкоголь» последняя, не�
     }
 });
 
-test('isGroupVisible: обычная группа всегда; необязательная — при плане или ненулевом факте', () => {
-    const strong = METRIC_GROUPS.find(g => g.id === 'strong');
-    const markup = METRIC_GROUPS.find(g => g.id === 'markup');
+test('hasOptionalData: карточки направления видны при плане или ненулевом факте', () => {
     const stat = (hasPlan, actualValue) => ({ hasPlan, actualValue });
-    // Обычная группа видна и без данных.
-    assert.equal(isGroupVisible(markup, [stat(false, 0)]), true);
-    assert.equal(isGroupVisible(markup, []), true);
-    // Бар без крепкого: плана нет, факт ноль (или пусто) — группы нет.
-    assert.equal(isGroupVisible(strong, [stat(false, 0), stat(false, 0), stat(false, 0)]), false);
-    assert.equal(isGroupVisible(strong, [stat(false, null), stat(false, undefined)]), false);
-    assert.equal(isGroupVisible(strong, []), false);
-    // Лиговский: продажи есть — группа видна, даже без плана.
-    assert.equal(isGroupVisible(strong, [stat(false, 37988.76), stat(false, 3.4), stat(false, 0)]), true);
-    // План есть, продаж ещё нет (первые дни месяца) — видна, чтобы был виден недобор.
-    assert.equal(isGroupVisible(strong, [stat(true, 0), stat(false, 0), stat(false, 0)]), true);
+    // Бар без крепкого: плана нет, факт ноль (или пусто) — карточек нет.
+    assert.equal(hasOptionalData([stat(false, 0), stat(false, 0), stat(false, 0)]), false);
+    assert.equal(hasOptionalData([stat(false, null), stat(false, undefined)]), false);
+    assert.equal(hasOptionalData([]), false);
+    assert.equal(hasOptionalData(undefined), false);
+    // Лиговский: продажи есть — видны, даже без плана.
+    assert.equal(hasOptionalData([stat(false, 37988.76), stat(false, 3.4), stat(false, 0)]), true);
+    // План есть, продаж ещё нет (первые дни месяца) — видны, чтобы был виден недобор.
+    assert.equal(hasOptionalData([stat(true, 0), stat(false, 0), stat(false, 0)]), true);
     // Возвраты дают отрицательную выручку — это тоже данные.
-    assert.equal(isGroupVisible(strong, [stat(false, -500)]), true);
+    assert.equal(hasOptionalData([stat(false, -500)]), true);
 });
 
-test('analytics.js: скрытие группы через visibleStats до отрисовки и средних', () => {
+test('analytics.js: скрытие карточек направления через visibleStats до отрисовки и средних', () => {
     const js = read('static/js/dashboard/modules/analytics.js');
-    assert.ok(js.includes('isGroupVisible'), 'analytics.js не использует isGroupVisible');
+    assert.ok(js.includes('hasOptionalData'), 'analytics.js не использует hasOptionalData');
     assert.ok(js.includes('const stats = this.visibleStats(this.buildStats(plan, actual));'),
         'displayComparison рисует группы без фильтра видимости');
     assert.ok(/visibleStats\(stats\) \{/.test(js), 'нет метода visibleStats');
@@ -274,7 +295,7 @@ const REDESIGN_CLASSES = [
     'tabs-spacer', 'completion-label', 'completion-value',
     'mc-bars', 'mc-bar-row', 'mc-bar-row-prev', 'mc-track',
     'mc-fill', 'mc-fill-prev', 'mc-pct', 'mc-pct-prev', 'mc-footer',
-    'mc-delta', 'mc-plan', 'mc-noplan',
+    'mc-delta', 'mc-plan', 'mc-plan-value', 'mc-noplan',
     // мобильный экран
     'mv-mobile', 'm-section-label', 'm-summary', 'm-summary-top', 'm-summary-label',
     'm-summary-dates', 'm-summary-value', 'm-summary-pct', 'm-summary-word',
