@@ -268,7 +268,7 @@ class ComparisonModule {
             { key: 'cardRevenue', altKey: 'card_revenue', label: 'Выручка по картам', formatter: formatMoney },
             { key: 'tapActivity', altKey: 'tap_activity', label: 'Активность кранов', formatter: formatPercent },
             // Крепкий алкоголь (2026-11-03): optional — строка видна, только если хотя бы в
-            // одном периоде значение не ноль (как группа «Крепкий алкоголь» на «Аналитике»).
+            // одном периоде значение не ноль (как карточки крепкого алкоголя на «Аналитике»).
             { key: 'revenueStrong', altKey: 'strong_revenue', label: 'Выручка крепкий алкоголь', formatter: formatMoney, optional: true },
             { key: 'strongShare', altKey: 'strong_share', label: 'Доля крепкого алкоголя', formatter: formatPercent, optional: true },
             { key: 'markupStrong', altKey: 'strong_markup', label: 'Наценка крепкий алкоголь', formatter: formatPercent, optional: true }

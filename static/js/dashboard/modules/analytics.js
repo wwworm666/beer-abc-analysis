@@ -16,7 +16,7 @@ import {
     calculateDiff,
     getStatus,
     scorePercent,
-    isGroupVisible
+    hasOptionalData
 } from '../core/utils.js';
 
 /**
@@ -318,16 +318,17 @@ class Analytics {
     }
 
     /**
-     * Показатели без скрытых групп: необязательная группа (config.js `optional: true`)
-     * остаётся, только если у её карточки есть план или ненулевой факт
-     * (utils.js isGroupVisible). У скрытых карточек плана нет, поэтому средний процент
-     * и счётчики «в плане / отстают» от скрытия не меняются.
+     * Показатели без скрытых карточек: карточки необязательного направления (config.js,
+     * поле optional — крепкий алкоголь) остаются, только если у какой-то из них есть
+     * план или ненулевой факт (utils.js hasOptionalData), — все вместе или ни одной.
+     * У скрытых карточек плана нет, поэтому средний процент и счётчики «в плане /
+     * отстают» от скрытия не меняются.
      */
     visibleStats(stats) {
-        const hidden = new Set(METRIC_GROUPS
-            .filter(g => !isGroupVisible(g, stats.filter(s => s.metric.group === g.id)))
-            .map(g => g.id));
-        return stats.filter(s => !hidden.has(s.metric.group));
+        const optional = new Set(stats.map(s => s.metric.optional).filter(Boolean));
+        const hidden = new Set([...optional]
+            .filter(id => !hasOptionalData(stats.filter(s => s.metric.optional === id))));
+        return stats.filter(s => !(s.metric.optional && hidden.has(s.metric.optional)));
     }
 
     /**
@@ -340,8 +341,8 @@ class Analytics {
         this.hideNoPlan();
         this.showMetricsGrid();
 
-        // Необязательная группа без плана и факта («Крепкий алкоголь» на баре, где его
-        // нет) не рисуется ни на десктопе, ни на телефоне — см. visibleStats.
+        // Карточки необязательного направления без плана и факта (крепкий алкоголь на
+        // баре, где его нет) не рисуются ни на десктопе, ни на телефоне — см. visibleStats.
         const stats = this.visibleStats(this.buildStats(plan, actual));
         this.currentStats = stats;
 
@@ -373,6 +374,13 @@ class Analytics {
     renderDesktop(stats) {
         const root = document.createElement('div');
         root.className = 'mv-desktop';
+        // Колонок — по самой длинной группе страницы, одно число на все ряды: 4, а на
+        // баре с крепким алкоголем 5 (его карточки — пятые в рядах «Выручка»,
+        // «Структура», «Наценка»). Карточки страницы одной ширины, колонка читается
+        // сверху вниз, у коротких рядов («Чек и прибыль», «Лояльность») пустые ячейки
+        // справа. Сетку строит cards.css по data-cols; он знает 4 и 5 колонок.
+        const sizes = METRIC_GROUPS.map(g => stats.filter(s => s.metric.group === g.id).length);
+        root.dataset.cols = String(Math.max(4, ...sizes));
 
         METRIC_GROUPS.forEach(group => {
             const groupStats = stats.filter(s => s.metric.group === group.id);
@@ -455,7 +463,7 @@ class Analytics {
                 </div>
                 <div class="mc-footer">
                     <span class="mc-delta ${good ? 'positive' : 'negative'}">${diff >= 0 ? '+' : '−'}${formattedDiff}</span>
-                    <span class="mc-plan">${planWord(metric)} ${this.formatPlanShort(planValue, metric.format)}</span>
+                    <span class="mc-plan">${planWord(metric)} <span class="mc-plan-value">${this.formatPlanShort(planValue, metric.format)}</span></span>
                 </div>
             `;
         }
@@ -561,7 +569,7 @@ class Analytics {
 
     /**
      * Мобильный экран (макет 1a): сверху один ответ на вопрос «как идёт период»,
-     * ниже три главные метрики крупно, остальные свёрнуты в группы (необязательная группа — только при данных, visibleStats).
+     * ниже три главные метрики крупно, остальные свёрнуты в группы (карточки необязательного направления — только при данных, visibleStats).
      */
     renderMobile(stats) {
         const root = document.createElement('div');
@@ -995,8 +1003,9 @@ class Analytics {
     /**
      * Последняя карточка того же визуального ряда сетки, что и card. Панель
      * встаёт элементом сетки на всю ширину сразу после неё. На десктопе ряд —
-     * это вся группа (с 2026-12-13 сетка группы ровно в 4 колонки на любой
-     * ширине, cards.css .metrics-grid-row), так что панель встаёт под группой;
+     * это вся группа (с 2026-12-13 сетка группы — 4 колонки, на баре с крепким
+     * алкоголем 5, на любой ширине, cards.css .metrics-grid-row), так что панель
+     * встаёт под группой;
      * поиск по ряду оставлен для сетки, где карточки переносятся (до 2026-12-13
      * ряд из четырёх ложился в 2–3 колонки при ширине до 1100px).
      * Ряд определяется по offsetTop (transform при наведении его не меняет).
