@@ -14,6 +14,10 @@
  * точка (бар «Марата») висела одна внизу. Первая переделка — строка на каждую точку —
  * вышла «очень широким блоком, перебор»: теперь одна строка, дыра — капсула
  * размера смены в красной обводке с цветами точек, у которых нет дневной смены.
+ *
+ * 2026-12-13 («фиолетовый сливается с розовым ВО»): «Марата» — кофейный, в тёмной
+ * теме — своя ступень из токена --sh-bar-marata; отработанная смена обведена полным
+ * цветом точки: бледный тёмный цвет без обводки похож на яркий чужой.
  */
 
 import assert from 'node:assert/strict';
@@ -51,7 +55,7 @@ const LOCATIONS = [
     { id: 7, name: 'Марата', short_name: 'Марата', venue_key: 'marata' }
 ];
 // цвета точек (BAR_COLORS в screens.js)
-const COL = { 'Вар': '#6f93a6', 'ВО': '#c08f9b', 'Крем': '#c3a55f', 'Лиг': '#7d9b6b', 'Марата': '#76599a' };
+const COL = { 'Вар': '#6f93a6', 'ВО': '#c08f9b', 'Крем': '#c3a55f', 'Лиг': '#7d9b6b', 'Марата': '#6b4e3d' };
 const cols = (...names) => names.map((n) => COL[n]);
 const A = 'Иванова Анна', P = 'Петров Пётр';
 
@@ -64,9 +68,14 @@ function shift(id, emp, name, day, loc, opts = {}) {
     };
 }
 
-function boot(bar) {
+// tokens — CSS-токены темы, как их отдал бы getComputedStyle(document.body)
+function boot(bar, tokens) {
     const sandbox = { console, Math, Number, String, Object, Array, JSON, Date, isNaN, Promise, parseInt, parseFloat };
     sandbox.window = sandbox;
+    if (tokens) {
+        sandbox.document = { body: {}, documentElement: {} };
+        sandbox.getComputedStyle = () => ({ getPropertyValue: (name) => tokens[name] || '' });
+    }
     vm.createContext(sandbox);
     for (const f of ['static/js/schedule/common.js', 'static/js/schedule/screens.js']) {
         new vm.Script(read(f), { filename: f }).runInContext(sandbox);
@@ -164,8 +173,30 @@ test('статус — формой рамки: ждёт факт — пункт
 test('сегодня — не рамка на смене, а выделенный столбец дня', () => {
     assert.match(borderOf(B['3'].style), /^1px solid /, 'у сегодняшней смены нет рамки статуса');
     assert.match(B['3'].cls, /\bis-today\b/, 'клетка сегодняшнего дня несёт is-today');
-    for (const id of ['1', '4']) assert.match(borderOf(B[id].style), /^1px solid /, 'смена ' + id);
+    assert.match(borderOf(B['4'].style), /^1px solid rgba\(0,0,0,/, 'предстоящая — волосяная рамка');
     assert.doesNotMatch(html, /box-shadow:0 0 0 2px/, 'колец-теней на сменах больше нет');
+});
+
+test('отработанная смена: заливка бледная, обводка — полный цвет точки', () => {
+    assert.equal(borderOf(B['1'].style), '1.5px solid rgba(111,147,166,1)', 'обводка цветом Вар');
+    assert.match(B['1'].style, /background:rgba\(111,147,166,0\.5\)/, 'заливка по-прежнему бледная');
+    assert.match(borderOf(B['2'].style), /^2px dashed /, 'ждёт факт: рамка статуса важнее обводки');
+    const dimmed = blocks(lanes('kremenchugskaya'));
+    assert.equal(borderOf(dimmed['1'].style), '1.5px solid rgba(111,147,166,0.35)',
+        'выбран другой бар — обводка приглушена вместе с заливкой');
+});
+
+test('цвет точки по теме: токен --sh-bar-<venue_key>, без токена — BAR_COLORS', () => {
+    const marata = LOCATIONS[4];
+    assert.equal(boot('').venueColor(marata, 4), COL['Марата'], 'нет DOM — цвет светлой темы');
+    assert.equal(boot('', { '--sh-bar-marata': ' #905a33 ' }).venueColor(marata, 4), '#905a33', 'тёмная тема');
+    assert.equal(boot('', { '--sh-bar-marata': 'rgb(1,2,3)' }).venueColor(marata, 4), COL['Марата'],
+        'не #rrggbb — не берём: цвет разбирается в rgba()');
+    const S = boot('', { '--sh-bar-marata': '#905a33' });
+    assert.equal(S.venueColor(LOCATIONS[0], 0), COL['Вар'], 'у точки без токена цвет из BAR_COLORS');
+    const h = host();
+    S.renderEditLanes(h, {});
+    assert.match(blocks(h.innerHTML)['6'].style, /rgba\(144,90,51,0\.9\)/, 'сетка рисует цветом темы');
 });
 
 test('яркость = время: прошедшее бледнее, сегодня и впереди — ярко', () => {
@@ -232,6 +263,7 @@ test('легенда рисует статус тем же стилем, что 
         assert.ok(m, 'нет образца «' + label + '»');
         return m[1];
     };
+    assert.equal(borderOf(sample('отработана')), borderOf(B['1'].style), 'отработана: обводка как в сетке');
     assert.equal(borderOf(sample('ждёт факт')), borderOf(B['2'].style), 'ждёт факт: рамка как в сетке');
     assert.equal(borderOf(sample('конфликт')), borderOf(B['5'].style), 'конфликт: рамка как в сетке');
     assert.equal(borderOf(sample('предстоит')), borderOf(B['4'].style), 'предстоит: рамка как в сетке');
@@ -264,6 +296,15 @@ test('schedule.css: токены яркости и столбца «сегодн
     for (const sel of ['.el-dh.is-today', '.el-cell.is-today', '.el-cov.is-today', '.lg-cell.is-today']) {
         assert.ok(rule[1].includes(sel), sel + ' — в общем правиле');
     }
+});
+
+test('schedule.css: цвет «Марата» по теме; светлый совпадает с BAR_COLORS', () => {
+    const vals = [...css.matchAll(/--sh-bar-marata:\s*([^;]+);/g)].map((m) => m[1].trim());
+    assert.equal(vals.length, 2, 'светлая и тёмная тема');
+    assert.ok(vals.every((v) => /^#[0-9a-f]{6}$/i.test(v)), 'только #rrggbb: ' + vals.join(', '));
+    assert.equal(vals[0], /marata:\s*'(#[0-9a-f]{6})'/.exec(screensSrc)[1], 'светлый токен = BAR_COLORS.marata');
+    assert.notEqual(vals[1], vals[0], 'у тёмной темы своя ступень');
+    assert.doesNotMatch(css + screensSrc, /#76599a/i, 'прежнего фиолетового нет');
 });
 
 test('schedule.css: капсула-дыра — одной ширины, в обводке цвета конфликта темы', () => {
