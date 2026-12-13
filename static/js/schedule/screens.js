@@ -1,7 +1,7 @@
 /* Экраны графика «kultura.os» — новая визуальная ДНК:
      цвет = точка (бар), высота блока = смена (день/вечер), яркость = время
-     (прошедшая бледнее), форма рамки = статус (пунктир — ждёт факт, красная —
-     конфликт), сегодня — выделенный столбец дня.
+     (прошедшая бледнее и обведена цветом точки), форма рамки = статус (пунктир —
+     ждёт факт, красная — конфликт), сегодня — выделенный столбец дня.
    Три рендера на window.Schedule, всё из уже загруженного state (без новых
    запросов): renderLanes (полосы по людям), renderTodayBoard (сегодня вживую),
    renderMyShifts (мобильный «мои смены»). Источник идеи — Claude Design
@@ -13,13 +13,19 @@
 
     // ---------- ДНК: цвета точек, роль, статус ----------
 
-    // Цвет точки по venue_key; запасной — по порядку колонки.
+    // Цвет точки по venue_key; запасной — по порядку колонки. Здесь цвета светлой
+    // темы. Где светлый цвет тонет на тёмном фоне, у тёмной темы своя ступень —
+    // токен --sh-bar-<venue_key> в schedule.css (сейчас только у «Марата»).
+    // «Марата» — кофейный (решение владельца 2026-12-13). Фиолетовый сливался с
+    // розовым ВО, бирюзовый — с Варш. Свободных оттенков нет: голубой — Варш,
+    // розовый — ВО, жёлтый — Крем, зелёный — Лиг, оранжевый и красный — статусы.
+    // Поэтому пятая точка отличается светлотой: она темнее остальных.
     var BAR_COLORS = {
         varshavskaya: '#6f93a6', bolshoy: '#c08f9b',
         kremenchugskaya: '#c3a55f', ligovskiy: '#7d9b6b',
-        marata: '#76599a'
+        marata: '#6b4e3d'
     };
-    var FALLBACK = ['#6f93a6', '#c08f9b', '#c3a55f', '#7d9b6b', '#76599a'];
+    var FALLBACK = ['#6f93a6', '#c08f9b', '#c3a55f', '#7d9b6b', '#6b4e3d'];
     var ACCENT = '#c0673a', AMBER = '#c98a32', RED = '#c0492f';
     var NORM_SHIFTS = 15, NORM_HOURS = 113; // месячная норма: смен / часов
     // Норма — фоллбэк. Актуальные значения приходят с бэка
@@ -34,7 +40,7 @@
     // getComputedStyle на каждый блок календаря — это десятки reflow.
     function themeTokens() {
         var t = { today: ACCENT, nofact: AMBER, conflict: RED,
-                  hairline: 'rgba(0,0,0,.08)', fillAhead: 0.9, fillPast: 0.5 };
+                  hairline: 'rgba(0,0,0,.08)', fillAhead: 0.9, fillPast: 0.5, bars: {} };
         try {
             var cs = getComputedStyle(document.body);
             var pick = function (name, fallback) {
@@ -47,6 +53,12 @@
             t.hairline = pick('--sh-hairline', t.hairline);
             t.fillAhead = parseFloat(pick('--sh-fill-ahead', t.fillAhead)) || t.fillAhead;
             t.fillPast = parseFloat(pick('--sh-fill-past', t.fillPast)) || t.fillPast;
+            // Цвет точки в этой теме: --sh-bar-<venue_key>. Нет токена — BAR_COLORS.
+            // Только #rrggbb: цвет разбирается в rgba() для заливки и рамки.
+            Object.keys(BAR_COLORS).forEach(function (k) {
+                var v = pick('--sh-bar-' + k, '');
+                if (/^#[0-9a-f]{6}$/i.test(v)) t.bars[k] = v;
+            });
         } catch (e) { /* нет DOM/темы — работаем на фоллбэках */ }
         return t;
     }
@@ -59,7 +71,8 @@
     }
 
     function locColor(loc, idx) {
-        return (loc && BAR_COLORS[loc.venue_key]) || FALLBACK[(idx || 0) % FALLBACK.length];
+        var k = loc && loc.venue_key;
+        return (k && (TH.bars[k] || BAR_COLORS[k])) || FALLBACK[(idx || 0) % FALLBACK.length];
     }
     function locIndex(id) {
         var L = S.state.locations;
@@ -113,6 +126,14 @@
     }
     // Волосяная рамка блока в сетке без статуса (и у образцов легенды).
     var EDGE = '1px solid rgba(0,0,0,.06)';
+    // Прошедшая смена без статуса (отработана) обведена полным цветом точки.
+    // Бледная заливка значит «прошла», обводка показывает, чья это точка. Без неё
+    // бледный тёмный цвет похож на яркий чужой: бледный фиолетовый «Марата»
+    // читался как яркий ВО (2026-12-13). У «ждёт факт» и конфликта рамка статуса
+    // важнее. dimmed — выбран другой бар: обводка приглушается вместе с заливкой.
+    function pastEdge(col, dimmed) {
+        return '1.5px solid ' + rgba(col, dimmed ? DIM : 1);
+    }
     // Яркость = время: сегодня и впереди — ярко, прошедшая смена — бледнее
     // (прозрачность заливки — токены темы --sh-fill-ahead / --sh-fill-past).
     function fillAlpha(ds, today) {
@@ -388,12 +409,13 @@
         // прошедший конфликт) бледнее, сегодня и впереди — ярко. Статус — формой
         // рамки (statusBorder): ждёт факт — пунктир, конфликт — красная. Сегодня
         // рамкой плашки не отмечается: день уже обведён рамкой ячейки (.is-today).
+        // Отработанная смена, как в сетке, обведена полным цветом точки (pastEdge).
         // В тёмной теме прозрачности поднимаются множителем: 45% цвета на тёмном
         // фоне почти не видно (тёмная тема узнаётся по токену --sh-fill-ahead = 1).
         var k = TH.fillAhead > 0.95 ? 1.6 : 1;
         var a = function (v) { return Math.min(1, v * k); };
         var bg = rgba(col, a(past ? 0.45 : 0.9));
-        var bd = statusBorder(st) || '1px solid ' + TH.hairline;
+        var bd = statusBorder(st) || (past ? pastEdge(col) : '1px solid ' + TH.hairline);
         return 'width:' + (eve ? '58%' : '100%') + ';height:' + (eve ? '9px' : '17px')
             + ';background:' + bg + ';border:' + bd;
     }
@@ -696,13 +718,15 @@
                 + (x ? ' <span class="lg-x">· ' + x + '</span>' : '') + '</span></div>';
         }
         // СТАТУС СМЕНЫ — образец рисуется тем же, что клетка сетки (statusBorder,
-        // fillAlpha, EDGE, столбец .is-today): легенда не покажет не то, что на экране.
-        function cell(alpha, st, today) {
+        // fillAlpha, EDGE, pastEdge, столбец .is-today): легенда не покажет не то,
+        // что на экране.
+        function cell(alpha, st, today, past) {
             return '<span class="lg-cell' + (today ? ' is-today' : '') + '"><span class="lg-sblk" style="background:'
-                + rgba(SAMPLE, alpha) + ';border:' + (statusBorder(st) || EDGE) + '"></span></span>';
+                + rgba(SAMPLE, alpha) + ';border:' + (statusBorder(st) || (past ? pastEdge(SAMPLE) : EDGE))
+                + '"></span></span>';
         }
         var sts = item(cell(TH.fillAhead, ''), 'предстоит', 'ярко')
-            + item(cell(TH.fillPast, ''), 'отработана', 'факт есть, бледнее')
+            + item(cell(TH.fillPast, '', false, true), 'отработана', 'бледнее, обводка цветом точки')
             + item(cell(TH.fillPast, 'nofact'), 'ждёт факт', 'прошла без часов')
             + item(cell(TH.fillAhead, 'conflict'), 'конфликт', 'просил выходной')
             + item(cell(TH.fillAhead, '', true), 'сегодня', 'столбец дня выделен');
@@ -787,7 +811,9 @@
                 var nofact = past && s.fact_minutes == null;
                 // Статус — формой рамки (statusBorder): конфликт с выходным — красная,
                 // ждёт факт — пунктир. Сегодня у смены рамки нет: день выделен столбцом.
-                var bd = statusBorder(off ? 'conflict' : (nofact ? 'nofact' : '')) || EDGE;
+                // Отработанная (прошла, факт есть) — обводка полным цветом точки (pastEdge).
+                var bd = statusBorder(off ? 'conflict' : (nofact ? 'nofact' : ''))
+                    || (past ? pastEdge(col, dimmed) : EDGE);
                 var loc = locById(s.location_id);
                 var tip = (loc ? (loc.short_name || loc.name) : '') + ' · ' + (eve ? 'вечер' : 'день')
                     + (s.start_time ? ' · ' + s.start_time : '')
