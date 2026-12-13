@@ -60,7 +60,7 @@ VENUE_COLOR = {
     'bolshoy': 'rosybrown',           # ~#c08f9b пыльно-розовый (ВО)
     'kremenchugskaya': 'darkkhaki',   # ~#c3a55f приглушённое золото
     'ligovskiy': 'darkseagreen',      # ~#7d9b6b шалфейно-зелёный
-    'marata': 'mediumpurple',         # ~#76599a приглушённый фиолетовый
+    'marata': 'saddlebrown',          # ~#6b4e3d кофейный (ближайший из CSS3, ΔE 6,8)
 }
 
 
