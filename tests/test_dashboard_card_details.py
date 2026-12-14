@@ -105,11 +105,15 @@ TOTAL_REVENUE = 4100.0
 TOTAL_CHECKS = 5
 # Скидки фикстуры по видам - как их отдал бы get_discount_types_report: бургер чека A
 # (40 ₽) - баллы Orderia, чай чека C (10 ₽) - скидка сотруднику, оба в Лиговском.
-# Строка без названия и без суммы - позиции без скидки: iiko отдаёт и её.
+# Строка без названия и без суммы - позиции без скидки: с 2026-12-14 (2) запрос их не
+# отдаёт (фильтр DiscountPercent > 0), но секция обязана пропустить и её.
 DISCOUNT_TYPE_ROWS = [
-    {"ItemSaleEventDiscountType": None, "DiscountSum": 0, "UniqOrderId.OrdersCount": 5},
-    {"ItemSaleEventDiscountType": "Orderia", "DiscountSum": 40, "UniqOrderId.OrdersCount": 1},
-    {"ItemSaleEventDiscountType": "Скидка сотруднику", "DiscountSum": 10, "UniqOrderId.OrdersCount": 1},
+    {"ItemSaleEventDiscountType": None, "NonCashPaymentType": None, "DiscountSum": 0,
+     "UniqOrderId.OrdersCount": 5},
+    {"ItemSaleEventDiscountType": "Orderia", "NonCashPaymentType": None, "DiscountSum": 40,
+     "UniqOrderId.OrdersCount": 1},
+    {"ItemSaleEventDiscountType": "Скидка сотруднику", "NonCashPaymentType": None, "DiscountSum": 10,
+     "UniqOrderId.OrdersCount": 1},
 ]
 PERIOD = {"date_from": "2026-08-24", "date_to": "2026-08-30"}
 DATA = {"data": FIXTURE_ROWS}
@@ -487,8 +491,9 @@ class LazySources(unittest.TestCase):
         self.assertEqual(0.0, sec["total"]["value"])
 
 
-def discount_row(name, amount, checks):
-    return {"ItemSaleEventDiscountType": name, "DiscountSum": amount, "UniqOrderId.OrdersCount": checks}
+def discount_row(name, amount, checks, pay=None):
+    return {"ItemSaleEventDiscountType": name, "NonCashPaymentType": pay, "DiscountSum": amount,
+            "UniqOrderId.OrdersCount": checks}
 
 
 class DiscountTypes(unittest.TestCase):
@@ -532,6 +537,32 @@ class DiscountTypes(unittest.TestCase):
                          [(r["name"], r["value"], r["sub"]) for r in sec["rows"]])
         self.assertEqual(50, sec["total"]["value"])
         self.assertIsNone(sec["note"])  # без суммы карточки сверять не с чем
+
+    def test_unnamed_is_labeled_by_payment_type(self):
+        """Скидка без названия подписана типом оплаты, чеки у каждой строки свои.
+
+        Живой случай (ноябрь 2026, вся сеть): чек 58004 на Большом пр. закрыт без оплаты
+        типом «Пролив» - 38 позиций, 18 620 ₽ ушли в скидку без названия. До правки
+        строка была «Без названия в iiko · 2 102 чек.»: группа собирала и все позиции
+        без скидки. Теперь запрос берёт только строки со скидкой (тест запроса ниже),
+        а строка подписана типом оплаты: «Тип оплаты «Пролив» · 1 чек.».
+        """
+        sec = section_discount_types({"data": [
+            discount_row("Orderia", 127432, 254),
+            discount_row("", 18620, 1, pay="Пролив"),
+            discount_row(None, 5, 1),  # ни названия, ни типа оплаты
+            discount_row("CRM Marketing", 100, 2),
+            discount_row(" CRM Marketing ", 30, 1, pay=" Пролив "),
+        ]})
+        self.assertEqual([("Orderia", 127432, "254 чек."),
+                          ("Тип оплаты «Пролив»", 18620, "1 чек."),
+                          ("CRM Marketing", 100, "2 чек."),
+                          ("CRM Marketing (тип оплаты «Пролив»)", 30, "1 чек."),
+                          (details.DISCOUNT_UNNAMED, 5, "1 чек.")],
+                         [(r["name"], r["value"], r["sub"]) for r in sec["rows"]])
+        self.assertEqual(127432 + 18620 + 5 + 100 + 30, sec["total"]["value"])
+        self.assertIn("NonCashPaymentType", sec["formula"])
+        self.assertIn("DiscountPercent > 0", sec["formula"])
 
     def test_top_ten_and_rest(self):
         rows = [discount_row(f"Акция {n:02d}", 100 - n, 1) for n in range(1, 13)]
@@ -584,12 +615,20 @@ class DiscountTypesRequest(unittest.TestCase):
         self.assertEqual("https://example.invalid/resto/api/v2/reports/olap", url)
         self.assertEqual({"key": "t"}, post.call_args.kwargs["params"])
         self.assertEqual("SALES", body["reportType"])
-        # Название скидки СТРОКИ: у строки одно, деньги по видам не двоятся.
-        self.assertEqual(["ItemSaleEventDiscountType"], body["groupByRowFields"])
+        # Название скидки СТРОКИ: у строки одно, деньги по видам не двоятся; тип
+        # оплаты - подпись скидки без названия (чек «без оплаты» типом «Пролив»).
+        self.assertEqual(["ItemSaleEventDiscountType", "NonCashPaymentType"], body["groupByRowFields"])
         self.assertEqual(["DiscountSum", "UniqOrderId.OrdersCount"], body["aggregateFields"])
+        # Только строки со скидкой: иначе «чеки» группы без названия - почти все чеки
+        # периода. DiscountSum в iiko не фильтруется, поэтому фильтр по проценту.
+        self.assertEqual({"filterType": "Range", "from": 0, "to": 1000,
+                          "includeLow": False, "includeHigh": True},
+                         body["filters"]["DiscountPercent"])
         # Период, бар и удалённые - ровно как у единого запроса карточки.
         main = olap._build_all_sales_olap_request("2026-08-24", "2026-08-31", LIG)
-        self.assertEqual(main["filters"], body["filters"])
+        self.assertEqual(main["filters"],
+                         {k: v for k, v in body["filters"].items() if k != "DiscountPercent"})
+        self.assertNotIn("DiscountPercent", main["filters"])  # единый запрос не задет
         self.assertEqual([LIG], body["filters"]["Store.Name"]["values"])
 
     def test_failures_return_none(self):

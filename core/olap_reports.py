@@ -1370,9 +1370,17 @@ class OlapReports:
         при двух скидках на чеке iiko склеивает названия через запятую (урок «Скидка
         чека в iiko — список через запятую», docs/lessons.md).
 
-        Фильтры — ровно те же, что у единого запроса дашборда
-        (_build_all_sales_olap_request): период, бар, без удалённых строк и чеков.
-        Иначе итог вкладки разошёлся бы с карточкой.
+        Второе поле группировки — NonCashPaymentType («Безналичный тип оплаты»): им
+        подписывается скидка без названия. Так iiko записывает чек, закрытый без
+        оплаты безналичным типом-списанием: вся цена позиций уходит в DiscountSum, а
+        названия скидки нет (2026: два чека типа «Пролив» на Большом пр., 30 710 ₽ —
+        все безымянные скидки года). У обычной оплаты поле пустое, деньги и чеки
+        названных видов от второго поля не меняются (сверено на 2026 году).
+
+        Фильтры — те же, что у единого запроса дашборда (_build_all_sales_olap_request):
+        период, бар, без удалённых строк и чеков. Иначе итог вкладки разошёлся бы с
+        карточкой. Плюс один свой: только строки со скидкой (DiscountPercent > 0) —
+        см. комментарий у фильтра.
 
         Агрегаты: DiscountSum — сумма скидки вида; UniqOrderId.OrdersCount — чеки,
         где этот вид лёг хотя бы на одну позицию (по видам не складываются: чек с
@@ -1392,14 +1400,23 @@ class OlapReports:
             return None
 
         print(f"\n[OLAP] Zaprashivayu skidki po vidam: {date_from} - {date_to}, bar: {bar_name or 'VSE'}")
-        base = self._build_all_sales_olap_request(date_from, date_to, bar_name)
+        filters = dict(self._build_all_sales_olap_request(date_from, date_to, bar_name)["filters"])
+        # Только строки, где скидка есть. Без фильтра группа «без названия» собирает и
+        # все позиции без скидки, и её «чеки» — почти все чеки периода (ноябрь 2026:
+        # 2 102 при одном чеке с безымянной скидкой). На суммы фильтр не влияет: у строки
+        # со скидкой процент больше нуля, отрицательных скидок нет (надбавки — в
+        # IncreaseSum); на 2026 году у строк с процентом <= 0 DiscountSum ровно 0.
+        # Фильтр — по проценту: DiscountSum в iiko не фильтруется (filteringAllowed
+        # false), DiscountPercent — да. Процент — доля (1 = 100%), верх 1000 — с запасом.
+        filters["DiscountPercent"] = {"filterType": "Range", "from": 0, "to": 1000,
+                                      "includeLow": False, "includeHigh": True}
         request_body = {
             "reportType": "SALES",
             "buildSummary": "false",
-            "groupByRowFields": ["ItemSaleEventDiscountType"],
+            "groupByRowFields": ["ItemSaleEventDiscountType", "NonCashPaymentType"],
             "groupByColFields": [],
             "aggregateFields": ["DiscountSum", "UniqOrderId.OrdersCount"],
-            "filters": base["filters"],
+            "filters": filters,
         }
 
         url = f"{self.api.base_url}/v2/reports/olap"
