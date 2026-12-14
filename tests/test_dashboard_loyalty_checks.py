@@ -169,9 +169,9 @@ class CardChecksFormula(unittest.TestCase):
             self.assertEqual(unit, table[label]["unit"], label)
             self.assertEqual(fmt, table[label]["format"], label)
 
-        # Новые строки идут сразу после «Списания баллов»
+        # Новые строки идут сразу после «Скидки» (до 2026-12-14 «Списания баллов»)
         labels = [row["metric"] for row in self.calc.get_table_data(metrics)]
-        idx = labels.index("Списания баллов")
+        idx = labels.index("Скидки")
         self.assertEqual(
             ["Чеки с картой", "Чеки без карты", "Доля чеков с картой", "Выручка по картам"],
             labels[idx + 1:idx + 5],

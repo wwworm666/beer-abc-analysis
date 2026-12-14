@@ -418,7 +418,7 @@ console.log('\n--- детали внутри карточки (2026-09-04) ---')
 test('классы деталей карточки описаны в CSS', () => {
     const classes = [
         'breakdown-tabs', 'breakdown-tab', 'breakdown-heading', 'breakdown-formula',
-        'breakdown-note', 'breakdown-link', 'breakdown-loading'
+        'breakdown-formula-text', 'breakdown-note', 'breakdown-link', 'breakdown-loading'
     ];
     const missing = classes.filter(cls => !CSS.includes(`.${cls}`));
     assert.deepEqual(missing, [], `нет правил для: ${missing.join(', ')}`);
@@ -452,7 +452,8 @@ test('клик по вкладке не схлопывает карточку, �
     assert.ok(js.slice(idx - 200, idx).includes('e.stopPropagation()'), 'клик по вкладке всплывает на карточку');
     assert.ok(js.includes("breakdown.addEventListener('click', (e) => e.stopPropagation())"), 'клики внутри раскрытия всплывают');
     assert.ok(!js.includes('window.location.href'), 'карточка кранов всё ещё уводит на /taps');
-    assert.ok(js.includes("DEFAULT_TAB = { draftShare: 'draft_liters', tapActivity: 'taps' }"), 'у розлива первой должна быть вкладка «Литры»');
+    assert.ok(js.includes("DEFAULT_TAB = { draftShare: 'draft_liters', tapActivity: 'taps', loyaltyWriteoffs: 'discount_types' }"),
+        'у розлива первой должна быть вкладка «Литры», у «Скидок» — «Виды скидок»');
 });
 
 test('детали принимаются только для текущего бара, периода и раскрытой карточки', () => {
@@ -462,6 +463,12 @@ test('детали принимаются только для текущего �
     // Сброс вместе с сотрудниками при смене бара/периода (конструктор + resetEmployeeData).
     assert.equal(js.split('this.cardDetails = {};').length - 1, 2, 'детали не сбрасываются при смене периода');
     assert.ok(js.includes('breakdown-formula'), 'формула секции не показывается текстом');
+    // Формула свёрнута в «Как считается» (CLAUDE.md, решение владельца 2026-09-27) и
+    // пишется во внутренний блок, а не в сам <details> — иначе textContent снесёт <summary>.
+    assert.ok(js.includes('<details class="breakdown-formula hidden">'), 'формула вкладки не свёрнута');
+    assert.ok(js.includes('<summary>Как считается</summary>'), 'у свёрнутой формулы нет подписи «Как считается»');
+    assert.ok(js.includes('els.formulaText.textContent = text'), 'формула пишется мимо .breakdown-formula-text');
+    assert.ok(!js.includes('formulaEl.textContent'), 'текст формулы затирает <summary>');
     // Один запрос на метрику и на ленивую секцию: повторное раскрытие ждёт тот же промис.
     assert.ok(js.includes('this._detailsInflight[metric.id] = promise'), 'детали без дедупликации запросов');
     assert.ok(js.includes('await this._detailsInflight[metric.id]'), 'повторное раскрытие не ждёт идущий запрос');
@@ -562,10 +569,37 @@ test('scorePercent/getStatus: у бюджетной метрики план — 
     assert.ok(py.includes("BUDGET_METRICS = frozenset({'loyaltyWriteoffs'})"), 'BUDGET_METRICS не совпадает с config.js');
 });
 
-test('config.js: бюджетная метрика — только списания баллов, подсказка объясняет пороги', () => {
+test('config.js: бюджетная метрика — только «Скидки», подсказка объясняет пороги', () => {
     assert.deepEqual(METRICS.filter(m => m.budget === true).map(m => m.id), ['loyaltyWriteoffs']);
     const m = METRICS.find(m => m.id === 'loyaltyWriteoffs');
     assert.ok(m.hint.includes('бюджет'), 'подсказка не объясняет светофор бюджета');
+});
+
+test('карточка «Скидки» (до 2026-12-14 «Списания баллов»): имя везде одно, виды скидок внутри', () => {
+    // id и ключ плана прежние — на них записаны планы, выгрузки и инструменты агентов.
+    const m = METRICS.find(m => m.id === 'loyaltyWriteoffs');
+    assert.equal(m.name, 'Скидки');
+    assert.equal(m.planKey, 'loyaltyWriteoffs');
+    assert.ok(m.hint.includes('Виды скидок'), 'подсказка не говорит, где разбивка по видам');
+    assert.ok(/баллы[^.]*акции/.test(m.hint), 'подсказка не объясняет, что внутри не только баллы');
+    assert.ok(/key: 'loyaltyWriteoffs'[^\n]*label: 'Скидки'/.test(read('static/js/dashboard/modules/comparison.js')),
+        'сравнение периодов называет карточку по-старому');
+    assert.ok(read('static/js/dashboard/modules/plans.js').includes("loyaltyWriteoffs: 'Скидки'"),
+        'форма планов называет карточку по-старому');
+    assert.ok(read('templates/dashboard/plans_tab.html').includes('<label>Скидки (₽)'), 'поле плана по-старому');
+    assert.ok(read('templates/dashboard/monthly_tab.html').includes('<h3>Скидки</h3>'), 'месячный отчёт по-старому');
+    // Старого имени в экранах и выгрузках дашборда не осталось (история — только в комментариях «до …»).
+    const files = [
+        'static/js/dashboard/core/config.js', 'static/js/dashboard/modules/analytics.js',
+        'static/js/dashboard/modules/comparison.js', 'static/js/dashboard/modules/plans.js',
+        'templates/dashboard/plans_tab.html', 'templates/dashboard/monthly_tab.html',
+        'core/export_manager.py', 'core/comparison_calculator.py', 'core/dashboard_analysis.py',
+        'routes/dashboard.py', 'core/dashboard_details.py',
+    ];
+    for (const rel of files) {
+        const lines = read(rel).split('\n').filter(l => /списани[еяй] баллов|списано баллов/i.test(l) && !l.includes('до 2026-12-14'));
+        assert.deepEqual(lines, [], `${rel}: старое имя карточки`);
+    }
 });
 
 test('analytics.js: средние и «выполнено» по score, отклонение по good, подпись «бюджет»', () => {
@@ -582,9 +616,9 @@ test('analytics.js: средние и «выполнено» по score, отк�
     assert.ok(!js.includes('план ${this.formatPlanShort'), 'подпись «план» зашита в разметку');
 });
 
-test('comparison.js: рост списаний красится как ухудшение', () => {
+test('comparison.js: рост скидок красится как ухудшение', () => {
     const js = read('static/js/dashboard/modules/comparison.js');
-    assert.ok(/key: 'loyaltyWriteoffs'[^\n]*budget: true/.test(js), 'списания без budget: true');
+    assert.ok(/key: 'loyaltyWriteoffs'[^\n]*budget: true/.test(js), 'скидки без budget: true');
     assert.ok(js.includes('change.budget ? !grew : grew'), 'топ изменений не зеркалит бюджет');
     assert.ok(js.includes('metric.budget ? diff < 0 : diff > 0'), 'таблица не зеркалит бюджет');
 });

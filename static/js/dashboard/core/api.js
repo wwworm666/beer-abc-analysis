@@ -262,7 +262,7 @@ export async function getEmployeeBreakdown(venueKey, dateFrom, dateTo) {
 /**
  * Детали одной карточки дашборда: секции-вкладки внутри раскрытия.
  * Без sectionId — все секции метрики из кэша дашборда; с sectionId — одна
- * ленивая секция (draft_liters, taps) из своего источника.
+ * ленивая секция (draft_liters, taps, discount_types) из своего источника.
  */
 export async function getCardDetails(venueKey, dateFrom, dateTo, metricId, sectionId = null) {
     const body = {

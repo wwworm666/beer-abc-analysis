@@ -122,7 +122,7 @@ salary/employee-связки переносят **период честно** (�
 |--------|---------|------|-----------|--------|--------|
 | `/monthly-report` ТОП-5 гостей (строки НЕ кликабельны) | клик по гостю | `/discounts` mode=rfm | `/discounts?mode=rfm&card=<CustomerCardNumber>&...` — авто-`loadRfmData()`, найти гостя по card, `showGuestDetails` | единственный путь к профилю гостя (страницы гостя нет) | L |
 | `/discounts` модалка гостя, строка DishName | клик по сорту | `/packaging` | `/packaging?...&beer=<DishName>` — ссылку рендерить ТОЛЬКО для фасовки (`is_packaged` по `DishGroup.TopParent`) | скидка→сорт→маржа | M |
-| `/` карточка «списания баллов» (loyaltyWriteoffs) | отдельный аффорданс «Разобрать акции» | `/discounts` | `/discounts?mode=discounts&bar=<venue→Store.Name>&...` + автозапуск | разбор акций без перевыбора | M–L |
+| `/` карточка «Скидки» (loyaltyWriteoffs; до 2026-12-14 «Списания баллов», виды скидок — уже вкладкой внутри) | отдельный аффорданс «Разобрать акции» | `/discounts` | `/discounts?mode=discounts&bar=<venue→Store.Name>&...` + автозапуск | разбор акций без перевыбора | M–L |
 
 Триггер «Средний чек» → /discounts выкинут: страница меряет средний чек только по скидочным
 заказам, связь ложная.

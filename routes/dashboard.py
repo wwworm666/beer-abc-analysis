@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from core.olap_reports import OlapReports
 from core.dashboard_analysis import DashboardMetrics
 from core.dashboard_details import (
-    build_card_details, section_draft_liters, section_taps,
+    build_card_details, section_draft_liters, section_taps, section_discount_types,
     METRIC_IDS, LAZY_SECTIONS, LAZY_ONLY_METRICS
 )
 from core.draft_loader import load_draft_kegs
@@ -92,6 +92,39 @@ def load_dashboard_sales(venue_key, date_from, date_to):
             olap.disconnect()
 
     return cached_olap(cache_key, _fetch_all_sales)
+
+
+def load_dashboard_discount_types(venue_key, date_from, date_to):
+    """
+    Скидки по видам для вкладки «Виды скидок» карточки «Скидки» (2026-12-14).
+
+    Отдельный маленький OLAP-запрос (OlapReports.get_discount_types_report): в едином
+    запросе дашборда нет названия скидки, а добавлять туда поле позиции рискованно -
+    оно делит строки, из которых считаются все карточки. Даты, бар и кэш - как у
+    load_dashboard_sales (10 мин, single-flight), ключ свой.
+
+    Returns:
+        dict {'data': [...]}; None - сбой iiko, не кэшируется.
+    """
+    venue_key = venue_key or 'all'
+    bar_name = venues_manager.get_iiko_name(venue_key) if venue_key != 'all' else None
+    date_to_inclusive = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
+    cache_key = f"discount_types_{venue_key}_{date_from}_{date_to_inclusive}"
+
+    def _fetch():
+        olap = OlapReports()
+        if not olap.connect():
+            print("   [ERROR] Не удалось подключиться к iiko API")
+            return None
+        try:
+            data = olap.get_discount_types_report(date_from, date_to_inclusive, bar_name)
+            if data is None:
+                return None
+            return data if data.get('data') else {'data': []}
+        finally:
+            olap.disconnect()
+
+    return cached_olap(cache_key, _fetch)
 
 
 # Ключи ответа «Аналитики»: snake_case расчёта (DashboardMetrics.calculate_metrics)
@@ -263,7 +296,9 @@ def dashboard_card_details():
 
     С section='draft_liters' - топ кегов по литрам из тех же данных, что
     страница /draft (core/draft_loader.py, общий ключ кэша draft_kegs_*);
-    с section='taps' - краны с простоем из data/taps_data.json.
+    с section='taps' - краны с простоем из data/taps_data.json;
+    с section='discount_types' - скидки по видам (отдельный запрос iiko,
+    load_dashboard_discount_types), под таблицей - сумма карточки, если разошлась.
 
     Коды: 400 без дат / при неизвестной метрике или секции; 500 при сбое iiko
     (как у соседей, не кэшируется); 502 если не удалось загрузить данные /draft.
@@ -299,6 +334,16 @@ def dashboard_card_details():
                 block = strip_service_fields(analyzer.build(bar_name))
                 block['generated_at'] = raw.get('fetched_at')
                 section = section_draft_liters(block)
+            elif section_id == 'discount_types':
+                types = load_dashboard_discount_types(venue_key, date_from, date_to)
+                if types is None:
+                    return jsonify({'error': 'Не удалось получить скидки по видам из iiko'}), 500
+                # Сумма карточки - из того же кэша, что сама карточка; без него вкладка
+                # всё равно показывается, просто без сверки.
+                sales = load_dashboard_sales(venue_key, date_from, date_to)
+                card_total = (DashboardMetrics()._sum_discounts(sales.get('data') or [])
+                              if sales is not None else None)
+                section = section_discount_types(types, card_total)
             else:
                 bar_id = VENUE_TO_BAR_MAPPING.get(venue_key)
                 detail = taps_manager.tap_activity_by_tap(bar_id, date_from, date_to)
@@ -857,7 +902,7 @@ def plans_export():
             'markupDraft': 'Наценка розлив (%)',
             'markupPackaged': 'Наценка фасовка (%)',
             'markupKitchen': 'Наценка кухня (%)',
-            'loyaltyWriteoffs': 'Списания баллов (₽)',
+            'loyaltyWriteoffs': 'Скидки (₽)',
             'tapActivity': 'Активность кранов (%)',
             # План доли чеков с картой (2026-09-05): у старых месяцев подставлен дефолт
             # PLAN_DEFAULTS через get_all_plans, поэтому колонка всегда заполнена.
@@ -1548,7 +1593,7 @@ def export_pdf():
     Тело, факт, план и строки — как у export_excel (одна функция
     ExportManager.dashboard_rows); % плана = факт / план × 100, разница = факт −
     план, у метрики без плана — «—». Светофор HTML-варианта — как на экране: у
-    бюджетных метрик (списания баллов) план — потолок, статус от зеркального
+    бюджетных метрик (скидки) план — потолок, статус от зеркального
     процента (core.plans_manager.plan_score).
 
     reportlab в requirements.txt нет, поэтому на проде отдаётся HTML-страница

@@ -110,7 +110,8 @@ class DashboardMetrics:
         other_margin = self._sum_margin(other_records)
         total_margin = draft_margin + bottles_margin + kitchen_margin + strong_margin + other_margin
 
-        # Списания баллов (сумма скидок из DiscountSum)
+        # Скидки (до 2026-12-14 «Списания баллов»): все скидки чека из DiscountSum.
+        # Ключ loyalty_points_written_off прежний: на нём API, планы и выгрузки.
         loyalty_points = self._sum_discounts(all_records)
 
         # Лояльность: чеки и выручка с картой / без карты.
@@ -205,7 +206,7 @@ class DashboardMetrics:
             {'metric': 'Наценка фасовка', 'value': metrics['bottles_markup'], 'unit': '%', 'format': 'percent'},
             {'metric': 'Наценка кухня', 'value': metrics['kitchen_markup'], 'unit': '%', 'format': 'percent'},
 
-            {'metric': 'Списания баллов', 'value': metrics['loyalty_points_written_off'], 'unit': 'баллов', 'format': 'number'},
+            {'metric': 'Скидки', 'value': metrics['loyalty_points_written_off'], 'unit': '₽', 'format': 'money'},
 
             {'metric': 'Чеки с картой', 'value': metrics['card_checks'], 'unit': 'шт', 'format': 'number'},
             {'metric': 'Чеки без карты', 'value': metrics['nocard_checks'], 'unit': 'шт', 'format': 'number'},
@@ -358,7 +359,7 @@ class DashboardMetrics:
 
         Строки единого OLAP-запроса раскладываются по значению AuthUser, и для
         каждого сотрудника вызывается calculate_metrics на его строках. Формулы
-        общие по построению, поэтому сумма выручки, чеков, прибыли и списаний
+        общие по построению, поэтому сумма выручки, чеков, прибыли и скидок
         по сотрудникам равна карточке дашборда, а не «почти равна». До
         2026-09-04 разбивка шла четырьмя отдельными OLAP-запросами без кэша.
 

@@ -1344,6 +1344,11 @@ py -3 scripts/mcp_eval.py          # сухой план эталонного п
 
 ## Changelog
 
+- **2026-12-14** — Карточка «Списания баллов» на дашборде называется «Скидки». Инструмент
+  `analytics_dashboard_card_details` принимает ещё одну ленивую секцию `discount_types` — скидки по
+  видам (название скидки из iiko, сумма, чеки); `CARD_LAZY_SECTIONS` = `LAZY_SECTIONS` сайта (`tests/test_mcp_tools_analytics.py`).
+  Описания метрики `loyaltyWriteoffs` в `core/mcp/tools/analytics.py` и `staff.py` говорят «скидки»,
+  ключи прежние. Новых инструментов нет, число инструментов не изменилось.
 - **2026-12-12** — Пятый бар «Марата» (`marata`, bar5) во всех инструментах: перечисления баров,
   схемы и тексты строятся из таблицы баров `core/venues_config.SITE_BARS`. `common_bars_reference`
   берёт `bar_id` из таблицы (раньше сводил через имя iiko — у «Марата» имя на сайте и склад iiko

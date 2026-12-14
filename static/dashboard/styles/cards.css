@@ -1230,12 +1230,23 @@
     outline-offset: 1px;
 }
 
-/* Формула секции — видимым текстом: подсказка в title на телефоне не работает. */
+/* Формула секции — в свёрнутом «Как считается» (CLAUDE.md: пояснения свёрнуты по
+   умолчанию): текст на странице в один клик, и на телефоне тоже — title там не работает. */
 .breakdown-formula {
     margin-bottom: var(--spacing-sm);
     font-size: 0.72rem;
     line-height: 1.3;
     color: var(--text-tertiary);
+}
+
+.breakdown-formula summary {
+    width: fit-content;
+    cursor: pointer;
+    color: var(--text-secondary);
+}
+
+.breakdown-formula-text {
+    margin-top: 4px;
 }
 
 .breakdown-note {
