@@ -14,7 +14,10 @@
    и несколько месяцев - среднее «бар × месяц», взвешенное по сменам; бар без целей в
    итог не входит и называется в предупреждении.
 
-3. Статусы без процента: no_targets, no_shifts, too_long - с понятным сообщением.
+3. Статусы без процента: no_targets, no_shifts, too_long - с понятным сообщением. Смены
+   проверяются раньше целей: бар без закрытых смен (Марата до открытия 11.12.2026) -
+   «нет закрытых смен», а не «без целей»; «цели не заданы» - только у бара, который
+   работал (2026-12-14 (4)).
 
 4. Вкладки: «Итого» «Показателей» и «Баров» = число карточки; подписи «факт · цель ·
    мин»; «Сотрудники» - личный KPI тех, кто работал на баре (как «Расчёт ЗП»).
@@ -54,6 +57,7 @@ from routes.dashboard import dashboard_bp  # noqa: E402
 from routes.employee import _build_kpi_metrics, employee_bp  # noqa: E402
 
 BOL, LIG = "Большой пр. В.О", "Лиговский"
+KREM, MARATA = "Пивная культура", "Паб Культура Марата"   # имена касс в сменах iiko
 DEC = ("2026-12-01", "2026-12-07")
 YANDEX = "ЯндексКарты Лагер"
 
@@ -133,6 +137,10 @@ def shift(location, day, hours=12.0, late=False):
 SHIFTS = ([shift(BOL, d) for d in ("2026-11-29", "2026-11-30", "2026-12-01", "2026-12-03", "2026-12-04")]
           + [shift(BOL, "2026-12-02", late=True)]
           + [shift(LIG, d, hours=10.0) for d in ("2026-12-01", "2026-12-02")])
+
+# Кременчугская работала 01-02.12, но целей у неё нет: она - «цели не заданы» и называется
+# в заметке. У Варшавской и Марата закрытых смен нет - «нет закрытых смен», без заметки.
+NETWORK_SHIFTS = SHIFTS + [shift(KREM, d) for d in ("2026-12-01", "2026-12-02")]
 
 # Счётчики «склад × день» декабря (ответы get_*_by_store_day).
 LOYALTY = [
@@ -316,10 +324,11 @@ class BuildSingleBar(unittest.TestCase):
 
 
 class BuildNetwork(unittest.TestCase):
-    """«Все бары»: Большой (4 смены) и Лиговский (2 смены); у трёх баров целей нет."""
+    """«Все бары»: Большой (4 смены) и Лиговский (2 смены); у трёх баров целей нет, из них
+    работала только Кременчугская."""
 
     def setUp(self):
-        self.payload = build(self, "all")
+        self.payload = build(self, "all", shifts=NETWORK_SHIFTS)
 
     def test_weighted_by_shifts(self):
         p = self.payload
@@ -330,14 +339,16 @@ class BuildNetwork(unittest.TestCase):
         bars = {b["venue"]: b for b in p["bars"]}
         self.assertEqual((91.7, 4), (bars["bolshoy"]["percent"], bars["bolshoy"]["shifts"]))
         self.assertEqual((33.3, 2), (bars["ligovskiy"]["percent"], bars["ligovskiy"]["shifts"]))
-        for venue in ("kremenchugskaya", "varshavskaya", "marata"):
-            self.assertEqual(("no_targets", None), (bars[venue]["status"], bars[venue]["percent"]))
+        self.assertEqual(("no_targets", None),
+                         (bars["kremenchugskaya"]["status"], bars["kremenchugskaya"]["percent"]))
+        for venue in ("varshavskaya", "marata"):
+            self.assertEqual(("no_shifts", None), (bars[venue]["status"], bars[venue]["percent"]))
         # Показатель сети - тоже по сменам: карты (50 × 4 + 0 × 2) / 6 = 33,3 и т. д.
         kpis = kpis_of(p)
         self.assertEqual([33.3, 50.0, 133.3], [kpis[k]["percent"] for k in ("kpi1", "kpi2", "kpi3")])
-        self.assertEqual(["Кременчугская, Варшавская, Марата"],
-                         [w.split(": ")[1].split(" - ")[0] for w in p["warnings"]])
-        self.assertIn("в итог сети не входят", p["warnings"][0])
+        # В заметке - только бар, который работал без целей.
+        self.assertEqual(["Без целей на декабрь 2026: Кременчугская - в итог сети не входят"],
+                         p["warnings"])
 
     def test_sections(self):
         metrics = dk.section_kpi_metrics(self.payload)
@@ -350,13 +361,27 @@ class BuildNetwork(unittest.TestCase):
         bars = dk.section_kpi_bars(self.payload)
         self.assertEqual(("kpi_bars", "Бары"), (bars["id"], bars["title"]))
         self.assertEqual([(BOL, 91.7, "4 закрытые смены"), (LIG, 33.3, "2 закрытые смены"),
-                          ("Кременчугская", None, "цели не заданы"), ("Варшавская", None, "цели не заданы"),
-                          ("Марата", None, "цели не заданы")],
+                          ("Кременчугская", None, "цели не заданы"),
+                          ("Варшавская", None, "нет закрытых смен"), ("Марата", None, "нет закрытых смен")],
                          [(r["name"], r["value"], r["sub"]) for r in bars["rows"]])
         self.assertIsNone(bars["rows"][2]["meter"])
         # Инвариант: «Вся сеть» = число на карточке = «Итого» «Показателей».
         self.assertEqual(("Вся сеть", 72.2), (bars["total"]["name"], bars["total"]["value"]))
         self.assertEqual(dk.FORMULA_BARS, bars["formula"])
+
+    def test_bar_without_shifts_is_not_without_targets(self):
+        """Бар, который не работал (Марата до открытия 11.12.2026), - «нет закрытых смен».
+
+        До 2026-12-14 (4) цели проверялись раньше смен, и заметка писала «Без целей на ноябрь
+        2026: Марата - в итог сети не входят», хотя бар ещё не был открыт.
+        """
+        p = build(self, "all")                     # смены только у Большого и Лиговского
+        self.assertEqual(("ok", 72.2, []), (p["status"], p["percent"], p["warnings"]))
+        dec = p["months"][0]
+        self.assertEqual({"kremenchugskaya": "no_shifts", "varshavskaya": "no_shifts", "marata": "no_shifts"},
+                         {b["venue"]: b["status"] for b in dec["bars"] if b["status"] != "ok"})
+        self.assertEqual(["нет закрытых смен"] * 3, [r["sub"] for r in dk.section_kpi_bars(p)["rows"][2:]])
+        self.assertIsNone(dk.section_kpi_metrics(p)["note"])
 
     def test_store_rows_are_split_by_bar(self):
         """В сети строки делятся по Store.Name: у Большого те же 91,7 %, что при выборе бара."""
@@ -387,11 +412,20 @@ class Periods(unittest.TestCase):
         self.assertIn("взвешенное по сменам", sec["total"]["hint"])
 
     def test_month_without_targets_is_skipped_with_warning(self):
-        # Лиговский: на ноябрь целей нет - считается только декабрь (33,3 %).
-        p = build(self, "ligovskiy", period=("2026-11-29", "2026-12-02"), store=LIG)
+        # Лиговский работал 30.11, но на ноябрь целей нет - считается только декабрь (33,3 %).
+        p = build(self, "ligovskiy", period=("2026-11-29", "2026-12-02"), store=LIG,
+                  shifts=SHIFTS + [shift(LIG, "2026-11-30", hours=10.0)])
         self.assertEqual(("ok", 33.3), (p["status"], p["percent"]))
         self.assertEqual(["no_targets", "ok"], [m["status"] for m in p["months"]])
         self.assertEqual(["ноябрь 2026: цели не заданы, эти дни не учтены"], p["warnings"])
+
+    def test_month_without_shifts_is_skipped_with_warning(self):
+        # Тот же период, но в ноябре у Лиговского закрытых смен нет: месяц - «нет закрытых
+        # смен», а не «цели не заданы» (смены проверяются первыми).
+        p = build(self, "ligovskiy", period=("2026-11-29", "2026-12-02"), store=LIG)
+        self.assertEqual(("ok", 33.3), (p["status"], p["percent"]))
+        self.assertEqual(["no_shifts", "ok"], [m["status"] for m in p["months"]])
+        self.assertEqual(["ноябрь 2026: нет закрытых смен, эти дни не учтены"], p["warnings"])
 
     def test_too_long(self):
         p = build(self, "all", period=("2026-09-01", "2026-12-14"))
@@ -404,17 +438,40 @@ class Periods(unittest.TestCase):
     def test_no_closed_shifts(self):
         p = build(self, "bolshoy", period=("2026-12-10", "2026-12-12"), store=BOL)
         self.assertEqual(("no_shifts", None), (p["status"], p["percent"]))
-        self.assertIn("Нет закрытых кассовых смен за период", p["message"])
+        self.assertEqual("Нет закрытых кассовых смен за период. Смена входит в KPI после закрытия",
+                         p["message"])
         self.assertEqual(p["message"], dk.section_kpi_bars(p)["error"])
 
+    def test_bar_before_opening(self):
+        """Марата за ноябрь: ни смен, ни целей - «нет закрытых смен», а не «цели не заданы»."""
+        p = build(self, "marata", period=("2026-11-01", "2026-11-30"), store=MARATA)
+        self.assertEqual(("no_shifts", None), (p["status"], p["percent"]))
+        self.assertIn("Нет закрытых кассовых смен за период", p["message"])
+
     def test_no_targets(self):
-        p = build(self, "marata", store="Паб Культура Марата")
+        p = build(self, "marata", store=MARATA, shifts=SHIFTS + [shift(MARATA, "2026-12-03")])
+        self.assertEqual(("no_targets", "Цели KPI для бара на декабрь 2026 не заданы"),
+                         (p["status"], p["message"]))
+        # Октябрь-декабрь: смены только в декабре. Без процента, причина - цели декабря:
+        # месяцы без смен её не прячут и в сообщении не названы.
+        p = build(self, "marata", period=("2026-10-01", "2026-12-07"), store=MARATA,
+                  shifts=SHIFTS + [shift(MARATA, "2026-12-03")])
+        self.assertEqual(["no_shifts", "no_shifts", "no_targets"], [m["status"] for m in p["months"]])
         self.assertEqual(("no_targets", "Цели KPI для бара на декабрь 2026 не заданы"),
                          (p["status"], p["message"]))
         empty = make_calc(self, {"defaults": {}, "months": {}})
         p = build(self, "all", calc=empty)
         self.assertEqual(("no_targets", "Цели KPI на декабрь 2026 не заданы"), (p["status"], p["message"]))
         self.assertEqual(0, p["kpi_count"])
+
+    def test_network_targets_only_at_bars_without_closed_shifts(self):
+        """05.12: у Большого смена ещё открыта, Лиговский не работал, а Марата (без целей)
+        смену закрыл. Процента нет; сообщение не говорит, что целей нет у всей сети."""
+        p = build(self, "all", period=("2026-12-05", "2026-12-05"),
+                  shifts=SHIFTS + [shift(MARATA, "2026-12-05")])
+        self.assertEqual(("no_targets", None), (p["status"], p["percent"]))
+        self.assertEqual("Цели KPI на декабрь 2026 не заданы у баров со сменами (Марата); "
+                         "у баров с целями закрытых смен нет", p["message"])
 
 
 class EmployeesSection(unittest.TestCase):
@@ -621,7 +678,8 @@ class Endpoint(unittest.TestCase):
         mocks["load_kpi_shifts"].assert_not_called()
 
     def test_month_without_targets_needs_no_counters(self):
-        mocks = self.patched()
+        mocks = self.patched(shifts={"employees": [{"id": "e1", "name": "Анна"}],
+                                     "metrics_by_id": {"e1": {"shifts": [shift(BOL, "2026-10-02")]}}})
         response = make_client().post("/api/dashboard-kpi", json={
             "bar": "all", "date_from": "2026-10-01", "date_to": "2026-10-07"})
         self.assertEqual("no_targets", response.get_json()["status"])

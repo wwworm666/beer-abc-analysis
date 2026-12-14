@@ -31,7 +31,8 @@
    % показателя = (факт − мин) / (цель − мин) × 100 в границах 0…200 (capped_ratio).
    Процент бара за месяц - kpi_percent: среднее % показателей.
 5. Несколько месяцев и «Все бары» - среднее процентов «бар × месяц», взвешенное по числу
-   закрытых смен. Бар без целей в месяце в среднее не входит («цели не заданы»).
+   закрытых смен. Бар без закрытых смен в месяце в среднее не входит («нет закрытых смен»,
+   проверяется первым), бар, работавший без целей, - тоже («цели не заданы»).
 
 Инвариант: «Итого» вкладок «Показатели» и «Бары» = число на карточке (одно и то же
 поле payload['percent']). Вкладка «Сотрудники» - личный KPI людей (по всей сети, как в
@@ -99,7 +100,7 @@ BAR_SHORT = {b['key']: b['short'] for b in SITE_BARS}
 
 FORMULA_METRICS = (
     '% показателя = (факт − минимум) / (цель − минимум) × 100, от 0 до 200: факт на минимуме '
-    'и ниже - 0 %, на цели - 100 %, потолок - 200 %. Если минимум выше цели (опоздания, '
+    'и ниже - 0%, на цели - 100%, потолок - 200%. Если минимум выше цели (опоздания, '
     'отмены), лучше меньше. Это тот же множитель, что у премии в «Расчёте ЗП». KPI бара = '
     'среднее % его показателей; цели и минимумы - цели бара на месяц со страницы «Цели». '
     'Факты - за дни, когда у бара есть закрытая кассовая смена (сегодняшняя смена войдёт '
@@ -291,17 +292,27 @@ def _kpi_row(key, row):
 
 def _bar_month(kpi_calc, venue, seg, month_targets, kpi_keys, kpi_config, shifts, sales_by,
                month_extras, store_venue, plan_fn):
-    """KPI одного бара за месяц периода: {venue, name, month, status, percent, shifts, kpis}."""
+    """KPI одного бара за месяц периода: {venue, name, month, status, targets, percent, shifts, kpis}.
+
+    Сначала смены, потом цели: бар без закрытых смен в месяце (ещё не открылся, закрыт,
+    смена ещё идёт) - «нет закрытых смен», даже если целей у него тоже нет. «Цели не
+    заданы» - только у бара, который работал. До 2026-12-14 (4) цели проверялись первыми,
+    и Марата за месяцы до открытия (11.12.2026) попадал в заметку «Без целей ... в итог
+    сети не входят». targets - заданы ли цели (для точного сообщения сети, _payload).
+    """
     seg_from, seg_to, month = seg
     name = BAR_NAMES.get(venue, venue)
-    unit = {'venue': venue, 'name': name, 'month': month, 'status': STATUS_NO_TARGETS,
-            'percent': None, 'ratio': None, 'shifts': 0, 'days': 0, 'kpis': []}
     loc_targets = (month_targets or {}).get(RUSSIAN_BAR_NAMES.get(venue, venue))
-    if not isinstance(loc_targets, dict) or not any(targets_are_set(loc_targets.get(k)) for k in kpi_keys):
-        return unit
+    has_targets = isinstance(loc_targets, dict) and any(targets_are_set(loc_targets.get(k))
+                                                        for k in kpi_keys)
+    unit = {'venue': venue, 'name': name, 'month': month, 'status': STATUS_NO_SHIFTS,
+            'targets': has_targets, 'percent': None, 'ratio': None, 'shifts': 0, 'days': 0,
+            'kpis': []}
     own = [sh for sh in shifts if seg_from <= (sh.get('date') or '') <= seg_to]
     if not own:
-        unit['status'] = STATUS_NO_SHIFTS
+        return unit
+    unit['status'] = STATUS_NO_TARGETS
+    if not has_targets:
         return unit
     days = {sh['date'] for sh in own}
     rows = [r for day in sorted(days) for r in sales_by.get((venue, day), [])]
@@ -317,6 +328,22 @@ def _bar_month(kpi_calc, venue, seg, month_targets, kpi_keys, kpi_config, shifts
     unit.update(status=STATUS_OK, percent=kpi_percent(result), shifts=len(own), days=len(days),
                 ratio=sum(k['ratio'] for k in kpis) / len(kpis), kpis=kpis)
     return unit
+
+
+def _group_status(statuses):
+    """Статус месяца, бара за период или всего ответа по статусам его частей.
+
+    Посчитана хоть одна часть - ok. Иначе «цели не заданы», если хоть один бар работал без
+    целей: это поправимо на «Целях», и «нет смен» у других баров или месяцев эту причину не
+    прячет (Марата за октябрь-декабрь 2026 - «цели на декабрь не заданы», а не «нет смен»).
+    Иначе - «нет закрытых смен»: бар не работал или смена ещё не закрыта.
+    """
+    statuses = set(statuses)
+    if STATUS_OK in statuses:
+        return STATUS_OK
+    if STATUS_NO_TARGETS in statuses:
+        return STATUS_NO_TARGETS
+    return STATUS_NO_SHIFTS
 
 
 def _month_entry(seg, units, kpi_keys, kpi_config):
@@ -345,19 +372,14 @@ def _month_entry(seg, units, kpi_keys, kpi_config):
             'percent': round(sum(b['ratio'] * b['shifts'] for b in bars) / bar_weight * 100, 1),
             'bars': bars,
         })
-    if ok:
-        status = STATUS_OK
-    elif any(u['status'] == STATUS_NO_SHIFTS for u in units):
-        status = STATUS_NO_SHIFTS
-    else:
-        status = STATUS_NO_TARGETS
     return {
         'month': month, 'label': month_label(month), 'from': seg_from, 'to': seg_to,
-        'status': status,
+        'status': _group_status(u['status'] for u in units),
         'percent': round(weighted / weight * 100, 1) if weight else None,
         'shifts': weight, '_weighted': weighted,
         'kpis': kpis,
-        'bars': [{**{k: u[k] for k in ('venue', 'name', 'status', 'percent', 'shifts', 'days')},
+        'bars': [{**{k: u[k] for k in ('venue', 'name', 'status', 'targets', 'percent', 'shifts',
+                                       'days')},
                   '_ratio': u['ratio']} for u in units],
     }
 
@@ -441,15 +463,9 @@ def _payload(venue_key, date_from, date_to, months, venues):
         units = [b for m in months for b in m['bars'] if b['venue'] == venue]
         ok = [u for u in units if u['status'] == STATUS_OK and u['shifts']]
         shifts = sum(u['shifts'] for u in ok)
-        if ok:
-            status = STATUS_OK
-        elif any(u['status'] == STATUS_NO_SHIFTS for u in units):
-            status = STATUS_NO_SHIFTS
-        else:
-            status = STATUS_NO_TARGETS
         bars.append({
             'venue': venue, 'name': BAR_NAMES.get(venue, venue), 'short': BAR_SHORT.get(venue, venue),
-            'status': status, 'shifts': shifts,
+            'status': _group_status(u['status'] for u in units), 'shifts': shifts,
             # из несокращённых долей, как итог: у одного месяца = kpi_percent бара
             'percent': (round(sum(u['_ratio'] * u['shifts'] for u in ok) / shifts * 100, 1)
                         if shifts else None),
@@ -458,22 +474,26 @@ def _payload(venue_key, date_from, date_to, months, venues):
         for b in m['bars']:
             b.pop('_ratio', None)
 
-    if ok_months:
-        status = STATUS_OK
-    elif any(m['status'] == STATUS_NO_SHIFTS for m in months):
-        status = STATUS_NO_SHIFTS
-    else:
-        status = STATUS_NO_TARGETS
-
-    labels = ', '.join(m['label'] for m in months)
+    status = _group_status(m['status'] for m in months)
     single = venue_key != 'all'
     message = None
     if status == STATUS_NO_TARGETS:
+        # только месяцы, где работали без целей: месяц без смен здесь не называем
+        missing = [m for m in months if m['status'] == STATUS_NO_TARGETS]
+        labels = ', '.join(m['label'] for m in missing)
         message = (f'Цели KPI для бара на {labels} не заданы' if single
                    else f'Цели KPI на {labels} не заданы')
+        if not single and any(b['status'] == STATUS_NO_SHIFTS and b['targets']
+                              for m in missing for b in m['bars']):
+            # цели есть только у баров без закрытых смен (смена ещё идёт, бар не работал):
+            # «цели не заданы» без уточнения было бы неправдой - называем бары со сменами
+            worked = dict.fromkeys(b['name'] for m in missing for b in m['bars']
+                                   if b['status'] == STATUS_NO_TARGETS)
+            message += (f" у баров со сменами ({', '.join(worked)}); "
+                        'у баров с целями закрытых смен нет')
     elif status == STATUS_NO_SHIFTS:
-        message = ('Нет закрытых кассовых смен за период: KPI считается по закрытым сменам, '
-                   'сегодняшняя войдёт после закрытия')
+        # без «сегодняшней»: так же бывает за прошлый месяц, когда бар ещё не работал
+        message = 'Нет закрытых кассовых смен за период. Смена входит в KPI после закрытия'
 
     warnings = []
     if status == STATUS_OK:
