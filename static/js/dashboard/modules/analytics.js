@@ -449,7 +449,7 @@ class Analytics {
         // Колонок — по самой длинной группе страницы, одно число на все ряды: 4, а на
         // баре с крепким алкоголем 5 (его карточки — пятые в рядах «Выручка»,
         // «Структура», «Наценка»). Карточки страницы одной ширины, колонка читается
-        // сверху вниз, у коротких рядов («Чек и прибыль», «Лояльность») пустые ячейки
+        // сверху вниз, у коротких рядов («Чек и прибыль», «Лояльность и KPI») пустые ячейки
         // справа. Сетку строит cards.css по data-cols; он знает 4 и 5 колонок.
         const sizes = METRIC_GROUPS.map(g => stats.filter(s => s.metric.group === g.id).length);
         root.dataset.cols = String(Math.max(4, ...sizes));
@@ -640,10 +640,14 @@ class Analytics {
         if (card) this.fillKpiCard(card, stat);
         const row = this.metricsGrid.querySelector(`.mv-mobile [data-metric-id="${metric.id}"]`);
         if (row) this.fillKpiMobileRow(row, stat);
+        // Заголовок мобильной группы пересчитывается из тех же строк, что при отрисовке:
+        // в ряду «Лояльность и KPI» процент KPI его не меняет (groupHeadSummary).
         const groupPct = this.metricsGrid.querySelector(`.mv-mobile [data-group-id="${metric.group}"] .m-group-pct`);
-        if (groupPct) {
-            groupPct.className = `m-group-pct ${stat.status}`;
-            groupPct.textContent = stat.hasPlan ? `${stat.percent.toFixed(0)}%` : '—';
+        if (groupPct && Array.isArray(this.currentStats)) {
+            const head = this.groupHeadSummary(this.currentStats.filter(s =>
+                s.metric.group === metric.group && !HEADLINE_METRIC_IDS.includes(s.metric.id)));
+            groupPct.className = `m-group-pct ${head.status}`;
+            groupPct.textContent = head.text;
         }
     }
 
@@ -901,18 +905,29 @@ class Analytics {
     }
 
     /**
+     * Процент в заголовке мобильной группы: средний % плана её метрик и цвет по порогу
+     * плана. Карточка со своим числом и светофором (separate, «KPI») в него не входит,
+     * если в группе есть метрики с планом: с 2026-12-14 KPI стоит в ряду «Лояльность и
+     * KPI» рядом с «Долей чеков с картой», и заголовок — про план, как у остальных групп.
+     * Группа только из таких карточек показывает их процент их светофором (kpiStatus).
+     * Нет ни одной метрики с числом — прочерк.
+     */
+    groupHeadSummary(groupStats) {
+        const planned = groupStats.filter(s => !s.metric.separate);
+        const own = planned.length === 0;
+        const withPlan = (own ? groupStats : planned).filter(s => s.hasPlan);
+        if (!withPlan.length) return { text: '—', status: 'neutral' };
+        const avg = withPlan.reduce((sum, s) => sum + s.score, 0) / withPlan.length;
+        return { text: `${avg.toFixed(0)}%`, status: own ? kpiStatus(avg) : getStatus(avg) };
+    }
+
+    /**
      * Свёрнутая группа: строка с названием, числом метрик и общим процентом.
-     * Общий процент группы — среднее по метрикам группы, у которых есть план.
+     * Общий процент группы — среднее по метрикам группы, у которых есть план
+     * (groupHeadSummary: KPI в него не входит).
      */
     renderMobileGroup(group, groupStats) {
-        const withPlan = groupStats.filter(s => s.hasPlan);
-        const avg = withPlan.length
-            ? withPlan.reduce((sum, s) => sum + s.score, 0) / withPlan.length
-            : 0;
-        // Группа «KPI» — свой светофор (kpiStatus), а не порог плана 90%
-        const own = groupStats.every(s => s.metric.separate);
-        let status = 'neutral';
-        if (withPlan.length) status = own ? kpiStatus(avg) : getStatus(avg);
+        const summary = this.groupHeadSummary(groupStats);
 
         const el = document.createElement('div');
         el.className = 'm-group';
@@ -925,7 +940,7 @@ class Analytics {
         head.innerHTML = `
             <span class="m-group-name">${group.name.toUpperCase()}</span>
             <span class="m-group-count">${groupStats.length} ${this.pluralMetrics(groupStats.length)}</span>
-            <span class="m-group-pct ${status}">${withPlan.length ? avg.toFixed(0) + '%' : '—'}</span>
+            <span class="m-group-pct ${summary.status}">${summary.text}</span>
             ${CHEVRON_SVG}
         `;
 
@@ -980,7 +995,7 @@ class Analytics {
     }
 
     /**
-     * Строка KPI в мобильной группе «KPI»: значение справа, шкала и подпись ниже.
+     * Строка KPI в мобильной группе «Лояльность и KPI»: значение справа, шкала и подпись ниже.
      * Тело перерисовывается на месте (fillKpiMobileRow), когда KPI догрузится:
      * раскрытие строки (вкладки) живёт внутри неё и не теряется.
      */

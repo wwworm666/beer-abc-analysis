@@ -114,6 +114,16 @@
 .metrics-grid-row > .metric-card > .mc-bars      { grid-row: 3; align-self: start; }
 .metrics-grid-row > .metric-card > .mc-footer    { grid-row: 4; align-self: start; }
 
+/* Карточка «KPI» стоит в общем ряду (с 2026-12-14 — «Лояльность и KPI», рядом с «Долей
+   чеков с картой»). Её тело перерисовывается на месте, когда KPI догрузится (fillKpiCard),
+   поэтому значение, шкала и подвал лежат в обёртке .mc-kpi-body. display: contents отдаёт
+   их подсетке ряда: части KPI стоят на одной линии с частями соседней карточки, а не
+   столбиком в ряду значения. */
+.metrics-grid-row > .metric-card-kpi > .mc-kpi-body                { display: contents; }
+.metrics-grid-row > .metric-card-kpi > .mc-kpi-body > .metric-value { grid-row: 2; align-self: start; }
+.metrics-grid-row > .metric-card-kpi > .mc-kpi-body > .mc-bars      { grid-row: 3; align-self: start; }
+.metrics-grid-row > .metric-card-kpi > .mc-kpi-body > .mc-footer    { grid-row: 4; align-self: start; }
+
 /* ============================================
    METRIC CARD — Минималистичный дизайн
    ============================================ */
