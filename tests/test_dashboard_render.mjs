@@ -60,13 +60,13 @@ test('в каждой группе есть метрики', () => {
     }
 });
 
-test('четыре группы по 4 метрики заполняют ряд целиком, «Лояльность» и «KPI» — по одной; с крепким алкоголем — 5/4/5/5/1/1', () => {
-    assert.equal(METRIC_GROUPS.length, 6);
+test('четыре группы по 4 метрики заполняют ряд целиком, «Лояльность и KPI» — две; с крепким алкоголем — 5/4/5/5/2', () => {
+    assert.equal(METRIC_GROUPS.length, 5);
     const count = (list) => METRIC_GROUPS.map(g => list.filter(m => m.group === g.id).length);
     // Бар без крепкого алкоголя: необязательных карточек нет на экране.
-    assert.deepEqual(count(METRICS.filter(m => !m.optional)), [4, 4, 4, 4, 1, 1]);
+    assert.deepEqual(count(METRICS.filter(m => !m.optional)), [4, 4, 4, 4, 2]);
     // Лиговский и «Все бары»: крепкий — пятый в рядах выручки, структуры и наценки (2026-12-13).
-    assert.deepEqual(count(METRICS), [5, 4, 5, 5, 1, 1]);
+    assert.deepEqual(count(METRICS), [5, 4, 5, 5, 2]);
 });
 
 test('колонок на странице — по самой длинной группе: 4 без крепкого, 5 с ним (cards.css знает обе)', () => {
@@ -133,15 +133,16 @@ const LOYALTY_IDS = ['cardChecksShare'];
 /** Бывшие карточки лояльности — теперь вкладки внутри «Доли чеков с картой». */
 const FOLDED_LOYALTY_IDS = ['cardChecks', 'nocardChecks', 'cardRevenue'];
 
-test('группа «Лояльность» — перед «KPI», в ней одна карточка «Доля чеков с картой»', () => {
+test('группа лояльности — последняя, «Лояльность и KPI»: «Доля чеков с картой», за ней «KPI»', () => {
     // С 2026-11-03 по 2026-12-13 за ней стояла отдельная группа «Крепкий алкоголь»; теперь
-    // его карточки — в рядах выручки, структуры и наценки. С 2026-12-14 последняя — «KPI».
-    const loyalty = METRIC_GROUPS[METRIC_GROUPS.length - 2];
+    // его карточки — в рядах выручки, структуры и наценки. «KPI» (2026-12-14) сначала был
+    // своей группой под лояльностью, в тот же день перешёл в её ряд (решение владельца).
+    const loyalty = METRIC_GROUPS[METRIC_GROUPS.length - 1];
     assert.equal(loyalty.id, 'loyalty');
-    assert.equal(loyalty.name, 'Лояльность');
+    assert.equal(loyalty.name, 'Лояльность и KPI');
     assert.ok(!loyalty.optional, 'лояльность показывается всегда');
     const ids = METRICS.filter(m => m.group === 'loyalty').map(m => m.id);
-    assert.deepEqual(ids, LOYALTY_IDS);
+    assert.deepEqual(ids, [...LOYALTY_IDS, 'kpi']);
     // Карточка дописана в конец прежнего массива — прежние 16 не сдвинуты.
     assert.deepEqual(METRICS.slice(16, 17).map(m => m.id), LOYALTY_IDS);
     for (const id of FOLDED_LOYALTY_IDS) {
@@ -769,10 +770,14 @@ const renderSectionRow = load('renderSectionRow(row, rank, fmt, extraClass) {',
     { formatPercent, formatValue, escapeHtml });
 const KPI_METRIC = METRICS.find(m => m.id === 'kpi');
 
-test('«KPI» — последняя группа из одной карточки: процент, своя загрузка, видна всегда', () => {
+test('«KPI» — вторая карточка последнего ряда «Лояльность и KPI»: процент, своя загрузка, видна всегда', () => {
+    // Решение владельца 2026-12-14: «в строчку лояльности, и переименуй строку, чтобы подходило
+    // под обе карты» — отдельной группы «KPI» из одной карточки больше нет.
     const last = METRIC_GROUPS[METRIC_GROUPS.length - 1];
-    assert.deepEqual([last.id, last.name], ['kpi', 'KPI']);
-    assert.deepEqual(METRICS.filter(m => m.group === 'kpi').map(m => m.id), ['kpi']);
+    assert.deepEqual([last.id, last.name], ['loyalty', 'Лояльность и KPI']);
+    assert.ok(!METRIC_GROUPS.some(g => g.id === 'kpi'), 'отдельная группа «KPI» вернулась');
+    assert.equal(KPI_METRIC.group, 'loyalty');
+    assert.deepEqual(METRICS.filter(m => m.group === 'loyalty').map(m => m.id), ['cardChecksShare', 'kpi']);
     assert.equal(METRICS[METRICS.length - 1].id, 'kpi', 'карточка дописана в конец массива');
     assert.equal(KPI_METRIC.format, 'percent');
     assert.equal(KPI_METRIC.separate, true, 'KPI приходит своим запросом, не из плана и факта');
@@ -838,9 +843,33 @@ test('KPI не входит в средний процент плана и в с
     // Десктопная полоса итога (displayComparison) и мобильная сводка (renderMobileSummary).
     assert.equal(ANALYTICS_JS.split('stats.filter(s => s.hasPlan && !s.metric.separate)').length - 1, 2,
         'средний процент плана считает KPI');
-    // Мобильная группа «KPI» — свой светофор, а не порог плана 90%.
-    assert.ok(ANALYTICS_JS.includes('if (withPlan.length) status = own ? kpiStatus(avg) : getStatus(avg);'),
-        'заголовок группы KPI красится порогом плана');
+});
+
+const groupHeadSummary = load('groupHeadSummary(groupStats) {', { kpiStatus, getStatus });
+const CARD_SHARE = METRICS.find(m => m.id === 'cardChecksShare');
+
+test('заголовок мобильной группы «Лояльность и KPI» — про план, KPI его не меняет', () => {
+    const share = (score) => ({ metric: CARD_SHARE, hasPlan: true, score });
+    const kpi = (percent) => buildKpiStat(KPI_METRIC, { status: 'ok', percent, kpi_count: 3 });
+    // Доля чеков с картой 65% плана — красный по порогу плана, KPI 92,7% в заголовок не входит.
+    assert.deepEqual(groupHeadSummary([share(65), kpi(92.7)]), { text: '65%', status: 'danger' });
+    // Тот же заголовок, пока KPI считается и когда он загружен (applyKpi пересчитывает его).
+    assert.deepEqual(groupHeadSummary([share(95), buildKpiStat(KPI_METRIC, undefined)]),
+        groupHeadSummary([share(95), kpi(187.4)]));
+    assert.deepEqual(groupHeadSummary([share(95), kpi(187.4)]), { text: '95%', status: 'warning' });
+    // У доли нет плана — прочерк: процент KPI не подставляется вместо плана.
+    assert.deepEqual(groupHeadSummary([{ metric: CARD_SHARE, hasPlan: false, score: 0 }, kpi(120)]),
+        { text: '—', status: 'neutral' });
+    // Группа только из карточек со своим числом — их процент их светофором (не порог 90%).
+    assert.deepEqual(groupHeadSummary([kpi(92.7)]), { text: '93%', status: 'warning' });
+    assert.deepEqual(groupHeadSummary([buildKpiStat(KPI_METRIC, null)]), { text: '—', status: 'neutral' });
+    // Отрисовка группы и догрузка KPI берут заголовок из одного места.
+    assert.ok(ANALYTICS_JS.includes('const summary = this.groupHeadSummary(groupStats);'),
+        'renderMobileGroup считает заголовок сам');
+    assert.ok(ANALYTICS_JS.includes('const head = this.groupHeadSummary(this.currentStats.filter(s =>'),
+        'applyKpi не пересчитывает заголовок группы');
+    assert.ok(!ANALYTICS_JS.includes('groupPct.textContent = stat.hasPlan'),
+        'applyKpi снова пишет процент KPI в заголовок группы');
 });
 
 test('KPI грузится после остальных карточек и принимается только для текущего бара и периода', () => {
