@@ -85,11 +85,12 @@ beer-abc-analysis/
 | `olap_reports.py` | OLAP v2 (all_sales, beer, draft, kitchen), nomenclature, store_balances, store_operations |
 | `iiko_barcodes.py` | Парсер XML `/products` → `{gtin14: [iiko_pid]}` для стыковки с ЧЗ |
 
-### Аналитика (14)
+### Аналитика (22)
 | Файл | Что делает |
 |---|---|
 | `dashboard_analysis.py` | метрики дашборда (в т.ч. чеки с картой лояльности / без карты, с 2026-11-03 — категория крепкого алкоголя; активность кранов — в routes/dashboard.py) |
 | `dashboard_details.py` | **Детали внутри карточки** дашборда: реестр «метрика -> секции» и чистые функции над строками единого OLAP-запроса (дни, бары, категории, топ позиций, локал/импорт, гости), секции «Литры» и «Краны» |
+| `dashboard_kpi.py` | **Карточка «KPI»** дашборда (2026-12-14): факты бара за дни с закрытой кассовой сменой, KPI бара и сети за период по целям и формуле «Расчёта ЗП», вкладки «Показатели», «Бары», «Сотрудники» |
 | `draft_loader.py` | Общий загрузчик сырья `/draft` (`load_draft_kegs`: проводки кегов + продажи + техкарты под одним ключом кэша) — для страницы и для карточек розлива |
 | `packaging_loader.py` | Общий загрузчик сырья `/packaging` (`load_packaging`: продажи с `DishId` + проводки склада группы «Напитки Фасовка» под одним ключом кэша, `fetched_at` для чипа «обновлено») |
 | `packaging_analysis.py` | **ABC/XYZ фасовки** для `/packaging`: сведение баров в «Общую», ABC по выручке и марже, наценка от сумм, XYZ по недельным окнам, все категории, решения по ассортименту; вызывает блок потерь |
@@ -115,7 +116,7 @@ beer-abc-analysis/
 |---|---|
 | `employee_analysis.py` | Метрики по AuthUser; `match_name` — одно правило имён во всех отчётах |
 | `employee_plans.py` | KPI-каталог, **BAR_NAME_MAPPING** (cashshifts vs OLAP) |
-| `kpi_calculator.py` | KPI бонусы |
+| `kpi_calculator.py` | KPI бонусы; с 2026-12-14 — и общие функции KPI сотрудника и бара (`kpi_percent`, `month_segments`, `KPI_MAX_MONTHS`) |
 | `plans_manager.py` | CRUD планов + **portalocker** cross-worker; `PLAN_DEFAULTS` (cardChecksShare 70%), `fill_missing_defaults`, `BUDGET_METRICS`/`plan_score`; `PeriodCommentsStore` — комментарии к периодам дашборда отдельно от планов (`period_comments.json`, с 2026-09-28) |
 | `shifts_manager.py` | SQLite + WAL pragma |
 | `meeting_notes.py` | Заметки совещаний |

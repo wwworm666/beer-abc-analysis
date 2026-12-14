@@ -10,7 +10,11 @@ from core.employee_plans import get_employee_plan_by_shifts
 from core.daily_plans_generator import get_daily_plan_for_date, regenerate_daily_plans
 from core.kpi_calculator import (KpiCalculator, KpiTargetsReader, clear_kpi_cache,
                                 AVAILABLE_METRICS, is_dish_based, normalize_dish_name,
-                                discount_of, discount_metrics, normalize_discount_name)
+                                discount_of, normalize_discount_name,
+                                KPI_MAX_MONTHS, kpi_percent,
+                                month_label as _month_label, month_segments as _month_segments,
+                                dish_metric_map as _dish_metric_map,
+                                discount_metric_values as _discount_metric_values)
 from core.dashboard_analysis import DashboardMetrics
 from core import msk_time, periods
 from core.venues_config import bar_key, site_bar
@@ -991,23 +995,6 @@ def _build_kpi_metrics(
     }
 
 
-def _discount_metric_values(discount_checks):
-    """{название скидки: чеки} -> {метрика: чеки} для метрик каталога с `discount`.
-
-    Названия сравниваются по normalize_discount_name (регистр, пробелы, «ё»):
-    в каталоге название вписано со слов владельца, в iiko может отличаться
-    написанием. Строки iiko с одним ключом складываются — считаем их одной
-    скидкой, записанной по-разному. Метрика без чеков своей скидки — 0.
-    """
-    by_key = {}
-    for name, checks in (discount_checks or {}).items():
-        key = normalize_discount_name(name)
-        if key:
-            by_key[key] = by_key.get(key, 0) + int(checks or 0)
-    return {metric: by_key.get(normalize_discount_name(name), 0)
-            for metric, name in discount_metrics().items()}
-
-
 def _configured_discounts(kpi_config):
     """Скидки, которые считают KPI месяца, — нужен ли запрос по скидкам.
 
@@ -1024,22 +1011,6 @@ def _configured_discounts(kpi_config):
             seen.add(key)
             names.append(name)
     return names
-
-
-def _dish_metric_map(dish_sales):
-    """{блюдо: {count, revenue}} -> {'count': {ключ: n}, 'revenue': {ключ: r}}.
-
-    Ключ — нормализованное имя (регистр и лишние пробелы не важны), потому что
-    в настройке KPI лежит написание на момент выбора.
-    """
-    counts, revenues = {}, {}
-    for dish, values in (dish_sales or {}).items():
-        key = normalize_dish_name(dish)
-        if not key:
-            continue
-        counts[key] = counts.get(key, 0) + float((values or {}).get('count', 0) or 0)
-        revenues[key] = revenues.get(key, 0) + float((values or {}).get('revenue', 0) or 0)
-    return {'count': counts, 'revenue': revenues}
 
 
 def _configured_dishes(kpi_config):
@@ -1228,38 +1199,6 @@ def _kpi_employee_results(kpi_calc, month, kpi_config, date_from, date_to,
     return results, dishes_not_found, discounts_not_found
 
 
-# «Дашборд сотрудника»: KPI — по всей сети и помесячно, как на «Расчёт ЗП».
-# Цели KPI задаются на месяц, поэтому период полосы режется по календарным месяцам;
-# каждый месяц — отдельный расчёт _kpi_employee_results (свои цели и свои OLAP-запросы).
-# Больше трёх месяцев не считаем: это три набора тяжёлых запросов iiko на один экран.
-KPI_MAX_MONTHS = 3
-
-_MONTHS_GEN = ('январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август',
-               'сентябрь', 'октябрь', 'ноябрь', 'декабрь')
-
-
-def _month_label(month):
-    """'2026-12' -> 'декабрь 2026'."""
-    return f"{_MONTHS_GEN[int(month[5:7]) - 1]} {month[:4]}"
-
-
-def _month_segments(date_from, date_to):
-    """Период по календарным месяцам: [(начало, конец, 'YYYY-MM')], даты включительно.
-
-    2026-11-28 .. 2026-12-03 -> [('2026-11-28', '2026-11-30', '2026-11'),
-                                ('2026-12-01', '2026-12-03', '2026-12')].
-    """
-    cur = datetime.strptime(date_from, '%Y-%m-%d').date()
-    end = datetime.strptime(date_to, '%Y-%m-%d').date()
-    segments = []
-    while cur <= end:
-        next_month = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
-        seg_end = min(next_month - timedelta(days=1), end)
-        segments.append((cur.isoformat(), seg_end.isoformat(), cur.strftime('%Y-%m')))
-        cur = seg_end + timedelta(days=1)
-    return segments
-
-
 def _shifts_in_dates(emp_metrics, date_from, date_to):
     """Кассовые смены сотрудника внутри дат (включительно) — в том же виде, что у
     IikoAPI.get_employee_metrics_from_shifts: shifts_count, total_hours, late_count и
@@ -1272,20 +1211,6 @@ def _shifts_in_dates(emp_metrics, date_from, date_to):
         'late_count': sum(1 for sh in own if sh.get('is_late')),
         'shift_locations': {sh['date']: sh.get('location') for sh in own if sh.get('date')},
     }
-
-
-def kpi_percent(result):
-    """Выполнение KPI в процентах — множитель ЗП: среднее capped_ratio всех KPI × 100.
-
-    capped_ratio KPI = (факт − мин) / (цель − мин), зажатый в [0; max_ratio] (2): мин = 0 %,
-    цель = 100 %, потолок 200 %. KPI без цели на точках сотрудника — 0 %, как 0 ₽ в премии.
-    Это и есть Σ промежуточных премий / фонд KPI. Округление — до 0,1 п.п. None — нет KPI.
-    """
-    rows = list(((result or {}).get('kpis') or {}).values())
-    if not rows:
-        return None
-    total = sum(float(r.get('capped_ratio') or 0) for r in rows)
-    return round(total / len(rows) * 100, 1)
 
 
 def _kpi_by_employee(date_from, date_to, staff, wanted_ids, detail=False):

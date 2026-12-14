@@ -4,7 +4,7 @@
  */
 
 import { state } from '../core/state.js';
-import { calculatePlan, getAnalytics, getEmployeeBreakdown, getCardDetails } from '../core/api.js';
+import { calculatePlan, getAnalytics, getEmployeeBreakdown, getCardDetails, getDashboardKpi } from '../core/api.js';
 import { METRICS, METRIC_GROUPS, HEADLINE_METRIC_IDS } from '../core/config.js';
 import { shiftPeriod } from '../core/period_model.js';
 import {
@@ -30,7 +30,8 @@ const EXPANDABLE_METRICS = [
     'kitchenShare', 'revenueKitchen', 'markupKitchen',
     'profit', 'loyaltyWriteoffs', 'tapActivity',
     'cardChecksShare',
-    'revenueStrong', 'strongShare', 'markupStrong'
+    'revenueStrong', 'strongShare', 'markupStrong',
+    'kpi'
 ];
 
 /**
@@ -64,7 +65,43 @@ const ADDITIVE_METRICS = [
  * кранов — сами краны, у «Скидок» — виды скидок (владелец 2026-12-14: «внутри
  * разбивка: баллы, названия скидок»).
  */
-const DEFAULT_TAB = { draftShare: 'draft_liters', tapActivity: 'taps', loyaltyWriteoffs: 'discount_types' };
+const DEFAULT_TAB = {
+    draftShare: 'draft_liters', tapActivity: 'taps', loyaltyWriteoffs: 'discount_types',
+    kpi: 'kpi_metrics'
+};
+
+/**
+ * Подписи карточки «KPI», когда процента нет (status ответа /api/dashboard-kpi).
+ * Полный текст причины — в title подписи (message с сервера).
+ */
+const KPI_STATE_TEXT = {
+    loading: 'KPI считается',
+    no_targets: 'Цели не заданы',
+    no_shifts: 'Нет закрытых смен',
+    too_long: 'Период длиннее 3 мес.',
+    error: 'Нет данных iiko'
+};
+
+/**
+ * Светофор KPI (тот же, что core/dashboard_kpi.kpi_status): 100% и выше — цель
+ * выполнена (зелёный), выше нуля — между минимумом и целью (жёлтый), 0% — на
+ * минимуме и ниже (красный). Не getStatus: у плана жёлтый — только 90–99%.
+ */
+function kpiStatus(percent) {
+    if (percent === null || percent === undefined) return 'neutral';
+    if (percent >= 100) return 'success';
+    if (percent > 0) return 'warning';
+    return 'danger';
+}
+
+/** «3 показателя», «1 показатель», «5 показателей». */
+function pluralKpi(n) {
+    const last = n % 10;
+    if (n % 100 > 10 && n % 100 < 20) return 'показателей';
+    if (last === 1) return 'показатель';
+    if (last >= 2 && last <= 4) return 'показателя';
+    return 'показателей';
+}
 
 /** Формула вкладки «Сотрудники» — в свёрнутом «Как считается», как у серверных секций. */
 const EMPLOYEE_FORMULA = 'Строки чеков разложены по полю «Авторизовал» (кто пробил чек); '
@@ -129,6 +166,7 @@ class Analytics {
         this.initialized = false;
         this.employeeData = null;  // Кэш данных по сотрудникам (текущий бар + период)
         this.employeeTotal = null; // Итог периода из того же ответа — числа карточки
+        this.kpiData = undefined;  // Ответ /api/dashboard-kpi: undefined — грузится, null — ошибка
         this.cardDetails = {};     // {metricId: секции метрики} для текущего бара + периода
         this.lazySections = {};    // {sectionId: секция} — литры, краны, виды скидок: грузятся по клику на вкладку
         this._lazyInflight = {};   // {sectionId: промис} — ленивые секции, за которыми уже пошёл запрос
@@ -270,6 +308,10 @@ class Analytics {
             // («ПР. ПЕРИОД») дорисуются в уже показанные карточки.
             this.loadPreviousPeriod(seq, isStale);
 
+            // KPI — своим запросом (смены и цели), тоже не дожидаясь: карточка «KPI»
+            // показывает «KPI считается», остальные карточки его не ждут.
+            this.loadKpi(seq, isStale);
+
         } catch (error) {
             console.error('Ошибка загрузки аналитики:', error);
             // Ошибку устаревшего запроса пользователю не показываем: он уже смотрит
@@ -285,8 +327,10 @@ class Analytics {
      * Свести план и факт в плоский список показателей для отрисовки.
      * Один расчёт на оба экрана (десктоп и мобильный), чтобы цифры не разъезжались.
      */
-    buildStats(plan, actual) {
+    buildStats(plan, actual, kpi = undefined) {
         return METRICS.map(metric => {
+            // KPI — своя загрузка и свой светофор (buildKpiStat)
+            if (metric.separate) return this.buildKpiStat(metric, kpi);
             let planValue = plan ? plan[metric.planKey] : null;
             const actualValue = actual ? actual[metric.actualKey] : null;
 
@@ -319,6 +363,33 @@ class Analytics {
     }
 
     /**
+     * Показатель карточки «KPI» из ответа /api/dashboard-kpi. «План» — 100% (все KPI на
+     * цели), процент шкалы = сам KPI; светофор — kpiStatus. kpi: undefined — ответ ещё
+     * идёт, null — запрос упал, иначе ответ (status ok | no_targets | no_shifts | too_long).
+     */
+    buildKpiStat(metric, kpi) {
+        const ok = !!kpi && kpi.status === 'ok' && typeof kpi.percent === 'number';
+        const percent = ok ? kpi.percent : 0;
+        let state = 'loading';
+        if (kpi === null) state = 'error';
+        else if (kpi) state = kpi.status;
+        return {
+            metric,
+            kpi: kpi || null,
+            kpiState: state,
+            planValue: ok ? 100 : null,
+            actualValue: ok ? percent : null,
+            percent,
+            score: percent,
+            diff: ok ? percent - 100 : 0,
+            good: ok ? percent >= 100 : true,
+            hasPlan: ok,
+            budget: false,
+            status: ok ? kpiStatus(percent) : 'neutral'
+        };
+    }
+
+    /**
      * Показатели без скрытых карточек: карточки необязательного направления (config.js,
      * поле optional — крепкий алкоголь) остаются, только если у какой-то из них есть
      * план или ненулевой факт (utils.js hasOptionalData), — все вместе или ни одной.
@@ -344,7 +415,7 @@ class Analytics {
 
         // Карточки необязательного направления без плана и факта (крепкий алкоголь на
         // баре, где его нет) не рисуются ни на десктопе, ни на телефоне — см. visibleStats.
-        const stats = this.visibleStats(this.buildStats(plan, actual));
+        const stats = this.visibleStats(this.buildStats(plan, actual, this.kpiData));
         this.currentStats = stats;
 
         this.metricsGrid.innerHTML = '';
@@ -355,8 +426,8 @@ class Analytics {
         this.metricsGrid.appendChild(this.renderMobile(stats));
 
         // Среднее и «выполнено» — по score, чтобы перерасход бюджета скидок
-        // не поднимал общий процент.
-        const withPlan = stats.filter(s => s.hasPlan);
+        // не поднимал общий процент. KPI (separate) — не план выручки: в среднее не входит.
+        const withPlan = stats.filter(s => s.hasPlan && !s.metric.separate);
         const avgPercent = withPlan.length
             ? withPlan.reduce((sum, s) => sum + s.score, 0) / withPlan.length
             : 0;
@@ -400,7 +471,8 @@ class Analytics {
 
             const grid = document.createElement('div');
             grid.className = 'metrics-grid-row';
-            groupStats.forEach(s => grid.appendChild(this.createMetricCard(s)));
+            groupStats.forEach(s => grid.appendChild(
+                s.metric.separate ? this.createKpiCard(s) : this.createMetricCard(s)));
 
             section.appendChild(grid);
             root.appendChild(section);
@@ -471,6 +543,108 @@ class Analytics {
 
         this.attachCardBehaviour(card, metric);
         return card;
+    }
+
+    /**
+     * Карточка «KPI» (2026-12-14): процент выполнения KPI-целей месяца крупно, шкала
+     * до 100% (дальше — полная, как у плана), подпись «N показателей · цель 100%».
+     * Число приходит после остальных карточек (loadKpi): тело карточки
+     * перерисовывается на месте (fillKpiCard), сама карточка и её раскрытие остаются.
+     */
+    createKpiCard(stat) {
+        const { metric } = stat;
+        const card = document.createElement('div');
+        card.className = 'metric-card metric-card-kpi';
+        card.setAttribute('data-metric-id', metric.id);
+        card.innerHTML = `
+            <div class="mc-head">
+                <span class="metric-name"${hintAttr(metric)}>${metric.name.toUpperCase()}</span>
+                <span class="mc-caret" aria-hidden="true">${CHEVRON_SVG}</span>
+            </div>
+            <div class="mc-kpi-body"></div>
+        `;
+        this.fillKpiCard(card, stat);
+        this.attachCardBehaviour(card, metric);
+        return card;
+    }
+
+    /** Подпись карточки KPI без процента и её полный текст для title. */
+    kpiStateText(stat) {
+        const short = KPI_STATE_TEXT[stat.kpiState] || 'KPI не посчитан';
+        const full = (stat.kpi && stat.kpi.message) || short;
+        return { short, full };
+    }
+
+    /** Тело карточки KPI: значение, шкала, подвал — или состояние без процента. */
+    fillKpiCard(card, stat) {
+        const body = card.querySelector('.mc-kpi-body');
+        if (!body) return;
+        if (!stat.hasPlan) {
+            const { short, full } = this.kpiStateText(stat);
+            body.innerHTML = `
+                <div class="metric-value${stat.kpiState === 'loading' ? ' mc-kpi-pending' : ''}">—</div>
+                <div class="mc-footer">
+                    <span class="mc-noplan" title="${escapeHtml(full)}">${escapeHtml(short)}</span>
+                </div>
+            `;
+            return;
+        }
+        const n = stat.kpi.kpi_count || 0;
+        body.innerHTML = `
+            <div class="metric-value">${formatPercent(stat.percent)}</div>
+            <div class="mc-bars">
+                <div class="mc-bar-row" title="Выполнение KPI-целей: 100% — все показатели на цели, потолок 200%">
+                    <span class="mc-track"><span class="mc-fill" style="width:${barWidth(stat.percent)}%"></span></span>
+                    <span class="mc-pct ${stat.status}">${stat.percent.toFixed(0)}%</span>
+                </div>
+            </div>
+            <div class="mc-footer">
+                <span class="mc-kpi-count">${n} ${pluralKpi(n)}</span>
+                <span class="mc-plan">цель <span class="mc-plan-value">100%</span></span>
+            </div>
+        `;
+    }
+
+    /**
+     * Догрузить KPI бара за период (/api/dashboard-kpi) и дорисовать карточку на месте.
+     * Запрос идёт после остальных карточек и их не держит. Ответ принимается, только
+     * если бар и период не сменились; ошибка — карточка «Нет данных iiko», без
+     * всплывающего сообщения (остальной экран рабочий).
+     */
+    async loadKpi(seq, isStale) {
+        const period = state.currentPeriod;
+        if (!period || !METRICS.some(m => m.separate)) return;
+        const requestKey = this.employeeDataKey();
+        let data = null;
+        try {
+            data = await getDashboardKpi(state.currentVenue, period.start, period.end);
+        } catch (error) {
+            console.warn('[Analytics] KPI не загружен:', error);
+            data = null;
+        }
+        if (isStale() || this.employeeDataKey() !== requestKey) return;
+        this.kpiData = data;
+        this.applyKpi(data);
+    }
+
+    /** Перерисовать карточку KPI (десктоп и строка на телефоне) и заголовок её группы. */
+    applyKpi(data) {
+        const metric = METRICS.find(m => m.separate);
+        if (!metric || !this.metricsGrid) return;
+        const stat = this.buildKpiStat(metric, data);
+        if (Array.isArray(this.currentStats)) {
+            const index = this.currentStats.findIndex(s => s.metric.id === metric.id);
+            if (index >= 0) this.currentStats[index] = stat;
+        }
+        const card = this.metricsGrid.querySelector(`.mv-desktop [data-metric-id="${metric.id}"]`);
+        if (card) this.fillKpiCard(card, stat);
+        const row = this.metricsGrid.querySelector(`.mv-mobile [data-metric-id="${metric.id}"]`);
+        if (row) this.fillKpiMobileRow(row, stat);
+        const groupPct = this.metricsGrid.querySelector(`.mv-mobile [data-group-id="${metric.group}"] .m-group-pct`);
+        if (groupPct) {
+            groupPct.className = `m-group-pct ${stat.status}`;
+            groupPct.textContent = stat.hasPlan ? `${stat.percent.toFixed(0)}%` : '—';
+        }
     }
 
     /**
@@ -631,7 +805,7 @@ class Analytics {
      * Порог «близко» — 90% (config.js THRESHOLDS).
      */
     renderMobileSummary(stats) {
-        const withPlan = stats.filter(s => s.hasPlan);
+        const withPlan = stats.filter(s => s.hasPlan && !s.metric.separate);
         const avg = withPlan.length
             ? withPlan.reduce((sum, s) => sum + s.score, 0) / withPlan.length
             : 0;
@@ -735,7 +909,10 @@ class Analytics {
         const avg = withPlan.length
             ? withPlan.reduce((sum, s) => sum + s.score, 0) / withPlan.length
             : 0;
-        const status = withPlan.length ? getStatus(avg) : 'neutral';
+        // Группа «KPI» — свой светофор (kpiStatus), а не порог плана 90%
+        const own = groupStats.every(s => s.metric.separate);
+        let status = 'neutral';
+        if (withPlan.length) status = own ? kpiStatus(avg) : getStatus(avg);
 
         const el = document.createElement('div');
         el.className = 'm-group';
@@ -778,6 +955,7 @@ class Analytics {
 
     /** Строка метрики внутри раскрытой мобильной группы. */
     renderMobileRow(stat) {
+        if (stat.metric.separate) return this.renderKpiMobileRow(stat);
         const { metric, planValue, actualValue, percent, status, hasPlan } = stat;
 
         const el = document.createElement('div');
@@ -799,6 +977,49 @@ class Analytics {
         `;
         this.attachCardBehaviour(el, metric);
         return el;
+    }
+
+    /**
+     * Строка KPI в мобильной группе «KPI»: значение справа, шкала и подпись ниже.
+     * Тело перерисовывается на месте (fillKpiMobileRow), когда KPI догрузится:
+     * раскрытие строки (вкладки) живёт внутри неё и не теряется.
+     */
+    renderKpiMobileRow(stat) {
+        const { metric } = stat;
+        const el = document.createElement('div');
+        el.className = 'm-row m-row-kpi';
+        el.setAttribute('data-metric-id', metric.id);
+        el.innerHTML = `
+            <div class="m-row-top">
+                <span class="m-row-name"${hintAttr(metric)}>${metric.name.toUpperCase()}${mobileCaret(metric)}</span>
+                <span class="m-row-value"></span>
+            </div>
+            <div class="m-kpi-body"></div>
+        `;
+        this.fillKpiMobileRow(el, stat);
+        this.attachCardBehaviour(el, metric);
+        return el;
+    }
+
+    fillKpiMobileRow(el, stat) {
+        const value = el.querySelector('.m-row-value');
+        const body = el.querySelector('.m-kpi-body');
+        if (!value || !body) return;
+        if (!stat.hasPlan) {
+            const { short, full } = this.kpiStateText(stat);
+            value.textContent = '—';
+            body.innerHTML = `<div class="m-card-foot"><span class="m-plan" title="${escapeHtml(full)}">${escapeHtml(short)}</span></div>`;
+            return;
+        }
+        const n = stat.kpi.kpi_count || 0;
+        value.textContent = formatPercent(stat.percent);
+        body.innerHTML = `
+            <div class="m-track"><span class="m-fill" style="width:${barWidth(stat.percent)}%"></span></div>
+            <div class="m-card-foot">
+                <span class="m-pct ${stat.status}">${stat.percent.toFixed(0)}%</span>
+                <span class="m-plan">${n} ${pluralKpi(n)} · цель 100%</span>
+            </div>
+        `;
     }
 
     /**
@@ -895,6 +1116,7 @@ class Analytics {
     resetEmployeeData() {
         this.employeeData = null;
         this.employeeTotal = null;
+        this.kpiData = undefined;
         this.cardDetails = {};
         this.lazySections = {};
         this._lazyInflight = {};
@@ -1384,13 +1606,32 @@ class Analytics {
         if (row.sub) subParts.push(row.sub);
         const sub = subParts.length
             ? `<span class="breakdown-sub">${escapeHtml(subParts.join(' · '))}</span>` : '';
+        // Значения нет (бар без целей, KPI сотрудника не посчитан) — прочерк, а не «0%»
+        const empty = row.value === null || row.value === undefined;
+        const meter = row.meter ? this.renderMeter(row.meter) : '';
+        // Прочерк серый: акцентный цвет значения читался бы как предупреждение
+        let valueClass = row.meter ? ` is-${row.meter.status}` : '';
+        if (empty) valueClass = ' is-empty';
         return `
             <div class="breakdown-item ${extraClass}">
                 <span class="breakdown-rank">${rank}</span>
-                <span class="breakdown-name">${escapeHtml(row.name)}${sub}</span>
-                <span class="breakdown-value">${formatValue(row.value, fmt)}</span>
+                <span class="breakdown-name">${escapeHtml(row.name)}${sub}${meter}</span>
+                <span class="breakdown-value${valueClass}">${empty ? '—' : formatValue(row.value, fmt)}</span>
             </div>
         `;
+    }
+
+    /**
+     * Шкала строки KPI (core/dashboard_kpi._meter): 0…max (200%), заливка по
+     * светофору KPI, вертикальная метка — цель (100%).
+     */
+    renderMeter(meter) {
+        const max = meter.max || 200;
+        const width = Math.max(0, Math.min(meter.value, max)) / max * 100;
+        const mark = meter.mark ? `<span class="breakdown-meter-mark" style="left:${meter.mark / max * 100}%"></span>` : '';
+        return `<span class="breakdown-meter" title="Шкала до ${max}%, метка — цель ${meter.mark || 100}%">`
+            + `<span class="breakdown-meter-fill ${escapeHtml(meter.status || '')}" style="width:${width}%"></span>`
+            + `${mark}</span>`;
     }
 
     /**

@@ -260,9 +260,24 @@ export async function getEmployeeBreakdown(venueKey, dateFrom, dateTo) {
 }
 
 /**
+ * Карточка «KPI»: выполнение KPI-целей баром за период (routes/dashboard.py,
+ * /api/dashboard-kpi). Ответ: {status, percent, kpi_count, message, months, bars, ...}.
+ */
+export async function getDashboardKpi(venueKey, dateFrom, dateTo) {
+    return await fetchAPI(API.DASHBOARD_KPI, {
+        method: 'POST',
+        body: JSON.stringify({
+            bar: venueKey || '',
+            date_from: dateFrom,
+            date_to: dateTo
+        })
+    });
+}
+
+/**
  * Детали одной карточки дашборда: секции-вкладки внутри раскрытия.
  * Без sectionId — все секции метрики из кэша дашборда; с sectionId — одна
- * ленивая секция (draft_liters, taps, discount_types) из своего источника.
+ * ленивая секция (draft_liters, taps, discount_types, вкладки KPI) из своего источника.
  */
 export async function getCardDetails(venueKey, dateFrom, dateTo, metricId, sectionId = null) {
     const body = {
@@ -295,5 +310,6 @@ export const api = {
     exportToPDF,
     getComment,
     saveComment,
-    getEmployeeBreakdown
+    getEmployeeBreakdown,
+    getDashboardKpi
 };

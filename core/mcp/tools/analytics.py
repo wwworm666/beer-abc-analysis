@@ -7,7 +7,7 @@
     маршрут от имени владельца, поэтому агент получает те же цифры, что страница.
     Бизнес-логики здесь нет: только схема аргументов, описание и пометки.
 
-    Покрыты все API-маршруты четырёх файлов (57 штук). HTML-страницы (/explorer,
+    Покрыты все API-маршруты четырёх файлов (59 штук). HTML-страницы (/explorer,
     /guests) в охват MCP не входят, поэтому EXCLUDED пуст.
 
 Откуда какие правила схем
@@ -51,9 +51,9 @@
 
 Тяжёлые инструменты (heavy=True)
     Тяжёлым помечен маршрут, который в момент вызова может пойти в iiko OLAP/API
-    (OlapReports, load_dashboard_sales, load_draft_kegs, load_packaging,
-    load_kitchen, build_pivot, get_dashboard_analytics_data, пересчёт витрины
-    месячного отчёта, запуск синка гостей). Тест сверяет пометку с исходным кодом
+    (OlapReports, load_dashboard_sales, load_dashboard_kpi, load_draft_kegs,
+    load_packaging, load_kitchen, build_pivot, get_dashboard_analytics_data, пересчёт
+    витрины месячного отчёта, запуск синка гостей). Тест сверяет пометку с исходным кодом
     маршрута по этим маркерам. Месячный отчёт без force/full читает только диск, но
     помечен тяжёлым целиком: пометка статическая, а force/full уходят в iiko.
     Отчёты «Маркетинга» (/api/guests/*, кроме синка) читают локальную витрину
@@ -95,10 +95,11 @@ DASHBOARD_METRIC_IDS: Tuple[str, ...] = (
     'revenue', 'checks', 'averageCheck', 'markupPercent', 'draftShare', 'revenueDraft',
     'markupDraft', 'packagedShare', 'revenuePackaged', 'markupPackaged', 'kitchenShare',
     'revenueKitchen', 'markupKitchen', 'profit', 'loyaltyWriteoffs', 'tapActivity',
-    'cardChecksShare', 'revenueStrong', 'strongShare', 'markupStrong',
+    'cardChecksShare', 'revenueStrong', 'strongShare', 'markupStrong', 'kpi',
 )
 # Ленивые секции карточки (core/dashboard_details.LAZY_SECTIONS).
-CARD_LAZY_SECTIONS: Tuple[str, ...] = ('draft_liters', 'taps', 'discount_types')
+CARD_LAZY_SECTIONS: Tuple[str, ...] = ('draft_liters', 'taps', 'discount_types',
+                                       'kpi_metrics', 'kpi_bars', 'kpi_employees')
 
 # Конструктор OLAP-отчётов (core/olap_catalog.py, core/olap_constructor.py).
 EXPLORER_REPORT_TYPES: Tuple[str, ...] = ('SALES', 'TRANSACTIONS', 'DELIVERIES', 'STOCK')
@@ -454,9 +455,12 @@ _T_DASHBOARD = [
             "section='draft_liters' — топ кегов по литрам как на /draft (свои запросы в iiko), "
             "section='taps' — краны с простоем по журналу кранов, section='discount_types' — "
             'скидки по видам: названия скидок из iiko (баллы, акции, скидки сотрудникам) с '
-            'суммой, долей и чеками, отдельный запрос в iiko. Бар здесь передаётся полем '
-            'venue_key, а не bar; состав секций по метрикам — dashboard.md, «Детали внутри '
-            'карточки».'),
+            "суммой, долей и чеками, отдельный запрос в iiko. У metric='kpi' все три вкладки "
+            "ленивые: section='kpi_metrics' — % каждого KPI месяца с фактом, целью и минимумом, "
+            "'kpi_bars' — KPI каждого бара (только venue_key='all'), 'kpi_employees' — личный KPI "
+            'сотрудников, работавших на баре (как в «Расчёте ЗП»); число карточки и тот же '
+            'расчёт целиком — analytics_dashboard_kpi. Бар здесь передаётся полем venue_key, а '
+            'не bar; состав секций по метрикам — dashboard.md, «Детали внутри карточки».'),
         method='POST', path='/api/dashboard-card-details', body='json',
         input_schema=_obj({
             'venue_key': _venue_key('По умолчанию вся сеть.', allow_empty=True),
@@ -471,17 +475,54 @@ _T_DASHBOARD = [
                                 'скидок, категории, позиции, дни), tapActivity, '
                                 'cardChecksShare (внутри неё — чеки и выручка с картой / без, '
                                 'гости), revenueStrong, strongShare, markupStrong (крепкий '
-                                'алкоголь: позиции, дни, порции, лидеры маржи, слабая наценка).'),
+                                'алкоголь: позиции, дни, порции, лидеры маржи, слабая наценка), '
+                                'kpi (карточка «KPI»: показатели, бары, сотрудники — только '
+                                'с section).'),
             },
             'section': {
                 'type': 'string', 'enum': list(CARD_LAZY_SECTIONS),
                 'description': ("Одна ленивая секция вместо всех: 'draft_liters' (литры кегов; "
-                                "у draftShare, revenueDraft), 'taps' (краны; у tapActivity) или "
-                                "'discount_types' (скидки по видам; у loyaltyWriteoffs). "
-                                'Не передавать — все секции метрики.'),
+                                "у draftShare, revenueDraft), 'taps' (краны; у tapActivity), "
+                                "'discount_types' (скидки по видам; у loyaltyWriteoffs) или "
+                                "вкладки карточки kpi: 'kpi_metrics', 'kpi_bars' (только "
+                                "venue_key='all'), 'kpi_employees'. Не передавать — все секции "
+                                'метрики (ленивые придут заглушкой lazy=true).'),
             },
         }, required=('date_from', 'date_to', 'metric')),
         read_only=True, idempotent=True, heavy=True,
+    ),
+    _tool(
+        name='analytics_dashboard_kpi',
+        title='Дашборд: выполнение KPI-целей',
+        description=(
+            'Карточка «KPI» дашборда: как бар (или вся сеть) выполняет KPI-цели месяца за '
+            'период — те же цели и тот же расчёт, что в «Расчёте ЗП» и на странице «Цели» '
+            '(/goals). % показателя = (факт − минимум) / (цель − минимум) × 100 в границах '
+            '0…200 (на минимуме и ниже — 0, на цели — 100); percent = среднее % показателей '
+            'месяца; 100 — все KPI на цели. Факты бара — только за дни, когда у бара есть '
+            'закрытая кассовая смена (сегодняшняя войдёт после закрытия), штучные показатели '
+            '(карты, скидки, блюда, отмены) — на одну смену: факт / закрытые смены бара. '
+            'Период режется по месяцам (у месяца свои цели), длиннее 3 месяцев не считается '
+            '(status too_long, без запроса в iiko); несколько месяцев и вся сеть — среднее '
+            '«бар × месяц», взвешенное по закрытым сменам, бар без целей в среднее не входит. '
+            'Ответ: status (ok | no_targets — цели месяца не заданы | no_shifts — нет закрытых '
+            'смен | too_long), message (причина, когда процента нет), percent (число карточки, '
+            '= «Итого» вкладок), shifts (закрытых смен в расчёте), kpi_count, months '
+            '[{month, label, status, percent, shifts, kpis [{key, name, metric, unit, percent, '
+            'bars [{venue, bar, shifts, percent, fact, target, min, per_shift, fact_raw, '
+            'target_period, min_period}]}], bars}], bars [{venue, name, short, status, '
+            'percent, shifts}] (по барам за весь период), warnings (что не вошло в итог). '
+            'Вкладки карточки строками — analytics_dashboard_card_details с metric=kpi. Живой '
+            'iiko (продажи дашборда, кассовые смены, счётчики карт, скидок и отмен), кэш 10 '
+            'минут; формулы — dashboard.md, «Карточка KPI».'),
+        method='POST', path='/api/dashboard-kpi', body='json',
+        input_schema=_obj({
+            'bar': _venue_key('По умолчанию вся сеть.', allow_empty=True),
+            'date_from': _date('Начало периода включительно, YYYY-MM-DD.'),
+            'date_to': _date('Конец периода включительно, YYYY-MM-DD; не длиннее 3 '
+                             'календарных месяцев от начала.'),
+        }, required=('date_from', 'date_to')),
+        read_only=True, idempotent=True, heavy=True, also_in=('staff',),
     ),
     _tool(
         name='analytics_revenue_metrics',
@@ -1726,6 +1767,7 @@ INSTRUCTIONS = """\
 - Скидки (до 14.12.2026 «Списания баллов») = все скидки чека: баллы, акции, скидки
   сотрудникам, ₽; бюджетная метрика: план — потолок, меньше = лучше.
 - Чек с картой = в чеке проведена карта лояльности; доля = чеки с картой / все чеки × 100.
+- KPI бара (analytics_dashboard_kpi) = среднее % KPI месяца: (факт − мин) / (цель − мин) × 100.
 - Литры розлива = расход кегов по проводкам iiko (analytics_draft_kegs); в месячном отчёте
   литры по стилям — оценка по названиям блюд. Потери = акты списания + недостача
   инвентаризаций по барам.
@@ -1773,11 +1815,11 @@ ABC/XYZ (abc-xyz-analysis.md, draft.md, kitchen.md)
 - Цифры готовых страниц берите их инструментами; конструктор — для того, чего там нет.
 
 Тяжёлые вызовы (живой iiko, от 1 до 20 с; мост пускает два одновременно)
-- analytics_dashboard, _dashboard_card_details, _revenue_metrics, _widget_revenue,
-  _compare_periods, _export_excel, _export_pdf, _packaging, _kitchen, _draft_kegs,
-  _draft_analyze, _discounts, конструктор (_explorer_columns, _explorer_values,
-  _explorer_report, _explorer_export, _explorer_presets), месячный отчёт с force/full,
-  синхронизация гостей.
+- analytics_dashboard, _dashboard_card_details, _dashboard_kpi, _revenue_metrics,
+  _widget_revenue, _compare_periods, _export_excel, _export_pdf, _packaging, _kitchen,
+  _draft_kegs, _draft_analyze, _discounts, конструктор (_explorer_columns,
+  _explorer_values, _explorer_report, _explorer_export, _explorer_presets), месячный отчёт
+  с force/full, синхронизация гостей.
 - Один запрос за весь период вместо дробления: разбивку по дням, барам и категориям дают
   analytics_dashboard_card_details (тот же кэш) и analytics_explorer_report. Тот же бар и те
   же даты 10 минут отдаются из кэша. Тяжёлые вызовы делайте по очереди.

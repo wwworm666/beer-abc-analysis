@@ -36,6 +36,7 @@
 import copy
 import json
 import os
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from core.employee_plans import BAR_NAME_MAPPING, normalize_bar_name
@@ -748,6 +749,93 @@ class KpiCalculator:
             'base_per_kpi': base_per_kpi,
             'total_premium': total_premium,
         }
+
+
+# --- Общие помощники: «Расчёт ЗП», «Дашборд сотрудника», карточка KPI дашборда ---
+# До 2026-12-14 жили в routes/employee.py. Перенесены сюда, когда KPI стал считаться
+# и для бара (core/dashboard_kpi.py): процент выполнения, разбивка периода по месяцам
+# и сборка фактов по блюдам и скидкам — одна формула на все экраны.
+
+# KPI считается помесячно (цели задаются на месяц): период полосы режется по
+# календарным месяцам, каждый месяц — отдельный расчёт со своими целями и своими
+# запросами iiko. Больше трёх месяцев не считаем: это три набора тяжёлых запросов
+# на один экран («Дашборд сотрудника», карточка KPI дашборда).
+KPI_MAX_MONTHS = 3
+
+_MONTHS_GEN = ('январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август',
+               'сентябрь', 'октябрь', 'ноябрь', 'декабрь')
+
+
+def month_label(month: str) -> str:
+    """'2026-12' -> 'декабрь 2026'."""
+    return f"{_MONTHS_GEN[int(month[5:7]) - 1]} {month[:4]}"
+
+
+def month_segments(date_from: str, date_to: str) -> List[Tuple[str, str, str]]:
+    """Период по календарным месяцам: [(начало, конец, 'YYYY-MM')], даты включительно.
+
+    2026-11-28 .. 2026-12-03 -> [('2026-11-28', '2026-11-30', '2026-11'),
+                                ('2026-12-01', '2026-12-03', '2026-12')].
+    """
+    cur = datetime.strptime(date_from, '%Y-%m-%d').date()
+    end = datetime.strptime(date_to, '%Y-%m-%d').date()
+    segments = []
+    while cur <= end:
+        next_month = (cur.replace(day=28) + timedelta(days=4)).replace(day=1)
+        seg_end = min(next_month - timedelta(days=1), end)
+        segments.append((cur.isoformat(), seg_end.isoformat(), cur.strftime('%Y-%m')))
+        cur = seg_end + timedelta(days=1)
+    return segments
+
+
+def kpi_percent(result) -> Optional[float]:
+    """Выполнение KPI в процентах — множитель ЗП: среднее capped_ratio всех KPI × 100.
+
+    capped_ratio KPI = (факт − мин) / (цель − мин), зажатый в [0; max_ratio] (2): мин = 0 %,
+    цель = 100 %, потолок 200 %. KPI без цели на точках сотрудника — 0 %, как 0 ₽ в премии.
+    Это и есть Σ промежуточных премий / фонд KPI. Округление — до 0,1 п.п. None — нет KPI.
+    Тот же процент у бара на дашборде (core/dashboard_kpi.py): результат
+    calculate_employee по фактам бара.
+    """
+    rows = list(((result or {}).get('kpis') or {}).values())
+    if not rows:
+        return None
+    total = sum(float(r.get('capped_ratio') or 0) for r in rows)
+    return round(total / len(rows) * 100, 1)
+
+
+def dish_metric_map(dish_sales) -> dict:
+    """{блюдо: {count, revenue}} -> {'count': {ключ: n}, 'revenue': {ключ: r}}.
+
+    Ключ — нормализованное имя (регистр и лишние пробелы не важны), потому что
+    в настройке KPI лежит написание на момент выбора. Кладётся в metrics['dishes'],
+    откуда resolve_fact берёт блюда показателя.
+    """
+    counts, revenues = {}, {}
+    for dish, values in (dish_sales or {}).items():
+        key = normalize_dish_name(dish)
+        if not key:
+            continue
+        counts[key] = counts.get(key, 0) + float((values or {}).get('count', 0) or 0)
+        revenues[key] = revenues.get(key, 0) + float((values or {}).get('revenue', 0) or 0)
+    return {'count': counts, 'revenue': revenues}
+
+
+def discount_metric_values(discount_checks) -> Dict[str, int]:
+    """{название скидки: чеки} -> {метрика: чеки} для метрик каталога с `discount`.
+
+    Названия сравниваются по normalize_discount_name (регистр, пробелы, «ё»):
+    в каталоге название вписано со слов владельца, в iiko может отличаться
+    написанием. Строки iiko с одним ключом складываются — считаем их одной
+    скидкой, записанной по-разному. Метрика без чеков своей скидки — 0.
+    """
+    by_key = {}
+    for name, checks in (discount_checks or {}).items():
+        key = normalize_discount_name(name)
+        if key:
+            by_key[key] = by_key.get(key, 0) + int(checks or 0)
+    return {metric: by_key.get(normalize_discount_name(name), 0)
+            for metric, name in discount_metrics().items()}
 
 
 # --- Глобальный экземпляр ---
