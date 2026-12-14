@@ -15,7 +15,7 @@ const VENUE_NAMES = venueNames();
 const MONTH_NAMES = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь',
     'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
 
-// Плановое списание баллов лояльности — фиксированная доля выручки (5%)
+// План «Скидок» (до 2026-12-14 «Списания баллов») — фиксированная доля выручки (5%)
 const LOYALTY_WRITEOFF_RATE = 0.05;
 
 // План доли чеков с картой по умолчанию, % (решение владельца 2026-09-05):
@@ -265,7 +265,7 @@ class PlansViewer {
             this.formFields.checks.value = averageCheck > 0 ? String(Math.round(revenue / averageCheck)) : '0';
         }
 
-        // Списания баллов = 5% от выручки (программа лояльности)
+        // Скидки = 5% от выручки (бюджет на все скидки чека, включая баллы)
         if (this.formFields.loyaltyWriteoffs) {
             this.formFields.loyaltyWriteoffs.value = (revenue * LOYALTY_WRITEOFF_RATE).toFixed(2);
         }
@@ -867,7 +867,7 @@ class PlansViewer {
             markupDraft: 'Наценка розлив',
             markupPackaged: 'Наценка фасовка',
             markupKitchen: 'Наценка кухня',
-            loyaltyWriteoffs: 'Списания баллов',
+            loyaltyWriteoffs: 'Скидки',
             cardChecksShare: 'Доля чеков с картой',
             tapActivity: 'Активность кранов',
             strongShare: 'Доля крепкого алкоголя',

@@ -34,7 +34,7 @@ DASHBOARD_EXPORT_METRICS = (
     ('markupDraft', 'Наценка розлив', '%'),
     ('markupPackaged', 'Наценка фасовка', '%'),
     ('markupKitchen', 'Наценка кухня', '%'),
-    ('loyaltyWriteoffs', 'Списания баллов', '₽'),
+    ('loyaltyWriteoffs', 'Скидки', '₽'),
     ('cardChecks', 'Чеки с картой', 'шт'),
     ('nocardChecks', 'Чеки без карты', 'шт'),
     ('cardChecksShare', 'Доля чеков с картой', '%'),
@@ -92,7 +92,7 @@ class ExportManager:
             - без плана: plan, percent, diff = None («План не задан» на экране,
               «—» в PDF, пустая ячейка в Excel);
             - status: 'ok' | 'warn' | 'bad' по plan_score (у бюджетной метрики —
-              списаний баллов — план служит потолком), 'none' без плана;
+              скидок — план служит потолком), 'none' без плана;
             - строки OPTIONAL_EXPORT_GROUP (крепкий алкоголь) пропускаются все три,
               если ни у одной нет плана и все факты — нули (на экране они тоже скрыты).
             Значения не округляются: округляет печать (Excel — 2 знака).
@@ -173,7 +173,7 @@ class ExportManager:
             'markupDraft': 'Наценка розлив (%)',
             'markupPackaged': 'Наценка фасовка (%)',
             'markupKitchen': 'Наценка кухня (%)',
-            'loyaltyWriteoffs': 'Списания баллов (₽)',
+            'loyaltyWriteoffs': 'Скидки (₽)',
             # Лояльность (чеки с картой / без карты)
             'cardChecks': 'Чеки с картой (шт)',
             'nocardChecks': 'Чеки без карты (шт)',

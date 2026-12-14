@@ -9,9 +9,10 @@
 секции» и чистые функции, которые считают секции из СТРОК ЕДИНОГО OLAP-ЗАПРОСА
 дашборда (routes/dashboard.py::load_dashboard_sales). Новых обращений к iiko нет:
 в строке уже есть название позиции, категория, страна, учётный день, бар, id чека,
-карта гостя и деньги. Две секции считаются из других источников и грузятся лениво
-по клику на вкладку: «Литры» (проводки кегов, как на /draft) и «Краны»
-(data/taps_data.json).
+карта гостя и деньги. Три секции считаются из других источников и грузятся лениво
+по клику на вкладку: «Литры» (проводки кегов, как на /draft), «Краны»
+(data/taps_data.json) и «Виды скидок» (отдельный запрос iiko по названию скидки
+строки - в едином запросе этого поля нет).
 
 Инвариант
 ---------
@@ -41,7 +42,10 @@
     Маржа              = Σ (DishDiscountSumInt - ProductCostBase.ProductCost)
     Наценка            = (Σ выручка - Σ себестоимость) / Σ себестоимость × 100 (агрегатом,
                          как строка «Итого» в iiko; строки без себестоимости - выручкой)
-    Списания           = Σ DiscountSum (все скидки чека, как и сама карточка)
+    Скидки             = Σ DiscountSum (все скидки чека: баллы, акции, скидки
+                         сотрудникам - как и сама карточка «Скидки»)
+    Скидки по видам    = Σ DiscountSum по названию скидки строки
+                         (ItemSaleEventDiscountType); итог - сумма по видам
     Доля               = значение строки / итог секции × 100
     Сорт розлива       = название блюда без объёма и «с собой» (extract_beer_info):
                          «ФестХаус Хеллес (0,5)» и «(0,3)» - один сорт
@@ -85,7 +89,15 @@ METRIC_IDS = [
 ]
 
 # Ленивые секции: в bulk-ответе метрики отдаются заглушкой, грузятся по клику.
-LAZY_SECTIONS = ('draft_liters', 'taps')
+LAZY_SECTIONS = ('draft_liters', 'taps', 'discount_types')
+
+# Вкладка «Виды скидок» карточки «Скидки» (2026-12-14): владелец хочет видеть
+# названия скидок (баллы, акции, скидки сотрудникам), а их за период обычно больше
+# пяти - поэтому до 10 строк, остальные виды сворачиваются в «Остальные виды (N)».
+DISCOUNT_TYPES_TOP_N = 10
+
+# Название строки, у которой в iiko сумма скидки есть, а названия нет.
+DISCOUNT_UNNAMED = 'Без названия в iiko'
 
 # Метрики, у которых ВСЕ секции ленивые: их bulk-ответ - только заглушки, строки
 # единого OLAP-запроса не нужны, и роут в iiko не ходит (тест сверяет с реестром).
@@ -418,7 +430,7 @@ GROUP_FORMULAS = {
     'kitchen_revenue': 'Выручка кухни = Σ DishDiscountSumInt по строкам группы «ЕДА» в разрезе',
     'strong_revenue': 'Выручка крепкого алкоголя = Σ DishDiscountSumInt по строкам группы «Крепкий алкоголь» в разрезе',
     'margin': 'Прибыль = Σ (выручка - себестоимость) по строкам разреза; сумма строк = карточка',
-    'discount': 'Списания = Σ DiscountSum по строкам разреза (все скидки чека, как и карточка)',
+    'discount': 'Скидки = Σ DiscountSum по строкам разреза (все скидки чека, как и карточка)',
     'card_checks': 'Чек с картой = непустой номер карты лояльности хотя бы в одной строке чека',
     'nocard_checks': 'Чеки без карты = все чеки разреза - чеки с картой',
     'card_share': 'Доля = чеки с картой / все чеки разреза × 100. «Итого» - по всему периоду, не среднее строк',
@@ -549,7 +561,7 @@ def sec_stores(ctx, value='revenue'):
 # ---------- категории ----------
 
 def sec_categories(ctx, value='revenue', title='Категории'):
-    """Розлив / Фасовка / Кухня / Крепкий алкоголь / Прочее: выручка, маржа, наценка или списания.
+    """Розлив / Фасовка / Кухня / Крепкий алкоголь / Прочее: выручка, маржа, наценка или скидки.
 
     Строка «Крепкий алкоголь» есть, только если за период он продавался
     (OPTIONAL_CATEGORIES); его выручка, маржа и скидки в этом случае и так нули,
@@ -562,8 +574,8 @@ def sec_categories(ctx, value='revenue', title='Категории'):
         for cat, label, _top in categories:
             items.append({'name': label, 'value': _calc._sum_discounts(_rows_of(ctx.records, cat)),
                           'sub': f"{_fmt_pct(m[f'{cat}_share'])} выручки"})
-        return _top_section('categories', title, 'Списания по категориям',
-                            'Списания категории = Σ DiscountSum по её строкам; сумма = карточка',
+        return _top_section('categories', title, 'Скидки по категориям',
+                            'Скидки категории = Σ DiscountSum по её строкам; сумма = карточка',
                             'money', items, 'value', m['loyalty_points_written_off'],
                             sub_fn=lambda it: it['sub'], top_n=len(items))
     if value == 'margin':
@@ -762,7 +774,7 @@ def sec_top_guests(ctx, value='revenue'):
 
 def lazy_stub(section_id):
     """Заглушка ленивой секции в bulk-ответе: фронт грузит её по клику на вкладку."""
-    title = {'draft_liters': 'Литры', 'taps': 'Краны'}[section_id]
+    title = {'draft_liters': 'Литры', 'taps': 'Краны', 'discount_types': 'Виды скидок'}[section_id]
     return _section(section_id, title, title, '', 'number', [], lazy=True)
 
 
@@ -814,6 +826,47 @@ def section_taps(detail, bar_names=None, link_href='/taps'):
                         note=note, link={'href': link_href, 'label': 'Открыть краны'})
 
 
+def section_discount_types(data, card_total=None):
+    """Скидки по видам из OlapReports.get_discount_types_report (вкладка «Виды скидок»).
+
+    Строка - название скидки как в iiko (баллы программы лояльности, акции, скидки
+    сотрудникам), сумма, доля от итога и чеки, где скидка легла хотя бы на одну
+    позицию. Строки без суммы скидки (надбавки, позиции без скидки) не показываются.
+
+    Итог - сумма по видам. С карточкой он сходится по построению (те же фильтры,
+    у строки одно название), но запросы идут в разное время: карточка живёт в
+    кэше до 10 минут, а на открытом дне чеки ещё пробиваются. Расхождение не
+    прячется в «Остальные» - под таблицей пишется, сколько на карточке.
+    """
+    by_name = {}
+    for row in (data or {}).get('data') or []:
+        amount = _num(row.get('DiscountSum'))
+        if abs(amount) < 0.005:
+            continue
+        name = str(row.get('ItemSaleEventDiscountType') or '').strip() or DISCOUNT_UNNAMED
+        item = by_name.setdefault(name, {'name': name, 'value': 0.0, 'checks': 0})
+        item['value'] += amount
+        item['checks'] += int(_num(row.get('UniqOrderId.OrdersCount')))
+    items = list(by_name.values())
+    total_value = sum(it['value'] for it in items)
+
+    note = None
+    if card_total is not None and abs(_round(card_total, 'money') - _round(total_value, 'money')) >= 1:
+        note = (f"На карточке {_fmt_money(card_total)}. Разница обычно от того, что карточка "
+                "и вкладка взяты из iiko в разное время (каждая обновляется раз в 10 минут), "
+                "а чеки текущего дня ещё пробиваются")
+    return _top_section(
+        'discount_types', 'Виды скидок', 'Скидки по видам',
+        'Сумма вида = Σ DiscountSum строк чеков с этим названием скидки (поле iiko «Наименование '
+        'скидки, надбавки», ItemSaleEventDiscountType): баллы программы лояльности, акции, скидки '
+        'сотрудникам - каждая под своим названием из iiko. Доля = сумма вида / итог × 100. Чеки - '
+        'чеки, где скидка легла хотя бы на одну позицию; чек с двумя скидками есть у обеих, поэтому '
+        'чеки по видам не складываются. Итог = сумма по видам = карточка (те же фильтры периода и бара)',
+        'money', items, 'value', total_value,
+        sub_fn=lambda it: f"{_fmt_int(it['checks'])} чек.",
+        top_n=DISCOUNT_TYPES_TOP_N, rest_label='Остальные виды', note=note)
+
+
 # ---------- реестр ----------
 
 CARD_SECTIONS = {
@@ -846,7 +899,10 @@ CARD_SECTIONS = {
                       partial(sec_low_markup, category='kitchen')],
     'profit': [partial(sec_categories, value='margin'), partial(sec_top_dishes, value='margin', title='Позиции'),
                partial(sec_stores, value='margin')],
-    'loyaltyWriteoffs': [partial(sec_categories, value='discount'), partial(sec_top_dishes, value='discount'),
+    # «Скидки» (до 2026-12-14 «Списания баллов»): первой - виды скидок (баллы, акции,
+    # скидки сотрудникам), она же вкладка по умолчанию (DEFAULT_TAB в analytics.js).
+    'loyaltyWriteoffs': [lambda ctx: lazy_stub('discount_types'),
+                         partial(sec_categories, value='discount'), partial(sec_top_dishes, value='discount'),
                          partial(sec_days, value='discount')],
     'tapActivity': [lambda ctx: lazy_stub('taps')],
     # Лояльность с 2026-09-05 - одна карточка «Доля чеков с картой» (решение

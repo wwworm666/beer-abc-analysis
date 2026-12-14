@@ -16,11 +16,14 @@
    «Бары» только для «Все заведения», гости по номеру карты (без маски).
 
 3. Ленивые источники: секция «Литры» из блока /draft (kegs[:5], доля, итог,
-   ссылка), TapsManager.tap_activity_by_tap даёт то же число, что карточка.
+   ссылка), TapsManager.tap_activity_by_tap даёт то же число, что карточка,
+   «Виды скидок» карточки «Скидки» (2026-12-14) - сумма по названию скидки,
+   топ-10 и «Остальные виды», сверка с карточкой в заметке.
 
 4. Сквозной /api/dashboard-card-details: один поход в iiko на карточку и
    детали (общий кэш, '' и 'all' - один ключ), итог секции равен карточке,
-   400/500/502, ленивые секции через подменённый загрузчик.
+   400/500/502, ленивые секции через подменённый загрузчик; запрос «Видов
+   скидок» берёт фильтры единого запроса.
 
 Сеть не трогается: OLAP и загрузчик /draft замоканы.
 
@@ -44,8 +47,9 @@ from core import dashboard_details as details  # noqa: E402
 from core.dashboard_analysis import DashboardMetrics  # noqa: E402
 from core.dashboard_details import (  # noqa: E402
     CARD_SECTIONS, LAZY_ONLY_METRICS, METRIC_IDS, build_card_details, normalize_date,
-    section_draft_liters, section_taps,
+    section_discount_types, section_draft_liters, section_taps,
 )
+from core.olap_reports import OlapReports  # noqa: E402
 from core.taps_manager import TapsManager  # noqa: E402
 from core.venues_config import SITE_BARS  # noqa: E402
 from extensions import DASHBOARD_OLAP_CACHE  # noqa: E402
@@ -99,6 +103,14 @@ FIXTURE_ROWS = [
 ]
 TOTAL_REVENUE = 4100.0
 TOTAL_CHECKS = 5
+# Скидки фикстуры по видам - как их отдал бы get_discount_types_report: бургер чека A
+# (40 ₽) - баллы Orderia, чай чека C (10 ₽) - скидка сотруднику, оба в Лиговском.
+# Строка без названия и без суммы - позиции без скидки: iiko отдаёт и её.
+DISCOUNT_TYPE_ROWS = [
+    {"ItemSaleEventDiscountType": None, "DiscountSum": 0, "UniqOrderId.OrdersCount": 5},
+    {"ItemSaleEventDiscountType": "Orderia", "DiscountSum": 40, "UniqOrderId.OrdersCount": 1},
+    {"ItemSaleEventDiscountType": "Скидка сотруднику", "DiscountSum": 10, "UniqOrderId.OrdersCount": 1},
+]
 PERIOD = {"date_from": "2026-08-24", "date_to": "2026-08-30"}
 DATA = {"data": FIXTURE_ROWS}
 
@@ -475,10 +487,133 @@ class LazySources(unittest.TestCase):
         self.assertEqual(0.0, sec["total"]["value"])
 
 
+def discount_row(name, amount, checks):
+    return {"ItemSaleEventDiscountType": name, "DiscountSum": amount, "UniqOrderId.OrdersCount": checks}
+
+
+class DiscountTypes(unittest.TestCase):
+    """Карточка «Скидки» (до 2026-12-14 «Списания баллов»): вкладка «Виды скидок»."""
+
+    def test_card_opens_with_discount_types(self):
+        """Вкладка видов - первая в реестре карточки и ленивая (свой запрос iiko)."""
+        sections = build("loyaltyWriteoffs")
+        self.assertEqual(["discount_types", "categories", "top_discount", "days"], [s["id"] for s in sections])
+        self.assertTrue(sections[0]["lazy"])
+        self.assertEqual("Виды скидок", sections[0]["title"])
+        self.assertIn("discount_types", details.LAZY_SECTIONS)
+        # Остальные вкладки карточки тоже называют деньги скидками, а не баллами.
+        self.assertEqual("Скидки по категориям", sections[1]["heading"])
+        self.assertTrue(sections[1]["formula"].startswith("Скидки категории"))
+
+    def test_sums_by_name_and_matches_card(self):
+        """Суммы по названию, доли, чеки; итог = карточка на тех же строках."""
+        card = DashboardMetrics().calculate_metrics(DATA)["loyalty_points_written_off"]
+        self.assertEqual(50, card)
+        sec = section_discount_types({"data": DISCOUNT_TYPE_ROWS}, card_total=card)
+        self.assertIsNone(sec["error"])
+        self.assertEqual("money", sec["format"])
+        self.assertTrue(sec["additive"])
+        self.assertEqual([{"name": "Orderia", "value": 40, "share": 80.0, "sub": "1 чек."},
+                          {"name": "Скидка сотруднику", "value": 10, "share": 20.0, "sub": "1 чек."}],
+                         sec["rows"])
+        self.assertIsNone(sec["rest"])
+        self.assertEqual({"name": "Итого", "value": 50}, sec["total"])
+        self.assertIsNone(sec["note"])  # сошлось с карточкой - без оговорок
+        self.assertIn("ItemSaleEventDiscountType", sec["formula"])
+        self.assertIn("не складываются", sec["formula"])  # чеки по видам
+
+    def test_same_name_merges_and_unnamed_is_visible(self):
+        """Одно название в нескольких строках - одна строка; без названия - своя строка."""
+        sec = section_discount_types({"data": [
+            discount_row("Orderia", 30.4, 2), discount_row(" Orderia ", 9.6, 1),
+            discount_row("", 7, 1), discount_row(None, 3, 1), discount_row("Надбавка", 0, 4),
+        ]})
+        self.assertEqual([("Orderia", 40, "3 чек."), (details.DISCOUNT_UNNAMED, 10, "2 чек.")],
+                         [(r["name"], r["value"], r["sub"]) for r in sec["rows"]])
+        self.assertEqual(50, sec["total"]["value"])
+        self.assertIsNone(sec["note"])  # без суммы карточки сверять не с чем
+
+    def test_top_ten_and_rest(self):
+        rows = [discount_row(f"Акция {n:02d}", 100 - n, 1) for n in range(1, 13)]
+        sec = section_discount_types({"data": rows})
+        self.assertEqual(details.DISCOUNT_TYPES_TOP_N, len(sec["rows"]))
+        self.assertEqual("Акция 01", sec["rows"][0]["name"])  # больше - выше
+        self.assertEqual("Остальные виды (2)", sec["rest"]["name"])
+        self.assertEqual(88 + 89, sec["rest"]["value"])
+        self.assertEqual(sum(100 - n for n in range(1, 13)), sec["total"]["value"])
+        self.assertEqual(sec["total"]["value"], shown_sum(sec))
+
+    def test_note_when_card_differs(self):
+        rows = {"data": [discount_row("Orderia", 40, 1)]}
+        sec = section_discount_types(rows, card_total=1234.4)
+        self.assertIn("На карточке 1 234 ₽", sec["note"])
+        self.assertEqual(40, sec["total"]["value"])  # разницу не прячем в «Остальные»
+        self.assertIsNone(sec["rest"])
+        # Копейки, которые округление съедает, оговорки не дают.
+        self.assertIsNone(section_discount_types(rows, card_total=40.3)["note"])
+
+    def test_empty_period(self):
+        for payload in ({"data": []}, {}, None, {"data": [discount_row(None, 0, 5)]}):
+            sec = section_discount_types(payload, card_total=0)
+            self.assertIsNone(sec["error"], payload)
+            self.assertEqual([], sec["rows"], payload)
+            self.assertIsNone(sec["rest"], payload)
+            self.assertIsNone(sec["note"], payload)
+
+
+class DiscountTypesRequest(unittest.TestCase):
+    """OlapReports.get_discount_types_report: по названию скидки, фильтры - как у карточки."""
+
+    def _olap(self, token="t"):
+        # Конструктор создаёт IikoAPI (читает конфиг) - обходим __init__.
+        olap = OlapReports.__new__(OlapReports)
+        olap.token = token
+        olap.api = type("Api", (), {"base_url": "https://example.invalid/resto/api"})()
+        return olap
+
+    def test_request_body_and_rows(self):
+        olap = self._olap()
+        rows = [discount_row("Orderia", 40, 1)]
+        with patch("core.olap_reports.requests.post") as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {"data": rows}
+            result = olap.get_discount_types_report("2026-08-24", "2026-08-31", LIG)
+        self.assertEqual({"data": rows}, result)
+        url = post.call_args.args[0]
+        body = post.call_args.kwargs["json"]
+        self.assertEqual("https://example.invalid/resto/api/v2/reports/olap", url)
+        self.assertEqual({"key": "t"}, post.call_args.kwargs["params"])
+        self.assertEqual("SALES", body["reportType"])
+        # Название скидки СТРОКИ: у строки одно, деньги по видам не двоятся.
+        self.assertEqual(["ItemSaleEventDiscountType"], body["groupByRowFields"])
+        self.assertEqual(["DiscountSum", "UniqOrderId.OrdersCount"], body["aggregateFields"])
+        # Период, бар и удалённые - ровно как у единого запроса карточки.
+        main = olap._build_all_sales_olap_request("2026-08-24", "2026-08-31", LIG)
+        self.assertEqual(main["filters"], body["filters"])
+        self.assertEqual([LIG], body["filters"]["Store.Name"]["values"])
+
+    def test_failures_return_none(self):
+        olap = self._olap()
+        with patch("core.olap_reports.requests.post") as post:
+            post.return_value.status_code = 500
+            post.return_value.text = "boom"
+            self.assertIsNone(olap.get_discount_types_report("2026-08-24", "2026-08-31"))
+            post.side_effect = ConnectionError("нет сети")
+            self.assertIsNone(olap.get_discount_types_report("2026-08-24", "2026-08-31"))
+        with patch("core.olap_reports.requests.post") as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {}
+            self.assertEqual({"data": []}, olap.get_discount_types_report("2026-08-24", "2026-08-31"))
+        with patch("core.olap_reports.requests.post") as post:
+            self.assertIsNone(self._olap(token=None).get_discount_types_report("2026-08-24", "2026-08-31"))
+            post.assert_not_called()
+
+
 class FixtureOlap:
     """iiko отвечает фикстурой и считает обращения."""
 
     calls = 0
+    types_calls = 0  # отдельный запрос «Видов скидок»
 
     def __init__(self):
         self.api = type("Api", (), {"base_url": "https://example.invalid/resto/api"})()
@@ -494,6 +629,13 @@ class FixtureOlap:
         # Как iiko: фильтр Store.Name оставляет строки одного бара.
         rows = [dict(r) for r in FIXTURE_ROWS if not bar_name or r["Store.Name"] == bar_name]
         return {"data": rows}
+
+    def get_discount_types_report(self, date_from, date_to, bar_name=None):
+        FixtureOlap.types_calls += 1
+        # Все скидки фикстуры - в Лиговском; у другого бара iiko отдаст только строку без скидки.
+        if bar_name and bar_name != LIG:
+            return {"data": [dict(DISCOUNT_TYPE_ROWS[0])]}
+        return {"data": [dict(r) for r in DISCOUNT_TYPE_ROWS]}
 
 
 class FailingOlap(FixtureOlap):
@@ -516,6 +658,7 @@ class DetailsEndpoint(unittest.TestCase):
     def setUp(self):
         DASHBOARD_OLAP_CACHE.clear()
         FixtureOlap.calls = 0
+        FixtureOlap.types_calls = 0
 
     @patch("routes.dashboard.taps_manager.calculate_tap_activity_for_period", return_value=0)
     @patch("routes.dashboard.OlapReports", FixtureOlap)
@@ -638,6 +781,68 @@ class DetailsEndpoint(unittest.TestCase):
         self.assertEqual(8.3, sec["total"]["value"])  # проценты в секции - до 0,1, как на карточке
         self.assertTrue(sec["rows"][0]["name"].endswith("Лиговский"))
 
+    @patch("routes.dashboard.taps_manager.calculate_tap_activity_for_period", return_value=0)
+    @patch("routes.dashboard.OlapReports", FixtureOlap)
+    def test_lazy_discount_types_matches_card(self, _tap_activity):
+        """«Виды скидок»: свой запрос iiko в кэше, итог = карточка «Скидки»."""
+        client = make_client()
+        card = client.post("/api/dashboard-analytics", json={"bar": "", **PERIOD}).get_json()
+        self.assertEqual(50, card["loyaltyWriteoffs"])
+
+        bulk = client.post("/api/dashboard-card-details", json={"metric": "loyaltyWriteoffs", **PERIOD})
+        self.assertEqual(200, bulk.status_code, bulk.get_data(as_text=True))
+        stub = bulk.get_json()["sections"][0]
+        self.assertEqual(("discount_types", True), (stub["id"], stub["lazy"]))
+        self.assertEqual(0, FixtureOlap.types_calls)  # заглушка в iiko не ходит
+
+        body = {"venue_key": "all", "metric": "loyaltyWriteoffs", "section": "discount_types", **PERIOD}
+        for _ in range(2):
+            response = client.post("/api/dashboard-card-details", json=body)
+            self.assertEqual(200, response.status_code, response.get_data(as_text=True))
+        sec = response.get_json()["section"]
+        self.assertEqual("discount_types", sec["id"])
+        self.assertEqual(["Orderia", "Скидка сотруднику"], [r["name"] for r in sec["rows"]])
+        self.assertEqual(card["loyaltyWriteoffs"], sec["total"]["value"])
+        self.assertIsNone(sec["note"])
+        self.assertEqual(1, FixtureOlap.types_calls)  # второй раз - из кэша
+        self.assertEqual(1, FixtureOlap.calls)  # сумма карточки - из кэша карточки
+
+        # Бар без скидок: пустая вкладка, а не ошибка.
+        response = client.post("/api/dashboard-card-details",
+                               json={**body, "venue_key": "kremenchugskaya"})
+        self.assertEqual(200, response.status_code, response.get_data(as_text=True))
+        self.assertEqual([], response.get_json()["section"]["rows"])
+        self.assertEqual(2, FixtureOlap.types_calls)  # у бара свой ключ кэша
+
+    def test_lazy_discount_types_iiko_failure(self):
+        """Сбой запроса видов - 500, не кэшируется; сбой карточки - вкладка без сверки."""
+        class TypesFail(FixtureOlap):
+            def get_discount_types_report(self, date_from, date_to, bar_name=None):
+                FixtureOlap.types_calls += 1
+                return None
+
+        class SalesFail(FixtureOlap):
+            def get_all_sales_report(self, date_from, date_to, bar_name=None):
+                FixtureOlap.calls += 1
+                return None
+
+        client = make_client()
+        body = {"metric": "loyaltyWriteoffs", "section": "discount_types", **PERIOD}
+        with patch("routes.dashboard.OlapReports", TypesFail):
+            for _ in range(2):
+                response = client.post("/api/dashboard-card-details", json=body)
+                self.assertEqual(500, response.status_code)
+                self.assertIn("скидки по видам", response.get_json()["error"])
+        self.assertEqual(2, FixtureOlap.types_calls)
+        self.assertEqual(0, FixtureOlap.calls)  # до суммы карточки не дошло
+
+        with patch("routes.dashboard.OlapReports", SalesFail):
+            response = client.post("/api/dashboard-card-details", json=body)
+        self.assertEqual(200, response.status_code, response.get_data(as_text=True))
+        sec = response.get_json()["section"]
+        self.assertEqual(50, sec["total"]["value"])
+        self.assertIsNone(sec["note"])
+
 
 class DraftLoaderSharesCache(unittest.TestCase):
     """core/draft_loader.py: /api/draft-kegs и карточка читают одну запись кэша."""
@@ -673,7 +878,7 @@ class DraftLoaderSharesCache(unittest.TestCase):
 
 
 class BudgetMetrics(unittest.TestCase):
-    """Списания баллов — бюджетная метрика (2026-09-05): план — потолок, меньше лучше."""
+    """Скидки (до 2026-12-14 «Списания баллов») — бюджетная метрика (2026-09-05): план — потолок, меньше лучше."""
 
     def test_plan_score_mirror(self):
         # Обычная метрика - как есть; бюджетная - зеркало 200 - p, не ниже нуля.

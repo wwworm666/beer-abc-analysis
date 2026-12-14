@@ -61,11 +61,12 @@ const ADDITIVE_METRICS = [
 /**
  * Вкладка, которая открывается первой. По умолчанию — «Сотрудники»; у доли
  * розлива — литры (просьба владельца: «топ сортов по проливам в литрах»), у
- * кранов — сами краны.
+ * кранов — сами краны, у «Скидок» — виды скидок (владелец 2026-12-14: «внутри
+ * разбивка: баллы, названия скидок»).
  */
-const DEFAULT_TAB = { draftShare: 'draft_liters', tapActivity: 'taps' };
+const DEFAULT_TAB = { draftShare: 'draft_liters', tapActivity: 'taps', loyaltyWriteoffs: 'discount_types' };
 
-/** Формула вкладки «Сотрудники» — показывается текстом, как у серверных секций. */
+/** Формула вкладки «Сотрудники» — в свёрнутом «Как считается», как у серверных секций. */
 const EMPLOYEE_FORMULA = 'Строки чеков разложены по полю «Авторизовал» (кто пробил чек); '
     + 'у складываемых метрик сумма строк равна карточке, у отношений «Итого» — итог периода';
 
@@ -129,7 +130,7 @@ class Analytics {
         this.employeeData = null;  // Кэш данных по сотрудникам (текущий бар + период)
         this.employeeTotal = null; // Итог периода из того же ответа — числа карточки
         this.cardDetails = {};     // {metricId: секции метрики} для текущего бара + периода
-        this.lazySections = {};    // {sectionId: секция} — литры и краны, грузятся по клику на вкладку
+        this.lazySections = {};    // {sectionId: секция} — литры, краны, виды скидок: грузятся по клику на вкладку
         this._lazyInflight = {};   // {sectionId: промис} — ленивые секции, за которыми уже пошёл запрос
         this._detailsInflight = {}; // {metricId: промис} — секции метрики, за которыми уже пошёл запрос
         this.activeTab = {};       // {metricId: id вкладки} — выбор живёт на время сессии
@@ -353,7 +354,7 @@ class Analytics {
         this.metricsGrid.appendChild(this.renderDesktop(stats));
         this.metricsGrid.appendChild(this.renderMobile(stats));
 
-        // Среднее и «выполнено» — по score, чтобы перерасход бюджета списаний
+        // Среднее и «выполнено» — по score, чтобы перерасход бюджета скидок
         // не поднимал общий процент.
         const withPlan = stats.filter(s => s.hasPlan);
         const avgPercent = withPlan.length
@@ -1049,7 +1050,10 @@ class Analytics {
                 <button type="button" class="breakdown-close" aria-label="Закрыть">✕</button>
             </div>
             <div class="breakdown-tabs hidden" role="tablist"></div>
-            <div class="breakdown-formula hidden"></div>
+            <details class="breakdown-formula hidden">
+                <summary>Как считается</summary>
+                <div class="breakdown-formula-text"></div>
+            </details>
             <div class="breakdown-list"></div>
             <div class="breakdown-note hidden"></div>
         `;
@@ -1095,6 +1099,7 @@ class Analytics {
         return {
             heading: panel.querySelector('.breakdown-heading'),
             formulaEl: panel.querySelector('.breakdown-formula'),
+            formulaText: panel.querySelector('.breakdown-formula-text'),
             list: panel.querySelector('.breakdown-list'),
             noteEl: panel.querySelector('.breakdown-note'),
         };
@@ -1272,15 +1277,23 @@ class Analytics {
         this.showTab(card, metric, sectionId);
     }
 
+    /**
+     * Формула вкладки — в свёрнутом «Как считается» (решение владельца 2026-09-27:
+     * пояснения расчётов свёрнуты по умолчанию). Текст целиком на странице, в один
+     * клик и на телефоне, где title не показывается. Раскрытое остаётся раскрытым
+     * при переходе по вкладкам: человек сам попросил пояснения.
+     */
+    setFormula(els, text) {
+        els.formulaText.textContent = text || '';
+        els.formulaEl.classList.toggle('hidden', !text);
+    }
+
     /** Показать вкладку: заголовок, формула, список и заметка секции. */
     showTab(card, metric, sectionId) {
         const els = this.breakdownParts(card);
         if (!els) return;
-        const { heading, formulaEl, list, noteEl } = els;
-        const setFormula = (text) => {
-            formulaEl.textContent = text || '';
-            formulaEl.classList.toggle('hidden', !text);
-        };
+        const { heading, list, noteEl } = els;
+        const setFormula = (text) => this.setFormula(els, text);
         const setNote = (html) => {
             noteEl.innerHTML = html || '';
             noteEl.classList.toggle('hidden', !html);
@@ -1332,10 +1345,9 @@ class Analytics {
     renderSectionInto(card, section) {
         const els = this.breakdownParts(card);
         if (!els) return;
-        const { heading, formulaEl, list, noteEl } = els;
+        const { heading, list, noteEl } = els;
         heading.textContent = section.heading || section.title || 'Детали';
-        formulaEl.textContent = section.formula || '';
-        formulaEl.classList.toggle('hidden', !section.formula);
+        this.setFormula(els, section.formula);
         list.innerHTML = this.renderSection(section);
         const parts = [];
         if (section.note) parts.push(escapeHtml(section.note));

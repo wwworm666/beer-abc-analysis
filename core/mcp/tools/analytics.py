@@ -98,7 +98,7 @@ DASHBOARD_METRIC_IDS: Tuple[str, ...] = (
     'cardChecksShare', 'revenueStrong', 'strongShare', 'markupStrong',
 )
 # Ленивые секции карточки (core/dashboard_details.LAZY_SECTIONS).
-CARD_LAZY_SECTIONS: Tuple[str, ...] = ('draft_liters', 'taps')
+CARD_LAZY_SECTIONS: Tuple[str, ...] = ('draft_liters', 'taps', 'discount_types')
 
 # Конструктор OLAP-отчётов (core/olap_catalog.py, core/olap_constructor.py).
 EXPLORER_REPORT_TYPES: Tuple[str, ...] = ('SALES', 'TRANSACTIONS', 'DELIVERIES', 'STOCK')
@@ -422,14 +422,14 @@ _T_DASHBOARD = [
             'revenueDraft / revenuePackaged / revenueKitchen (₽; кухня — строго группа «ЕДА»), '
             'draftShare / packagedShare / kitchenShare (% выручки), markupPercent / markupDraft / '
             'markupPackaged / markupKitchen (наценка, % = (выручка − себестоимость) / '
-            'себестоимость × 100), profit (выручка − себестоимость, ₽), loyaltyWriteoffs (все '
-            'скидки чеков, ₽), tapActivity (% активных дней кранов), cardChecks / nocardChecks / '
+            'себестоимость × 100), profit (выручка − себестоимость, ₽), loyaltyWriteoffs (карточка '
+            '«Скидки»: все скидки чеков — баллы, акции, скидки сотрудникам, ₽), tapActivity (% активных дней кранов), cardChecks / nocardChecks / '
             'cardChecksShare / cardRevenue / nocardRevenue (чеки и выручка с картой лояльности и '
             'без), revenueStrong / strongShare / markupStrong (крепкий алкоголь — группа iiko '
             '«Крепкий алкоголь», с 09.10.2026 только на Лиговском; у бара без него нули) и '
             'table_data (те же числа строками; наценка там дробью: 2.24 = 224%). Плана в '
             'ответе нет: план за те же даты — analytics_plan_calculate, % выполнения = факт / '
-            'план × 100 (у списаний баллов план — потолок, меньше = лучше). Пустой период даёт '
+            'план × 100 (у скидок план — потолок, меньше = лучше). Пустой период даёт '
             'нули, а не ошибку; формулы — dashboard.md (common_docs_read).'),
         method='POST', path='/api/dashboard-analytics', body='json',
         input_schema=_obj({
@@ -452,7 +452,9 @@ _T_DASHBOARD = [
             'что analytics_dashboard; у каждой секции есть formula — формула словами, её и '
             'цитируйте. Ленивые секции приходят заглушкой lazy=true и грузятся отдельным вызовом: '
             "section='draft_liters' — топ кегов по литрам как на /draft (свои запросы в iiko), "
-            "section='taps' — краны с простоем по журналу кранов. Бар здесь передаётся полем "
+            "section='taps' — краны с простоем по журналу кранов, section='discount_types' — "
+            'скидки по видам: названия скидок из iiko (баллы, акции, скидки сотрудникам) с '
+            'суммой, долей и чеками, отдельный запрос в iiko. Бар здесь передаётся полем '
             'venue_key, а не bar; состав секций по метрикам — dashboard.md, «Детали внутри '
             'карточки».'),
         method='POST', path='/api/dashboard-card-details', body='json',
@@ -465,7 +467,8 @@ _T_DASHBOARD = [
                 'description': ('id карточки: revenue, checks, averageCheck, markupPercent, '
                                 'draftShare, revenueDraft, markupDraft, packagedShare, '
                                 'revenuePackaged, markupPackaged, kitchenShare, revenueKitchen, '
-                                'markupKitchen, profit, loyaltyWriteoffs, tapActivity, '
+                                'markupKitchen, profit, loyaltyWriteoffs (карточка «Скидки»: виды '
+                                'скидок, категории, позиции, дни), tapActivity, '
                                 'cardChecksShare (внутри неё — чеки и выручка с картой / без, '
                                 'гости), revenueStrong, strongShare, markupStrong (крепкий '
                                 'алкоголь: позиции, дни, порции, лидеры маржи, слабая наценка).'),
@@ -473,7 +476,8 @@ _T_DASHBOARD = [
             'section': {
                 'type': 'string', 'enum': list(CARD_LAZY_SECTIONS),
                 'description': ("Одна ленивая секция вместо всех: 'draft_liters' (литры кегов; "
-                                "у draftShare, revenueDraft) или 'taps' (краны; у tapActivity). "
+                                "у draftShare, revenueDraft), 'taps' (краны; у tapActivity) или "
+                                "'discount_types' (скидки по видам; у loyaltyWriteoffs). "
                                 'Не передавать — все секции метрики.'),
             },
         }, required=('date_from', 'date_to', 'metric')),
@@ -528,7 +532,7 @@ _T_DASHBOARD = [
             '(база 0 — null); у метрик в % (доли, наценки, активность кранов) diff — в '
             'процентных пунктах (diff_unit «п.п.»). comparison — по каждой метрике label, unit, '
             'period1, period2, diff, diff_percent, trend (up / down / stable), better (рост — '
-            'лучше, у списаний баллов — хуже); top_changes — до 3 метрик с наибольшим '
+            'лучше, у скидок — хуже); top_changes — до 3 метрик с наибольшим '
             '|diff_percent| (как «Топ-3 изменения»); insights — они же фразами; formula — '
             'правило словами. Для «эта неделя против прошлой» передайте текущую неделю '
             'period1_key, прошлую — period2_key (ключи — analytics_weeks). У идущего периода '
@@ -692,7 +696,8 @@ _PLAN_FIELD_DOCS = {
     'markupDraft': 'Наценка розлива, %.',
     'markupPackaged': 'Наценка фасовки, %.',
     'markupKitchen': 'Наценка кухни, %.',
-    'loyaltyWriteoffs': 'Списания баллов (все скидки), ₽ — бюджет-потолок; форма ставит 5% выручки.',
+    'loyaltyWriteoffs': 'Скидки (все скидки чека: баллы, акции, скидки сотрудникам), ₽ — '
+                        'бюджет-потолок; форма ставит 5% выручки.',
     'tapActivity': 'Активность кранов, %.',
     'cardChecksShare': 'Доля чеков с картой, % (0–100); не передан — 70.',
     'strongShare': ('Доля крепкого алкоголя, % выручки (0–100); не передан — 0 = план не задан '
@@ -1023,7 +1028,7 @@ _T_COMMENTS_EXPORTS = [
         title='Дашборд в Excel',
         description=(
             'Файл xlsx «Дашборд» за период: 20 строк «Метрика | План | Факт» (выручки, чеки, '
-            'доли, наценки, прибыль, списания, чеки и выручка с картой, активность кранов), как '
+            'доли, наценки, прибыль, скидки, чеки и выручка с картой, активность кранов), как '
             'кнопка Excel на дашборде. Факт — ровно карточки analytics_dashboard за эти даты '
             '(тот же кэш iiko; доли, наценки и активность кранов — в процентах), план — как '
             'analytics_plan_calculate; метрика без плана — пустая ячейка. Пустой период — нули; '
@@ -1044,7 +1049,7 @@ _T_COMMENTS_EXPORTS = [
             'PDF на дашборде: reportlab на сервере не установлен, поэтому это HTML-страница '
             '(для печати в PDF из браузера). Факт и план — как у analytics_export_excel (факт = '
             'карточки analytics_dashboard, наценки в процентах); % плана = факт / план × 100, у '
-            'метрик без плана — «—», у списаний баллов план — потолок. Результат — файл '
+            'метрик без плана — «—», у скидок план — потолок. Результат — файл '
             'вложением; для чтения цифр удобнее analytics_dashboard.'),
         method='POST', path='/api/export/pdf', body='json',
         input_schema=_obj({
@@ -1718,7 +1723,8 @@ INSTRUCTIONS = """\
   алкоголь = группа «Крепкий алкоголь» (с 09.10.2026 только на Лиговском).
 - Наценка = (выручка − себестоимость) / себестоимость × 100, агрегатом; прибыль =
   выручка − себестоимость, ₽.
-- Списания баллов = все скидки чека, ₽; бюджетная метрика: план — потолок, меньше = лучше.
+- Скидки (до 14.12.2026 «Списания баллов») = все скидки чека: баллы, акции, скидки
+  сотрудникам, ₽; бюджетная метрика: план — потолок, меньше = лучше.
 - Чек с картой = в чеке проведена карта лояльности; доля = чеки с картой / все чеки × 100.
 - Литры розлива = расход кегов по проводкам iiko (analytics_draft_kegs); в месячном отчёте
   литры по стилям — оценка по названиям блюд. Потери = акты списания + недостача
@@ -1920,7 +1926,7 @@ def _render_month_review(args: dict) -> str:
         '(analytics_draft_kegs, тяжёлый).',
         '',
         'Формат ответа:',
-        '- таблица «метрика | план | факт | % плана» (у списаний баллов план — потолок, меньше = '
+        '- таблица «метрика | план | факт | % плана» (у скидок план — потолок, меньше = '
         'лучше);',
         '- 3–5 главных наблюдений с цифрами и источником;',
         '- сравнение с прошлым месяцем и с этим же месяцем прошлого года, если витрина их '

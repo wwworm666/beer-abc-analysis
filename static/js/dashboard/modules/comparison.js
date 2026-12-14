@@ -258,9 +258,9 @@ class ComparisonModule {
             { key: 'markupDraft', altKey: 'draft_markup', label: 'Наценка розлив', formatter: formatPercent },
             { key: 'markupPackaged', altKey: 'bottles_markup', label: 'Наценка фасовка', formatter: formatPercent },
             { key: 'markupKitchen', altKey: 'kitchen_markup', label: 'Наценка кухня', formatter: formatPercent },
-            // budget: рост списаний — минус для бизнеса, цвет изменения зеркальный
+            // budget: рост скидок — минус для бизнеса, цвет изменения зеркальный
             // (как у карточки дашборда, config.js budget: true).
-            { key: 'loyaltyWriteoffs', altKey: 'loyalty_points_written_off', label: 'Списания баллов', formatter: formatMoney, budget: true },
+            { key: 'loyaltyWriteoffs', altKey: 'loyalty_points_written_off', label: 'Скидки', formatter: formatMoney, budget: true },
             // Лояльность (2026-09-04): чек «с картой» — непустое Delivery.CustomerCardNumber в OLAP.
             { key: 'cardChecks', altKey: 'card_checks', label: 'Чеки с картой', formatter: formatCount },
             { key: 'nocardChecks', altKey: 'nocard_checks', label: 'Чеки без карты', formatter: formatCount },

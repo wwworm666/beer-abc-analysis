@@ -34,7 +34,7 @@ from core.venues_config import VENUES, PHYSICAL_VENUES
 
 
 # Бюджетные метрики: план — потолок, а не цель, меньше плана хорошо.
-# Списания баллов планируются как 5% выручки (plans.js LOYALTY_WRITEOFF_RATE),
+# Скидки (до 2026-12-14 «Списания баллов») планируются как 5% выручки (plans.js LOYALTY_WRITEOFF_RATE),
 # и перерасход бюджета — минус для бизнеса. Зеркало `budget: true` в
 # static/js/dashboard/core/config.js; правило одно на экран и на экспорт.
 BUDGET_METRICS = frozenset({'loyaltyWriteoffs'})

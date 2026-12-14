@@ -1249,7 +1249,7 @@ class OlapReports:
                 "UniqOrderId.OrdersCount",  # Количество уникальных заказов (чеков)
                 "DishAmountInt",
                 "DishDiscountSumInt",
-                "DiscountSum",  # Сумма скидки (для списаний баллов)
+                "DiscountSum",  # Сумма скидки: все скидки чека (карточка «Скидки»)
                 "ProductCostBase.ProductCost",
                 "ProductCostBase.OneItem",  # Себестоимость единицы товара
                 "ProductCostBase.MarkUp"
@@ -1328,7 +1328,7 @@ class OlapReports:
                 "UniqOrderId.OrdersCount",  # Количество уникальных заказов (чеков)
                 "DishAmountInt",
                 "DishDiscountSumInt",
-                "DiscountSum",  # Сумма скидки (для списаний баллов)
+                "DiscountSum",  # Сумма скидки: все скидки чека (карточка «Скидки»)
                 "ProductCostBase.ProductCost",
                 "ProductCostBase.OneItem",  # Себестоимость единицы товара
                 "ProductCostBase.MarkUp"
@@ -1360,6 +1360,62 @@ class OlapReports:
             }
 
         return request
+
+    def get_discount_types_report(self, date_from, date_to, bar_name=None):
+        """Сумма скидок по видам за период — вкладка «Виды скидок» карточки «Скидки».
+
+        Группировка ItemSaleEventDiscountType («Наименование скидки, надбавки» строки
+        чека): у строки ровно одно название, поэтому деньги по видам не двоятся, а их
+        сумма равна Σ DiscountSum карточки. Поле чека OrderDiscount.Type не годится:
+        при двух скидках на чеке iiko склеивает названия через запятую (урок «Скидка
+        чека в iiko — список через запятую», docs/lessons.md).
+
+        Фильтры — ровно те же, что у единого запроса дашборда
+        (_build_all_sales_olap_request): период, бар, без удалённых строк и чеков.
+        Иначе итог вкладки разошёлся бы с карточкой.
+
+        Агрегаты: DiscountSum — сумма скидки вида; UniqOrderId.OrdersCount — чеки,
+        где этот вид лёг хотя бы на одну позицию (по видам не складываются: чек с
+        двумя скидками есть у обеих).
+
+        Args:
+            date_from, date_to: 'YYYY-MM-DD'; date_to — исключительная граница iiko
+                (вызывающий сдвигает её на +1 день, как для единого запроса)
+            bar_name: склад iiko (Store.Name) или None — вся сеть
+
+        Returns:
+            {'data': [строки iiko]} — пустой период даёт {'data': []};
+            None — сбой iiko (вызывающий отвечает ошибкой, а не нулями).
+        """
+        if not self.token:
+            print("[ERROR] Snachala nuzhno podklyuchitsya (vizovite connect())")
+            return None
+
+        print(f"\n[OLAP] Zaprashivayu skidki po vidam: {date_from} - {date_to}, bar: {bar_name or 'VSE'}")
+        base = self._build_all_sales_olap_request(date_from, date_to, bar_name)
+        request_body = {
+            "reportType": "SALES",
+            "buildSummary": "false",
+            "groupByRowFields": ["ItemSaleEventDiscountType"],
+            "groupByColFields": [],
+            "aggregateFields": ["DiscountSum", "UniqOrderId.OrdersCount"],
+            "filters": base["filters"],
+        }
+
+        url = f"{self.api.base_url}/v2/reports/olap"
+        try:
+            response = requests.post(url, params={"key": self.token}, json=request_body,
+                                     headers={"Content-Type": "application/json"}, timeout=60)
+            if response.status_code != 200:
+                print(f"[ERROR] OLAP skidki po vidam: HTTP {response.status_code}: {response.text[:300]}")
+                return None
+            rows = response.json().get('data', []) or []
+        except Exception as e:
+            print(f"[ERROR] OLAP skidki po vidam: {e}")
+            return None
+
+        print(f"[OK] OLAP skidki po vidam: {len(rows)} strok")
+        return {'data': rows}
 
     def _build_olap_request(self, date_from, date_to, bar_name=None, draft=False,
                             include_waiter=False, include_dish_id=False, lean=False):
@@ -1412,7 +1468,7 @@ class OlapReports:
                 "UniqOrderId.OrdersCount",  # Количество уникальных заказов (чеков)
                 "DishAmountInt",
                 "DishDiscountSumInt",
-                "DiscountSum",  # Сумма скидки (для списаний баллов)
+                "DiscountSum",  # Сумма скидки: все скидки чека (карточка «Скидки»)
                 "ProductCostBase.ProductCost",
                 "ProductCostBase.OneItem",  # Себестоимость единицы товара
                 "ProductCostBase.MarkUp"

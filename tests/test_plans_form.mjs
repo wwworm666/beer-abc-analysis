@@ -94,7 +94,7 @@ test('input#plan-cardChecksShare: number, value=70, min=0, max=100', () => {
     assert.ok(!tag.includes('readonly'), 'поле должно редактироваться');
 });
 
-test('поле подписано и стоит в секции «Прочее» между списаниями и кранами', () => {
+test('поле подписано и стоит в секции «Прочее» между скидками и кранами', () => {
     assert.ok(HTML.includes('<label>Доля чеков с картой (%)</label>'), 'нет подписи поля');
     const section = HTML.indexOf('<h4>Прочее</h4>');
     const writeoffs = HTML.indexOf('id="plan-loyaltyWriteoffs"');
