@@ -54,6 +54,8 @@ ROUTE_METHODS = ('GET', 'POST', 'PUT', 'PATCH', 'DELETE')
 # Зафиксированные пометки (решение по коду маршрутов, см. докстринг analytics.py).
 EXPECTED_HEAVY = {
     'analytics_dashboard', 'analytics_dashboard_card_details', 'analytics_revenue_metrics',
+    # Карточка «KPI» (2026-12-14): продажи дашборда, кассовые смены и счётчики iiko.
+    'analytics_dashboard_kpi',
     # С 2026-09-28 сравнение периодов считает по-настоящему: два расчёта дашборда (iiko).
     'analytics_compare_periods',
     'analytics_widget_revenue', 'analytics_monthly_report', 'analytics_monthly_loyalty',
@@ -84,10 +86,13 @@ EXPECTED_ALSO_CONTENT = {'analytics_guests_summary'}
 EXPECTED_ALSO_STAFF = {
     'analytics_plan_get', 'analytics_plan_calculate', 'analytics_daily_plan_get',
     'analytics_daily_plan_set_weight', 'analytics_daily_plan_reset_weight',
+    # KPI бара по целям месяца (2026-12-14) — те же цели, что у премий в «Расчёте ЗП».
+    'analytics_dashboard_kpi',
 }
 # Признаки того, что view в момент вызова может пойти в iiko (прямо или через загрузчик).
 IIKO_MARKERS = (
-    'OlapReports(', 'load_dashboard_sales(', 'load_draft_kegs(', 'load_packaging(',
+    'OlapReports(', 'load_dashboard_sales(', 'load_dashboard_kpi(', 'load_draft_kegs(',
+    'load_packaging(',
     'load_kitchen(', 'get_dashboard_analytics_data(', '_maybe_refresh(',
     'start_background_sync(',
     # Конструктор OLAP: каталог полей, значения поля, отчёт, выгрузка, отчёты iikoOffice.
@@ -100,6 +105,8 @@ SAMPLE_ARGS = {
     'analytics_dashboard_card_details': {'venue_key': 'all', 'date_from': '2026-09-01',
                                          'date_to': '2026-09-07', 'metric': 'revenueDraft',
                                          'section': 'draft_liters'},
+    'analytics_dashboard_kpi': {'bar': 'ligovskiy', 'date_from': '2026-12-01',
+                                'date_to': '2026-12-14'},
     'analytics_revenue_metrics': {'bar': '', 'date_from': '2026-09-01', 'date_to': '2026-09-26',
                                   'period_from': '2026-09-01', 'period_to': '2026-09-30'},
     'analytics_widget_revenue': {},
@@ -175,6 +182,16 @@ BAD_ARGS = [
     ('analytics_dashboard_card_details', {'date_from': '2026-09-01', 'date_to': '2026-09-07',
                                           'metric': 'cardChecks'},
      'cardChecks — вкладка карточки cardChecksShare, а не карточка'),
+    ('analytics_dashboard_card_details', {'date_from': '2026-12-01', 'date_to': '2026-12-14',
+                                          'metric': 'kpi', 'section': 'kpi_people'},
+     'вкладки KPI — kpi_metrics, kpi_bars, kpi_employees'),
+    ('analytics_dashboard_kpi', {'bar': 'Лиговский', 'date_from': '2026-12-01',
+                                 'date_to': '2026-12-14'},
+     'русское имя вместо ключа: маршрут ответит 400'),
+    ('analytics_dashboard_kpi', {'venue_key': 'ligovskiy', 'date_from': '2026-12-01',
+                                 'date_to': '2026-12-14'},
+     'бар передаётся полем bar, как у analytics_dashboard'),
+    ('analytics_dashboard_kpi', {'bar': 'all', 'date_from': '2026-12-01'}, 'нет date_to'),
     ('analytics_packaging', {'bar': 'ligovskiy', 'days': 30},
      'ключ заведения вместо русского имени iiko: схема держит одно написание'),
     ('analytics_discounts', {'bar': 'Лиговский'}, 'даты обязательны'),

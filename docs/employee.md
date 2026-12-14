@@ -104,7 +104,8 @@
 - **Формула.** Выполнение показателя = `capped_ratio × 100`, где `capped_ratio` — множитель премии
   «Расчёта ЗП» (`calculate_premium`): `(факт − мин) / (цель − мин)`, зажат в [0; 2]. Минимум — 0%,
   цель — 100%, потолок — 200%. Итог человека = среднее по ВСЕМ показателям месяца
-  (`routes/employee.py::kpi_percent`), показатель без цели на точках его смен — 0% (как 0 ₽ в премии).
+  (`kpi_percent`; с 2026-12-14 — в `core/kpi_calculator.py`, им же считает KPI бара карточка «KPI»
+  дашборда, [dashboard.md](dashboard.md)), показатель без цели на точках его смен — 0% (как 0 ₽ в премии).
   Это то же, что «сумма промежуточных премий / фонд KPI». Округление — до 0,1 п.п.
   Пример: доля кухни 17% (цель 18, мин 13) → (17 − 13) / (18 − 13) = 0,80 → 80%; розлив 60,4%
   (61 / 57) → 85%; средний чек 1 540 ₽ (1 520 / 1 390) → 115,4%; карты 6 шт за 6 смен (цель 8,
@@ -114,11 +115,13 @@
   сменам на точках. Код один: `_kpi_employee_results` зовут и «Расчёт ЗП», и дашборд. Тест
   `test_kpi_is_network_wide_and_same_as_salary` сверяет множители и премию двух маршрутов.
 - **Период полосы.** Цели помесячные, а полоса — любой период (по умолчанию неделя). Период режется
-  по календарным месяцам (`_month_segments`): каждый месяц — свои цели и свои OLAP-запросы, смены
+  по календарным месяцам (`month_segments` в `core/kpi_calculator.py`, в `routes/employee.py` — под
+  прежним именем `_month_segments`): каждый месяц — свои цели и свои OLAP-запросы, смены
   месяца — из списка `shifts` кассовых смен (`_shifts_in_dates`); период внутри одного месяца
   берёт смены как есть. Процент нескольких месяцев — среднее процентов месяцев, взвешенное по
   сменам на точках с целями (`total_shifts`: те же смены, что в коэффициенте премии). Дольше
-  `KPI_MAX_MONTHS` = 3 месяцев KPI не считается (три набора тяжёлых запросов на один экран) —
+  `KPI_MAX_MONTHS` = 3 месяцев (`core/kpi_calculator.py`, тот же предел у карточки «KPI» дашборда)
+  KPI не считается (три набора тяжёлых запросов на один экран) —
   предупреждение «KPI считается помесячно…».
 - **Премия.** `kpi.premium` — KPI-премия за выбранные дни по формуле ЗП (`Σ множитель × фонд /
   число KPI × смены / норма`); за неполный месяц она меньше месячной. На экране — только в
@@ -1205,7 +1208,8 @@ total_premium = total_intermediate × koef    # коэффициент прим�
   в кассе засчитывается так же. Фильтра по названию в запросе нет — сопоставление у нас; ответ
   маленький (сотрудники × названия скидок).
 - **В каталоге метрик** у такой метрики поле `discount` — название скидки. `_build_kpi_metrics`
-  кладёт каждой метрике с `discount` чеки её скидки (`_discount_metric_values`); новая метрика на
+  кладёт каждой метрике с `discount` чеки её скидки (`discount_metric_values` в `core/kpi_calculator.py`,
+  до 2026-12-14 — `_discount_metric_values` в `routes/employee.py`); новая метрика на
   другую скидку — одна строка каталога.
 
 **Сбой запроса — ошибка, а не нули.** iiko не ответил — `get_discount_checks_by_waiter` отдаёт
@@ -1586,6 +1590,21 @@ total_premium        = Σ intermediate × (total_shifts / norm_shifts)
 
 ## Changelog
 
+### 2026-12-14 — Общие функции KPI переехали в `core/kpi_calculator.py`
+
+**Что.** `kpi_percent`, `KPI_MAX_MONTHS`, деление периода по месяцам (`month_segments`,
+`month_label`), `dish_metric_map` и `discount_metric_values` перенесены из `routes/employee.py` в
+`core/kpi_calculator.py`. В `routes/employee.py` они импортируются под прежними именами
+(`_month_segments`, `_dish_metric_map`, `_discount_metric_values` и т. д.), поведение не менялось.
+
+**Зачем.** Ими же считает KPI бара новая карточка «KPI» дашборда (`core/dashboard_kpi.py`,
+[dashboard.md](dashboard.md), «Карточка «KPI»»). Формула и пределы должны быть одни с «Расчётом ЗП»,
+а модуль ядра не должен импортировать маршруты.
+
+**Что сломается при ошибке.** Разъедутся процент KPI сотрудника на странице сотрудника, в «Расчёте
+ЗП» и KPI бара на дашборде. Тесты: `tests/test_employee_page.py`, `tests/test_kpi_calculator.py`,
+`tests/test_dashboard_kpi.py`.
+
 ### 2026-12-12 — Пятый бар «Марата» в целях KPI
 
 **Что.** Колонка «Марата» в редакторе целей («Расчёт ЗП») и на «Целях месяца» — из таблицы баров,
@@ -1751,7 +1770,8 @@ total_premium        = Σ intermediate × (total_shifts / norm_shifts)
 **Файлы.** `core/kpi_calculator.py` (`AVAILABLE_METRICS`, `discount_of`, `discount_metrics`,
 `normalize_discount_name`, `discount` в строке KPI), `core/olap_reports.py`
 (`get_discount_checks_by_waiter`), `routes/employee.py` (`_build_kpi_metrics`,
-`_discount_metric_values`, `_configured_discounts`, `kpi_calculate`), `core/me_snapshot.py`
+`_discount_metric_values` — с 2026-12-14 `core/kpi_calculator.py::discount_metric_values`, `_configured_discounts`,
+`kpi_calculate`), `core/me_snapshot.py`
 (`_kpi_for`, `kpi_meta.discounts_not_found`), `static/js/shared/kpi_breakdown.js` (`discountHtml`),
 `static/js/me/snapshot.js`, `templates/bonus.html`, `templates/goals.html`,
 `core/mcp/tools/staff.py` (описание `staff_kpi_calculate`), тесты.

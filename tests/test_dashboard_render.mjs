@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { METRICS, METRIC_GROUPS, HEADLINE_METRIC_IDS } from '../static/js/dashboard/core/config.js';
-import { getStatus, scorePercent, hasOptionalData } from '../static/js/dashboard/core/utils.js';
+import { getStatus, scorePercent, hasOptionalData, formatPercent, formatValue } from '../static/js/dashboard/core/utils.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -38,11 +38,11 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 console.log('\n--- группировка метрик ---');
 
-test('все 20 карточек на месте', () => {
+test('все 21 карточка на месте', () => {
     // 16 базовых + «Доля чеков с картой» (с 2026-09-05 четыре карточки лояльности
     // свёрнуты в одну; их числа остались в API, сравнении и экспорте) + три карточки
-    // крепкого алкоголя (2026-11-03).
-    assert.equal(METRICS.length, 20);
+    // крепкого алкоголя (2026-11-03) + «KPI» (2026-12-14).
+    assert.equal(METRICS.length, 21);
 });
 
 test('у каждой метрики есть существующая группа', () => {
@@ -60,13 +60,13 @@ test('в каждой группе есть метрики', () => {
     }
 });
 
-test('четыре группы по 4 метрики заполняют ряд целиком, «Лояльность» — одна; с крепким алкоголем — 5/4/5/5/1', () => {
-    assert.equal(METRIC_GROUPS.length, 5);
+test('четыре группы по 4 метрики заполняют ряд целиком, «Лояльность» и «KPI» — по одной; с крепким алкоголем — 5/4/5/5/1/1', () => {
+    assert.equal(METRIC_GROUPS.length, 6);
     const count = (list) => METRIC_GROUPS.map(g => list.filter(m => m.group === g.id).length);
     // Бар без крепкого алкоголя: необязательных карточек нет на экране.
-    assert.deepEqual(count(METRICS.filter(m => !m.optional)), [4, 4, 4, 4, 1]);
+    assert.deepEqual(count(METRICS.filter(m => !m.optional)), [4, 4, 4, 4, 1, 1]);
     // Лиговский и «Все бары»: крепкий — пятый в рядах выручки, структуры и наценки (2026-12-13).
-    assert.deepEqual(count(METRICS), [5, 4, 5, 5, 1]);
+    assert.deepEqual(count(METRICS), [5, 4, 5, 5, 1, 1]);
 });
 
 test('колонок на странице — по самой длинной группе: 4 без крепкого, 5 с ним (cards.css знает обе)', () => {
@@ -110,13 +110,20 @@ test('id метрик уникальны', () => {
     assert.equal(new Set(ids).size, ids.length);
 });
 
-test('planKey и actualKey каждой метрики совпадают с id', () => {
+test('planKey и actualKey каждой метрики совпадают с id; у «KPI» их нет', () => {
     // План и факт приходят с API под тем же ключом, что id метрики
-    // (frontend_mapping в routes/dashboard.py).
+    // (frontend_mapping в routes/dashboard.py). Исключение — карточка со своим
+    // запросом (separate: «KPI», /api/dashboard-kpi): в ответах плана и факта её нет.
     for (const m of METRICS) {
+        if (m.separate) {
+            assert.equal(m.planKey, null, `${m.id}: у отдельной карточки нет planKey`);
+            assert.equal(m.actualKey, null, `${m.id}: у отдельной карточки нет actualKey`);
+            continue;
+        }
         assert.equal(m.planKey, m.id, `${m.id}: planKey`);
         assert.equal(m.actualKey, m.id, `${m.id}: actualKey`);
     }
+    assert.deepEqual(METRICS.filter(m => m.separate).map(m => m.id), ['kpi'], 'отдельная карточка — только «KPI»');
 });
 
 console.log('\n--- лояльность (2026-09-04) ---');
@@ -126,10 +133,10 @@ const LOYALTY_IDS = ['cardChecksShare'];
 /** Бывшие карточки лояльности — теперь вкладки внутри «Доли чеков с картой». */
 const FOLDED_LOYALTY_IDS = ['cardChecks', 'nocardChecks', 'cardRevenue'];
 
-test('группа «Лояльность» — последняя, в ней одна карточка «Доля чеков с картой»', () => {
+test('группа «Лояльность» — перед «KPI», в ней одна карточка «Доля чеков с картой»', () => {
     // С 2026-11-03 по 2026-12-13 за ней стояла отдельная группа «Крепкий алкоголь»; теперь
-    // его карточки — в рядах выручки, структуры и наценки.
-    const loyalty = METRIC_GROUPS[METRIC_GROUPS.length - 1];
+    // его карточки — в рядах выручки, структуры и наценки. С 2026-12-14 последняя — «KPI».
+    const loyalty = METRIC_GROUPS[METRIC_GROUPS.length - 2];
     assert.equal(loyalty.id, 'loyalty');
     assert.equal(loyalty.name, 'Лояльность');
     assert.ok(!loyalty.optional, 'лояльность показывается всегда');
@@ -168,11 +175,11 @@ test('analytics.js показывает hint как title названия ме�
     assert.ok(/metric\.hint/.test(js), 'analytics.js не читает metric.hint');
     assert.ok(js.includes('title="${metric.hint'), 'hint не попадает в атрибут title');
     const count = (needle) => js.split(needle).length - 1;
-    // Десктоп: обе ветки createMetricCard (с планом и без).
-    assert.equal(count('class="metric-name"${hintAttr(metric)}'), 2, '.metric-name без подсказки');
-    // Мобильный: hero и compact в «Главном», строка внутри раскрытой группы.
+    // Десктоп: обе ветки createMetricCard (с планом и без) и карточка «KPI» (createKpiCard).
+    assert.equal(count('class="metric-name"${hintAttr(metric)}'), 3, '.metric-name без подсказки');
+    // Мобильный: hero и compact в «Главном», строка внутри раскрытой группы и строка «KPI».
     assert.equal(count('class="m-card-label"${hintAttr(metric)}'), 2, '.m-card-label без подсказки');
-    assert.equal(count('class="m-row-name"${hintAttr(metric)}'), 1, '.m-row-name без подсказки');
+    assert.equal(count('class="m-row-name"${hintAttr(metric)}'), 2, '.m-row-name без подсказки');
 });
 
 test('comparison.js сравнивает метрики лояльности под ключами API', () => {
@@ -205,8 +212,8 @@ test('крепкий алкоголь — пятые карточки рядов
     // Необязательные — ровно эти три, одним направлением: видны все вместе или ни одной.
     assert.deepEqual(METRICS.filter(m => m.optional).map(m => [m.id, m.optional]),
         STRONG_IDS.map(id => [id, 'strong']));
-    // Дописаны в конец массива: места прежних 17 карточек не сдвинулись.
-    assert.deepEqual(METRICS.slice(-3).map(m => m.id), STRONG_IDS);
+    // Дописаны за прежними 17 карточками (их места не сдвинулись); за ними — «KPI» (2026-12-14).
+    assert.deepEqual(METRICS.slice(17, 20).map(m => m.id), STRONG_IDS);
     const formats = Object.fromEntries(METRICS.filter(m => m.optional === 'strong').map(m => [m.id, m.format]));
     assert.deepEqual(formats, { revenueStrong: 'money', strongShare: 'percent', markupStrong: 'percent' });
     for (const id of STRONG_IDS) {
@@ -235,7 +242,7 @@ test('hasOptionalData: карточки направления видны при
 test('analytics.js: скрытие карточек направления через visibleStats до отрисовки и средних', () => {
     const js = read('static/js/dashboard/modules/analytics.js');
     assert.ok(js.includes('hasOptionalData'), 'analytics.js не использует hasOptionalData');
-    assert.ok(js.includes('const stats = this.visibleStats(this.buildStats(plan, actual));'),
+    assert.ok(js.includes('const stats = this.visibleStats(this.buildStats(plan, actual, this.kpiData));'),
         'displayComparison рисует группы без фильтра видимости');
     assert.ok(/visibleStats\(stats\) \{/.test(js), 'нет метода visibleStats');
 });
@@ -345,8 +352,8 @@ test('разбивка рисует «Остальные», «Итого» и ч
 
 test('мобильные карточки и строки раскрываются тем же обработчиком, что десктопные', () => {
     const js = read('static/js/dashboard/modules/analytics.js');
-    // Десктопная карточка + m-hero + m-compact + m-row.
-    assert.equal(js.split('this.attachCardBehaviour(').length - 1, 4, 'не все элементы получают обработчик клика');
+    // Десктопная карточка + m-hero + m-compact + m-row; у «KPI» — своя карточка и своя строка.
+    assert.equal(js.split('this.attachCardBehaviour(').length - 1, 6, 'не все элементы получают обработчик клика');
     for (const label of ['m-card-label', 'm-row-name']) {
         assert.ok(js.includes(`${label}"${'$'}{hintAttr(metric)}>${'$'}{metric.name.toUpperCase()}${'$'}{mobileCaret(metric)}`),
             `${label}: нет каретки раскрытия`);
@@ -425,7 +432,7 @@ test('классы деталей карточки описаны в CSS', () =>
     assert.ok(CSS.includes('.breakdown-tab.active'), 'нет стиля активной вкладки');
 });
 
-test('раскрываются все 20 карточек; «Сотрудники» — у всех, кроме кранов', () => {
+test('раскрываются все 21 карточка; «Сотрудники» — у всех, кроме кранов и «KPI»', () => {
     const js = read('static/js/dashboard/modules/analytics.js');
     const list = (name) => js.match(new RegExp(`const ${name} = \\[([^\\]]+)\\]`))[1]
         .match(/'([^']+)'/g).map(s => s.slice(1, -1));
@@ -433,6 +440,9 @@ test('раскрываются все 20 карточек; «Сотрудник�
     assert.deepEqual([...expandable].sort(), METRICS.map(m => m.id).sort());
     const employee = list('EMPLOYEE_METRICS');
     assert.ok(!employee.includes('tapActivity'), 'у кранов нет сотрудников');
+    // У «KPI» сотрудники — серверная вкладка kpi_employees (личный KPI, как в «Расчёте ЗП»),
+    // а не строки /api/employee-metrics-breakdown.
+    assert.ok(!employee.includes('kpi'), 'KPI сотрудников — серверная вкладка, не разбивка по чекам');
     for (const id of employee) assert.ok(expandable.includes(id), `${id} не раскрывается`);
     for (const id of LOYALTY_IDS) assert.ok(employee.includes(id), `${id}: нет вкладки «Сотрудники»`);
     const additive = list('ADDITIVE_METRICS');
@@ -452,8 +462,12 @@ test('клик по вкладке не схлопывает карточку, �
     assert.ok(js.slice(idx - 200, idx).includes('e.stopPropagation()'), 'клик по вкладке всплывает на карточку');
     assert.ok(js.includes("breakdown.addEventListener('click', (e) => e.stopPropagation())"), 'клики внутри раскрытия всплывают');
     assert.ok(!js.includes('window.location.href'), 'карточка кранов всё ещё уводит на /taps');
-    assert.ok(js.includes("DEFAULT_TAB = { draftShare: 'draft_liters', tapActivity: 'taps', loyaltyWriteoffs: 'discount_types' }"),
-        'у розлива первой должна быть вкладка «Литры», у «Скидок» — «Виды скидок»');
+    const tabs = js.match(/const DEFAULT_TAB = \{([^}]+)\}/);
+    assert.ok(tabs, 'нет DEFAULT_TAB');
+    const defaults = Object.fromEntries([...tabs[1].matchAll(/(\w+): '([^']+)'/g)].map(m => [m[1], m[2]]));
+    assert.deepEqual(defaults, {
+        draftShare: 'draft_liters', tapActivity: 'taps', loyaltyWriteoffs: 'discount_types', kpi: 'kpi_metrics'
+    }, 'у розлива первой должна быть вкладка «Литры», у «Скидок» — «Виды скидок», у «KPI» — «Показатели»');
 });
 
 test('детали принимаются только для текущего бара, периода и раскрытой карточки', () => {
@@ -719,6 +733,157 @@ test('в разметке дашборда нет эмодзи', () => {
         const hit = read(f).match(emoji);
         assert.equal(hit, null, `${f}: найдено ${hit && hit[0]}`);
     }
+});
+
+console.log('\n--- карточка «KPI» (2026-12-14) ---');
+
+const ANALYTICS_JS = read('static/js/dashboard/modules/analytics.js');
+
+/**
+ * Исходник функции или метода analytics.js по началу сигнатуры: тест исполняет
+ * настоящий код модуля, а не копию. Конец — закрывающая скобка на отступе сигнатуры.
+ */
+function sourceOf(signature) {
+    const start = ANALYTICS_JS.indexOf(signature);
+    assert.ok(start >= 0, `в analytics.js нет «${signature}»`);
+    const indent = ANALYTICS_JS.slice(ANALYTICS_JS.lastIndexOf('\n', start) + 1, start);
+    const end = ANALYTICS_JS.indexOf(`\n${indent}}\n`, start);
+    assert.ok(end > start, `не найден конец «${signature}»`);
+    return ANALYTICS_JS.slice(start, end + indent.length + 2);
+}
+
+/** Функция (или метод класса) модуля как значение; зависимости передаются по имени. */
+function load(signature, deps = {}) {
+    const isFn = signature.startsWith('function ');
+    const name = signature.match(/^(?:function )?(\w+)\(/)[1];
+    const src = isFn ? sourceOf(signature) : `function ${sourceOf(signature)}`;
+    return new Function(...Object.keys(deps), `${src}\nreturn ${name};`)(...Object.values(deps));
+}
+
+const kpiStatus = load('function kpiStatus(percent) {');
+const pluralKpi = load('function pluralKpi(n) {');
+const escapeHtml = load('function escapeHtml(text) {');
+const buildKpiStat = load('buildKpiStat(metric, kpi) {', { kpiStatus });
+const renderMeter = load('renderMeter(meter) {', { escapeHtml });
+const renderSectionRow = load('renderSectionRow(row, rank, fmt, extraClass) {',
+    { formatPercent, formatValue, escapeHtml });
+const KPI_METRIC = METRICS.find(m => m.id === 'kpi');
+
+test('«KPI» — последняя группа из одной карточки: процент, своя загрузка, видна всегда', () => {
+    const last = METRIC_GROUPS[METRIC_GROUPS.length - 1];
+    assert.deepEqual([last.id, last.name], ['kpi', 'KPI']);
+    assert.deepEqual(METRICS.filter(m => m.group === 'kpi').map(m => m.id), ['kpi']);
+    assert.equal(METRICS[METRICS.length - 1].id, 'kpi', 'карточка дописана в конец массива');
+    assert.equal(KPI_METRIC.format, 'percent');
+    assert.equal(KPI_METRIC.separate, true, 'KPI приходит своим запросом, не из плана и факта');
+    assert.ok(!KPI_METRIC.optional, 'карточка KPI видна на любом баре');
+    assert.ok(!KPI_METRIC.budget, 'KPI — не бюджет');
+    assert.ok(!HEADLINE_METRIC_IDS.includes('kpi'), 'KPI не входит в «Главное»');
+    // Подсказка — та же формула, что вкладка «Показатели» и «Расчёт ЗП».
+    for (const part of ['(факт − минимум) / (цель − минимум) × 100', 'от 0 до 200', 'среднее', 'закрытой кассовой сменой']) {
+        assert.ok(KPI_METRIC.hint.includes(part), `подсказка без «${part}»`);
+    }
+});
+
+test('api.js и config.js знают /api/dashboard-kpi; бар «все» уходит пустой строкой', () => {
+    const cfg = read('static/js/dashboard/core/config.js');
+    const api = read('static/js/dashboard/core/api.js');
+    assert.ok(cfg.includes("DASHBOARD_KPI: '/api/dashboard-kpi'"), 'нет API.DASHBOARD_KPI');
+    assert.ok(api.includes('fetchAPI(API.DASHBOARD_KPI'), 'getDashboardKpi не через config');
+    assert.ok(api.includes("bar: venueKey || ''"), 'бар не передаётся в запрос KPI');
+});
+
+test('светофор KPI: 100% и выше — зелёный, выше нуля — жёлтый, 0% — красный, нет числа — серый', () => {
+    // Те же пороги, что core/dashboard_kpi.kpi_status (tests/test_dashboard_kpi.py).
+    const table = [[250, 'success'], [100, 'success'], [99.9, 'warning'], [50, 'warning'], [0.1, 'warning'],
+                   [0, 'danger'], [null, 'neutral'], [undefined, 'neutral']];
+    for (const [percent, status] of table) assert.equal(kpiStatus(percent), status, `${percent}%`);
+});
+
+test('подпись «N показателей» склоняется по числу', () => {
+    const table = [[1, 'показатель'], [2, 'показателя'], [4, 'показателя'], [5, 'показателей'],
+                   [11, 'показателей'], [12, 'показателей'], [21, 'показатель'], [22, 'показателя']];
+    for (const [n, word] of table) assert.equal(pluralKpi(n), word, String(n));
+});
+
+test('показатель карточки из ответа KPI: «план» 100%, процент — сам KPI', () => {
+    // Ответ ещё идёт — серая карточка «KPI считается»; запрос упал — «Нет данных iiko».
+    const pending = buildKpiStat(KPI_METRIC, undefined);
+    assert.deepEqual([pending.kpiState, pending.hasPlan, pending.status, pending.actualValue],
+        ['loading', false, 'neutral', null]);
+    assert.equal(buildKpiStat(KPI_METRIC, null).kpiState, 'error');
+    const ok = buildKpiStat(KPI_METRIC, { status: 'ok', percent: 87.5, kpi_count: 3 });
+    assert.deepEqual([ok.kpiState, ok.hasPlan, ok.planValue, ok.actualValue, ok.percent, ok.score, ok.status, ok.good],
+        ['ok', true, 100, 87.5, 87.5, 87.5, 'warning', false]);
+    assert.equal(buildKpiStat(KPI_METRIC, { status: 'ok', percent: 125 }).status, 'success');
+    assert.equal(buildKpiStat(KPI_METRIC, { status: 'ok', percent: 0 }).status, 'danger');
+    // Бар без целей: процента нет, причина — в подписи; не «0%» и не красный.
+    const none = buildKpiStat(KPI_METRIC, { status: 'no_targets', percent: null, message: 'Цели KPI не заданы' });
+    assert.deepEqual([none.kpiState, none.hasPlan, none.status, none.actualValue], ['no_targets', false, 'neutral', null]);
+});
+
+test('у каждого статуса ответа KPI есть подпись на карточке', () => {
+    const block = ANALYTICS_JS.match(/const KPI_STATE_TEXT = \{([^}]+)\}/);
+    assert.ok(block, 'нет KPI_STATE_TEXT');
+    const keys = [...block[1].matchAll(/(\w+): '/g)].map(m => m[1]);
+    const py = read('core/dashboard_kpi.py');
+    const serverStatuses = [...py.matchAll(/^STATUS_\w+ = '(\w+)'/gm)].map(m => m[1]).filter(s => s !== 'ok');
+    assert.ok(serverStatuses.length >= 3, 'не нашёл статусы в core/dashboard_kpi.py');
+    for (const status of [...serverStatuses, 'loading', 'error']) {
+        assert.ok(keys.includes(status), `нет подписи для статуса ${status}`);
+    }
+});
+
+test('KPI не входит в средний процент плана и в счётчики «в плане / отстают»', () => {
+    // Десктопная полоса итога (displayComparison) и мобильная сводка (renderMobileSummary).
+    assert.equal(ANALYTICS_JS.split('stats.filter(s => s.hasPlan && !s.metric.separate)').length - 1, 2,
+        'средний процент плана считает KPI');
+    // Мобильная группа «KPI» — свой светофор, а не порог плана 90%.
+    assert.ok(ANALYTICS_JS.includes('if (withPlan.length) status = own ? kpiStatus(avg) : getStatus(avg);'),
+        'заголовок группы KPI красится порогом плана');
+});
+
+test('KPI грузится после остальных карточек и принимается только для текущего бара и периода', () => {
+    const show = ANALYTICS_JS.indexOf('this.loadPreviousPeriod(seq, isStale);');
+    const kpi = ANALYTICS_JS.indexOf('this.loadKpi(seq, isStale);');
+    assert.ok(show > 0 && kpi > show, 'KPI должен запрашиваться после отрисовки карточек');
+    assert.ok(!ANALYTICS_JS.includes('await this.loadKpi('), 'отрисовка ждёт KPI');
+    assert.ok(ANALYTICS_JS.includes('if (isStale() || this.employeeDataKey() !== requestKey) return;'),
+        'устаревший ответ KPI рисуется в чужой период');
+    // Сброс при смене бара/периода: конструктор + resetEmployeeData.
+    assert.equal(ANALYTICS_JS.split('this.kpiData = undefined;').length - 1, 2, 'KPI прошлого периода остаётся');
+    // Карточка перерисовывается на месте: раскрытие (вкладки) не теряется.
+    assert.ok(ANALYTICS_JS.includes('if (card) this.fillKpiCard(card, stat);'), 'карточка KPI не дорисовывается');
+    assert.ok(ANALYTICS_JS.includes('if (row) this.fillKpiMobileRow(row, stat);'), 'строка KPI на телефоне не дорисовывается');
+});
+
+test('строка вкладки KPI: шкала 0–200% с меткой цели и цветом светофора; нет значения — прочерк', () => {
+    const ctx = { renderMeter };
+    const html = renderSectionRow.call(ctx, {
+        name: 'Доля розлива', value: 75, sub: 'факт 64% · цель 65% · мин 61%',
+        meter: { value: 75, max: 200, mark: 100, status: 'warning' }
+    }, 1, 'percent', '');
+    assert.ok(html.includes('breakdown-meter-fill warning" style="width:37.5%"'), 'заливка не 75 из 200');
+    assert.ok(html.includes('breakdown-meter-mark" style="left:50%"'), 'метка цели не на 100%');
+    assert.ok(html.includes('breakdown-value is-warning">75.0%'), 'значение не окрашено светофором');
+    assert.ok(html.includes('факт 64% · цель 65% · мин 61%'), 'нет подписи факт / цель / минимум');
+    // Шкала не вылезает за край: выше потолка — полная, ниже нуля — пустая.
+    assert.ok(renderMeter({ value: 260, max: 200, mark: 100, status: 'success' }).includes('width:100%'));
+    assert.ok(renderMeter({ value: -5, max: 200, mark: 100, status: 'danger' }).includes('width:0%'));
+    // Бар без целей: прочерк, а не «0%» (formatPercent(null) дал бы «0%»).
+    const empty = renderSectionRow.call(ctx, { name: 'Марата', value: null, sub: 'цели не заданы' }, 2, 'percent', '');
+    assert.ok(empty.includes('<span class="breakdown-value is-empty">—</span>'), 'пустое значение не серый прочерк');
+    assert.ok(!empty.includes('0%'), 'пустое значение показано как 0%');
+    assert.ok(!empty.includes('breakdown-meter'), 'шкала у строки без значения');
+});
+
+test('классы карточки и вкладок KPI описаны в CSS', () => {
+    const classes = ['mc-kpi-pending', 'mc-kpi-count', 'breakdown-meter', 'breakdown-meter-fill',
+                     'breakdown-meter-mark', 'breakdown-meter-fill.success', 'breakdown-meter-fill.warning',
+                     'breakdown-meter-fill.danger', 'breakdown-value.is-success', 'breakdown-value.is-warning',
+                     'breakdown-value.is-danger', 'breakdown-value.is-empty', 'metric-card-kpi .mc-noplan'];
+    const missing = classes.filter(cls => !CSS.includes(`.${cls}`));
+    assert.deepEqual(missing, [], `нет правил для: ${missing.join(', ')}`);
 });
 
 console.log(`\n${passed} passed, ${failed} failed\n`);

@@ -198,7 +198,8 @@ class CardDetails(unittest.TestCase):
         return {s["id"]: s for s in build_card_details(metric, data or self.DATA, "ligovskiy", *PERIOD)}
 
     def test_registry(self):
-        self.assertEqual(["revenueStrong", "strongShare", "markupStrong"], METRIC_IDS[-3:])
+        # За ними с 2026-12-14 — карточка «KPI» (последняя в config.js).
+        self.assertEqual(["revenueStrong", "strongShare", "markupStrong"], METRIC_IDS[-4:-1])
         self.assertEqual(["top_revenue", "days"], [s["id"] for s in self.build("revenueStrong").values()])
         self.assertEqual(["top_units"], list(self.build("strongShare")))
         self.assertEqual(["top_margin", "low_markup"], list(self.build("markupStrong")))

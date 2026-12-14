@@ -5,10 +5,17 @@ import os
 from datetime import datetime, timedelta
 from core.olap_reports import OlapReports
 from core.dashboard_analysis import DashboardMetrics
+from concurrent.futures import ThreadPoolExecutor
 from core.dashboard_details import (
     build_card_details, section_draft_liters, section_taps, section_discount_types,
-    METRIC_IDS, LAZY_SECTIONS, LAZY_ONLY_METRICS
+    METRIC_IDS, LAZY_SECTIONS, LAZY_ONLY_METRICS, KPI_SECTIONS
 )
+from core.dashboard_kpi import (
+    build_dashboard_kpi, too_long_payload, extras_needed, EXTRA_METHODS,
+    section_kpi_metrics, section_kpi_bars, section_kpi_employees,
+)
+from core.kpi_calculator import KpiCalculator, clear_kpi_cache, month_segments, KPI_MAX_MONTHS
+from core.employee_plans import get_employee_plan_by_shifts
 from core.draft_loader import load_draft_kegs
 from core.draft_kegs import DraftKegAnalysis, strip_service_fields
 from core.daily_plans_generator import DailyPlansGenerator
@@ -123,6 +130,153 @@ def load_dashboard_discount_types(venue_key, date_from, date_to):
             return data if data.get('data') else {'data': []}
         finally:
             olap.disconnect()
+
+    return cached_olap(cache_key, _fetch)
+
+
+# ============================================================================
+# KPI бара — карточка «KPI» (2026-12-14, core/dashboard_kpi.py)
+# ============================================================================
+
+def _kpi_targets_stamp():
+    """Версия файла целей KPI для ключа кэша: правка целей на «Целях» сразу меняет ключ,
+    и карточка не показывает старые цели до 10 минут. Данные iiko при этом берутся из
+    своих кэшей (продажи, смены, счётчики) - повторного похода в iiko нет."""
+    try:
+        return int(os.path.getmtime(KpiCalculator().reader.filepath))
+    except OSError:
+        return 0
+
+
+def load_kpi_shifts(date_from, date_to):
+    """Закрытые кассовые смены сети и сотрудники iiko за период (кэш 10 мин).
+
+    Те же данные, что у «Расчёта ЗП» и страницы сотрудника
+    (routes/employee._iiko_staff_and_shifts). Пустой ответ за период, который начался
+    до сегодняшнего дня, - сбой iiko (в прошлом смены есть всегда): он не кэшируется,
+    карточка покажет ошибку, а не «нет смен» на 10 минут.
+
+    Returns:
+        {'employees': [...], 'metrics_by_id': {id: метрики смен}}; None - сбой iiko.
+    """
+    def _fetch():
+        from routes.employee import _iiko_staff_and_shifts  # routes.employee импортирует этот модуль
+        employees, metrics_by_id, ok = _iiko_staff_and_shifts(date_from, date_to)
+        if not ok:
+            return None
+        if not metrics_by_id and date_from < msk_time.today().isoformat():
+            print(f"   [KPI] Kassovye smeny pustye za {date_from} - {date_to}: schitaem sboem iiko")
+            return None
+        return {'employees': employees, 'metrics_by_id': metrics_by_id}
+
+    return cached_olap(f"kpi_shifts_{date_from}_{date_to}", _fetch)
+
+
+def load_kpi_extras(venue_key, seg_from, seg_to, kinds):
+    """Счётчики KPI бара «склад × день» за месяц периода: новые карты, чеки со скидками,
+    отмены (core/dashboard_kpi.EXTRA_METHODS). Только те, что нужны KPI месяца.
+
+    Returns:
+        {вид: строки счётчика}; None - сбой iiko (не кэшируется).
+    """
+    venue_key = venue_key or 'all'
+    bar_name = venues_manager.get_iiko_name(venue_key) if venue_key != 'all' else None
+    olap_to = (datetime.strptime(seg_to, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
+    kinds = sorted(kinds)
+    cache_key = f"kpi_extras_{venue_key}_{seg_from}_{olap_to}_{'-'.join(kinds)}"
+
+    def _fetch():
+        olap = OlapReports()
+        if not olap.connect():
+            print("   [ERROR] Не удалось подключиться к iiko API")
+            return None
+        try:
+            with ThreadPoolExecutor(max_workers=len(kinds)) as pool:
+                futures = {kind: pool.submit(getattr(olap, EXTRA_METHODS[kind]), seg_from, olap_to, bar_name)
+                           for kind in kinds}
+                out = {kind: future.result() for kind, future in futures.items()}
+        finally:
+            olap.disconnect()
+        if any(rows is None for rows in out.values()):
+            return None
+        return out
+
+    return cached_olap(cache_key, _fetch)
+
+
+def load_dashboard_kpi(venue_key, date_from, date_to):
+    """KPI бара (или всей сети) за период для карточки «KPI» и вкладок «Показатели»/«Бары».
+
+    Продажи - из того же кэша, что карточки (load_dashboard_sales), смены - load_kpi_shifts,
+    счётчики - load_kpi_extras; расчёт - core/dashboard_kpi.build_dashboard_kpi на целях
+    из файла (KpiCalculator, как «Расчёт ЗП»). Результат в общем кэше 10 минут; ключ
+    включает версию файла целей. Период длиннее KPI_MAX_MONTHS - ответ без похода в iiko.
+
+    Returns:
+        payload build_dashboard_kpi; None - сбой iiko (не кэшируется).
+    """
+    venue_key = venue_key or 'all'
+    segments = month_segments(date_from, date_to)
+    if len(segments) > KPI_MAX_MONTHS:
+        return too_long_payload(venue_key, date_from, date_to, len(segments))
+    cache_key = f"kpi_{venue_key}_{date_from}_{date_to}_{_kpi_targets_stamp()}"
+
+    def _fetch():
+        clear_kpi_cache()  # цели - свежие из файла, как у «Расчёта ЗП»
+        kpi_calc = KpiCalculator()
+        sales = load_dashboard_sales(venue_key, date_from, date_to)
+        if sales is None:
+            return None
+        shifts = load_kpi_shifts(date_from, date_to)
+        if shifts is None:
+            return None
+        extras = {}
+        for seg_from, seg_to, month in segments:
+            if not kpi_calc.reader.get_targets_for_month(month):
+                continue
+            kinds = extras_needed(kpi_calc.reader.get_kpi_config_for_month(month))
+            if kinds:
+                data = load_kpi_extras(venue_key, seg_from, seg_to, kinds)
+                if data is None:
+                    return None
+                extras[month] = data
+        shift_list = [shift for metrics in shifts['metrics_by_id'].values()
+                      for shift in (metrics.get('shifts') or [])]
+        print(f"   [KPI] {venue_key}, {date_from} - {date_to}: smen seti {len(shift_list)}")
+        return build_dashboard_kpi(venue_key, date_from, date_to, sales.get('data') or [], shift_list,
+                                   extras, kpi_calc, plan_fn=get_employee_plan_by_shifts,
+                                   segments=segments)
+
+    return cached_olap(cache_key, _fetch)
+
+
+def load_kpi_staff(date_from, date_to):
+    """Личный KPI всех, у кого за период есть закрытые смены, - вкладка «Сотрудники».
+
+    По всей сети и помесячно, ровно как «Расчёт ЗП» и страница сотрудника
+    (routes/employee._kpi_by_employee); бар выбирается при показе
+    (section_kpi_employees), поэтому кэш один на даты (10 минут, ключ с версией целей).
+
+    Returns:
+        {'status': 'ok', 'by_id', 'warnings', 'employees', 'metrics_by_id'}, payload
+        «период длинный» или None - сбой iiko (не кэшируется).
+    """
+    segments = month_segments(date_from, date_to)
+    if len(segments) > KPI_MAX_MONTHS:
+        return too_long_payload('all', date_from, date_to, len(segments))
+    cache_key = f"kpi_staff_{date_from}_{date_to}_{_kpi_targets_stamp()}"
+
+    def _fetch():
+        from routes.employee import _kpi_by_employee  # routes.employee импортирует этот модуль
+        shifts = load_kpi_shifts(date_from, date_to)
+        if shifts is None:
+            return None
+        staff = (shifts['employees'], shifts['metrics_by_id'], True)
+        by_id, _meta, warnings = _kpi_by_employee(date_from, date_to, staff, list(shifts['metrics_by_id']))
+        if any(month.get('status') == 'error' for info in by_id.values() for month in info.get('months') or []):
+            return None
+        return {'status': 'ok', 'by_id': by_id, 'warnings': warnings,
+                'employees': shifts['employees'], 'metrics_by_id': shifts['metrics_by_id']}
 
     return cached_olap(cache_key, _fetch)
 
@@ -298,7 +452,9 @@ def dashboard_card_details():
     страница /draft (core/draft_loader.py, общий ключ кэша draft_kegs_*);
     с section='taps' - краны с простоем из data/taps_data.json;
     с section='discount_types' - скидки по видам (отдельный запрос iiko,
-    load_dashboard_discount_types), под таблицей - сумма карточки, если разошлась.
+    load_dashboard_discount_types), под таблицей - сумма карточки, если разошлась;
+    с section='kpi_metrics' / 'kpi_bars' / 'kpi_employees' - вкладки карточки «KPI»
+    (load_dashboard_kpi и load_kpi_staff, core/dashboard_kpi.py; 502 при сбое iiko).
 
     Коды: 400 без дат / при неизвестной метрике или секции; 500 при сбое iiko
     (как у соседей, не кэшируется); 502 если не удалось загрузить данные /draft.
@@ -344,6 +500,20 @@ def dashboard_card_details():
                 card_total = (DashboardMetrics()._sum_discounts(sales.get('data') or [])
                               if sales is not None else None)
                 section = section_discount_types(types, card_total)
+            elif section_id in KPI_SECTIONS:
+                # Карточка «KPI»: вкладки из того же расчёта, что число на карточке
+                # (load_dashboard_kpi, кэш 10 мин), «Сотрудники» - личный KPI людей.
+                if section_id == 'kpi_employees':
+                    staff = load_kpi_staff(date_from, date_to)
+                    if staff is None:
+                        return jsonify({'error': 'Не удалось получить KPI сотрудников из iiko'}), 502
+                    section = section_kpi_employees(venue_key, staff)
+                else:
+                    payload = load_dashboard_kpi(venue_key, date_from, date_to)
+                    if payload is None:
+                        return jsonify({'error': 'Не удалось получить данные iiko для KPI'}), 502
+                    section = (section_kpi_metrics(payload) if section_id == 'kpi_metrics'
+                               else section_kpi_bars(payload))
             else:
                 bar_id = VENUE_TO_BAR_MAPPING.get(venue_key)
                 detail = taps_manager.tap_activity_by_tap(bar_id, date_from, date_to)
@@ -373,6 +543,49 @@ def dashboard_card_details():
         import traceback
         traceback.print_exc()
         return jsonify({'error': f"{type(e).__name__}: {str(e)}"}), 500
+
+
+@dashboard_bp.route('/api/dashboard-kpi', methods=['POST'])
+def dashboard_kpi():
+    """
+    Карточка «KPI» дашборда: как бар (или вся сеть) выполняет KPI-цели месяца за период
+    (2026-12-14, core/dashboard_kpi.py).
+
+    Тело: {bar, date_from, date_to} - как у /api/dashboard-analytics; даты включительно,
+    bar '' и None = 'all'. Страница зовёт его после карточек: остальные карточки KPI не ждут.
+
+    Ответ: {venue, period, status, message, percent, shifts, kpi_count, months, bars,
+    warnings}. status: ok | no_targets (цели на месяц не заданы) | no_shifts (нет
+    закрытых кассовых смен) | too_long (период длиннее KPI_MAX_MONTHS месяцев).
+    percent - % выполнения (0…200, 100 = все KPI на цели) = «Итого» вкладок.
+
+    Коды: 400 - нет дат, кривая дата, начало позже конца, неизвестный бар;
+    502 - iiko не ответил (не кэшируется).
+    """
+    data = request.get_json(silent=True) or {}
+    venue_key = data.get('bar') or 'all'
+    date_from = data.get('date_from')
+    date_to = data.get('date_to')
+    if not date_from or not date_to:
+        return jsonify({'error': 'Требуются параметры: date_from, date_to'}), 400
+    start, end = _parse_iso_date(date_from), _parse_iso_date(date_to)
+    if start is None or end is None:
+        return jsonify({'error': 'Даты - в формате YYYY-MM-DD'}), 400
+    if start > end:
+        return jsonify({'error': 'date_from позже date_to'}), 400
+    if venue_key != 'all' and venue_key not in PHYSICAL_VENUES:
+        return jsonify({'error': f'Неизвестный бар: {venue_key}'}), 400
+    try:
+        print(f"\n[KPI] Kartochka KPI: {venue_key}, {date_from} - {date_to}")
+        payload = load_dashboard_kpi(venue_key, date_from, date_to)
+    except Exception as e:
+        print(f"[ERROR] Oshibka v /api/dashboard-kpi: {e}")
+        import traceback
+        traceback.print_exc()
+        return jsonify({'error': f"{type(e).__name__}: {str(e)}"}), 500
+    if payload is None:
+        return jsonify({'error': 'Не удалось получить данные iiko для KPI. Попробуйте позже'}), 502
+    return jsonify(payload)
 
 
 # ============================================================================

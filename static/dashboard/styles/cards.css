@@ -1389,6 +1389,68 @@
 }
 
 /* ============================================
+   КАРТОЧКА «KPI» (2026-12-14)
+   Число приезжает своим запросом после остальных карточек: до ответа — серый
+   прочерк. Подвал — «N показателей» слева и «цель 100%» справа, как у плана.
+   ============================================ */
+
+.mc-kpi-pending {
+    color: var(--text-tertiary);
+}
+
+.mc-kpi-count {
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+/* Почему процента нет («Цели не заданы», «Период длиннее 3 мес.») - главное, что говорит
+   карточка, поэтому подпись переносится, а не режется многоточием, как «План не задан»
+   у обычных карточек: на узком десктопе (4 колонки по ~170px) она не влезает в строку. */
+.metric-card-kpi .mc-noplan {
+    overflow: visible;
+    white-space: normal;
+    text-align: left;
+}
+
+/* Шкала строки вкладок KPI: 0…200%, метка — цель (100%). Цвет — светофор KPI:
+   зелёный на цели и выше, жёлтый между минимумом и целью, красный на минимуме. */
+.breakdown-meter {
+    position: relative;
+    display: block;
+    max-width: 260px;
+    height: 4px;
+    margin-top: 5px;
+    border-radius: 999px;
+    background: var(--border-light);
+}
+
+.breakdown-meter-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+}
+
+.breakdown-meter-fill.success { background: var(--success); }
+.breakdown-meter-fill.warning { background: var(--warning); }
+.breakdown-meter-fill.danger  { background: var(--danger); }
+
+.breakdown-meter-mark {
+    position: absolute;
+    top: -2px;
+    bottom: -2px;
+    width: 2px;
+    margin-left: -1px;
+    border-radius: 1px;
+    background: var(--text-secondary);
+}
+
+.breakdown-value.is-success { color: var(--success); }
+.breakdown-value.is-warning { color: var(--warning); }
+.breakdown-value.is-danger  { color: var(--danger); }
+.breakdown-value.is-empty   { color: var(--text-tertiary); }
+
+/* ============================================
    DARK THEME OVERRIDES
    ============================================ */
 

@@ -10,6 +10,9 @@ Self-runnable: `py -3 tests/test_dashboard_grid_browser.py` (совместим�
   cards.css: файл подключён позже), и группа из 4 карточек ложилась 2 + 2 или 3 + 1.
 - Бар с крепким алкоголем (Лиговский, «Все бары»): 5 колонок, крепкий — пятая карточка рядов
   «Выручка», «Структура», «Наценка» (тоже 2026-12-13; до того — отдельный ряд из трёх внизу).
+- Карточка «KPI» (2026-12-14) — последняя группа из одной карточки, в той же сетке; её тело
+  приходит своим запросом и проверяется в двух видах: посчитанный процент и самая длинная
+  подпись состояния.
 - «Выручка»: ряд бара — ровно 5 карточек под общей шапкой «Выручка · План · Ожидаемая · Средняя ·
   Выполнение». У карточек нет своих подписей, а раньше при 769–1400px ряд ложился 3 + 2 и
   2 + 2 + 1 — числа вставали под чужие заголовки.
@@ -46,12 +49,15 @@ ORIGIN = 'http://dashboard.test'
 # 5 колонках (с ~1370px), ноутбук и широкий монитор.
 WIDTHS = (769, 821, 822, 850, 900, 1024, 1025, 1100, 1101, 1280, 1370, 1920)
 # Карточек в группах «Аналитики» в порядке METRIC_GROUPS (config.js) и колонок сетки:
-# бар без крепкого алкоголя — четыре группы по 4 и «Лояльность» из одной; с крепким (план или
-# продажи есть) — он пятый в рядах «Выручка», «Структура», «Наценка», колонок 5.
+# бар без крепкого алкоголя — четыре группы по 4, «Лояльность» и «KPI» по одной; с крепким (план
+# или продажи есть) — он пятый в рядах «Выручка», «Структура», «Наценка», колонок 5.
 SCENARIOS = {
-    'nostrong': ([4, 4, 4, 4, 1], 4),
-    'strong': ([5, 4, 5, 5, 1], 5),
+    'nostrong': ([4, 4, 4, 4, 1, 1], 4),
+    'strong': ([5, 4, 5, 5, 1, 1], 5),
 }
+# Что показывает карточка «KPI» в сценарии: без крепкого — самая длинная подпись состояния
+# (период длиннее трёх месяцев, процента нет), с крепким — процент и «12 показателей».
+KPI_VALUE = {'nostrong': '—', 'strong': '187.4%'}
 STRONG_IDS = ('revenueStrong', 'strongShare', 'markupStrong')
 
 
@@ -184,6 +190,11 @@ PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
   if (q.get('data') === 'nostrong') {
     METRICS.filter((m) => m.optional === 'strong').forEach((m) => { plan[m.planKey] = 0; actual[m.actualKey] = 0; });
   }
+  // Карточка «KPI»: ответ /api/dashboard-kpi подставлен до отрисовки (KPI_VALUE в тесте).
+  analytics.kpiData = q.get('data') === 'nostrong'
+    ? {status: 'too_long', percent: null, kpi_count: 0,
+       message: 'KPI считается помесячно: период из 4 месяцев не считаем, выберите не длиннее 3'}
+    : {status: 'ok', percent: 187.4, kpi_count: 12};
   analytics.displayComparison(plan, actual);
   revenueMetricsModule.init();
   const results = {'': {current: 19456300 * k, plan: 20100000 * k, expected: 20345600 * k, average: 648543 * k,
@@ -206,8 +217,9 @@ ANALYTICS_JS = """() => {
     const desk = document.querySelector('.mv-desktop');
     const mob = document.querySelector('.mv-mobile');
     const shown = (el) => getComputedStyle(el).display !== 'none';
+    const kpi = desk.querySelector('[data-metric-id="kpi"] .metric-value');
     const out = {desktop: shown(desk), mobile: shown(mob), cols: Number(desk.dataset.cols), groups: [], widths: [],
-                 column: {}, bad: []};
+                 column: {}, bad: [], kpi: kpi ? kpi.textContent.trim() : null};
     for (const g of desk.querySelectorAll('.metric-group')) {
         const grid = g.querySelector('.metrics-grid-row');
         const cards = [...grid.querySelectorAll(':scope > .metric-card')];
@@ -237,7 +249,7 @@ ANALYTICS_JS = """() => {
             }
             const planValue = c.querySelector('.mc-plan-value');
             if (planValue && planValue.getClientRects().length > 1) out.bad.push(id + ': число плана разорвано');
-            for (const sel of ['.mc-plan', '.mc-delta', '.metric-name']) {
+            for (const sel of ['.mc-plan', '.mc-delta', '.metric-name', '.mc-noplan', '.mc-kpi-count']) {
                 const e = c.querySelector(sel);
                 if (e && e.scrollWidth > e.clientWidth + 1) out.bad.push(id + ': обрезано ' + sel);
             }
@@ -331,6 +343,8 @@ def test_cards_keep_count_and_order_on_any_desktop_width():
                         # Крепкий алкоголь — пятая колонка своих рядов, а без него его карточек нет.
                         assert {i: a['column'].get(i) for i in STRONG_IDS} == (
                             {i: 5 for i in STRONG_IDS} if data == 'strong' else {i: None for i in STRONG_IDS}), (where, a['column'])
+                        # «KPI» — первая (и единственная) карточка последнего ряда, тело дорисовано.
+                        assert (a['column'].get('kpi'), a['kpi']) == (1, KPI_VALUE[data]), (where, a['kpi'])
                         assert max(a['widths']) - min(a['widths']) <= 0.5, (where, 'карточки разной ширины')
                         assert not a['bad'], (where, a['bad'])
 

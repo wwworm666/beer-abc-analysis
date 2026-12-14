@@ -70,6 +70,7 @@
 
 #### Аналитика
 - [dashboard_analysis.py](../core/dashboard_analysis.py) — метрики дашборда (выручка, доли, чеки, средний чек, наценка, прибыль, баллы, чеки с картой лояльности / без карты, крепкий алкоголь; активность кранов считается в routes/dashboard.py)
+- [dashboard_kpi.py](../core/dashboard_kpi.py) — карточка «KPI» дашборда: выполнение KPI-целей месяца баром и сетью (те же цели и формула, что в «Расчёте ЗП»)
 - [abc_analysis.py](../core/abc_analysis.py), [xyz_analysis.py](../core/xyz_analysis.py) — ABC (Парето 80/15/5) + XYZ (CV)
 - [category_analysis.py](../core/category_analysis.py) — анализ по категориям
 - [draft_analysis.py](../core/draft_analysis.py) — разливное: 2-этапная нормализация имён, корректный BeerSharePercent

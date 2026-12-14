@@ -2381,6 +2381,149 @@ class OlapReports:
         print(f"[OK] OLAP cheki so skidkami: {len(rows)} strok, sotrudnikov {len(by_waiter)}")
         return by_waiter
 
+    # ---------- Карточка «KPI» дашборда (2026-12-14): счётчики бара по дням ----------
+    #
+    # KPI бара считается по дням с закрытой кассовой сменой бара (core/dashboard_kpi.py),
+    # поэтому три счётчика ниже группируются по складу и учётному дню: вызывающая
+    # сторона оставляет только нужные дни и бары. Один запрос на месяц периода
+    # обслуживает и один бар (фильтр Store.Name), и всю сеть (без фильтра, строки
+    # делятся по складу). Сбой - None: KPI по нулям был бы неверным, а не пустым.
+
+    def _store_day_rows(self, label, group_fields, aggregate_fields, filters, bar_name=None):
+        """Запрос SALES со строками «склад × учётный день × ...»: список строк или None."""
+        if not self.token:
+            print("[ERROR] Snachala nuzhno podklyuchitsya (vizovite connect())")
+            return None
+        filters = dict(filters)
+        if bar_name:
+            filters["Store.Name"] = {"filterType": "IncludeValues", "values": [bar_name]}
+        request = {
+            "reportType": "SALES",
+            "buildSummary": "false",
+            "groupByRowFields": ["Store.Name", "OpenDate.Typed"] + list(group_fields),
+            "groupByColFields": [],
+            "aggregateFields": list(aggregate_fields),
+            "filters": filters,
+        }
+        url = f"{self.api.base_url}/v2/reports/olap"
+        try:
+            response = requests.post(url, params={"key": self.token}, json=request,
+                                     headers={"Content-Type": "application/json"},
+                                     timeout=60)
+            if response.status_code != 200:
+                print(f"[ERROR] OLAP {label}: HTTP {response.status_code}: {response.text[:300]}")
+                return None
+            rows = response.json().get('data', []) or []
+        except Exception as e:
+            print(f"[ERROR] OLAP {label}: {e}")
+            return None
+        print(f"[OK] OLAP {label}: {len(rows)} strok")
+        return rows
+
+    @staticmethod
+    def _sales_period_filters(date_from, date_to):
+        """Период по учётному дню и только неудалённые позиции и заказы (как у продаж дашборда)."""
+        return {
+            "OpenDate.Typed": {
+                "filterType": "DateRange",
+                "periodType": "CUSTOM",
+                "from": f"{date_from}",
+                "to": f"{date_to}"
+            },
+            "DeletedWithWriteoff": {"filterType": "IncludeValues", "values": ["NOT_DELETED"]},
+            "OrderDeleted": {"filterType": "IncludeValues", "values": ["NOT_DELETED"]},
+        }
+
+    def get_discount_checks_by_store_day(self, date_from, date_to, bar_name=None):
+        """Чеки со скидкой по складу, дню и названию скидки - KPI «сколько раз провели
+        скидку» для бара (с октября 2026 - «ЯндексКарты Лагер»).
+
+        Как get_discount_checks_by_waiter, но без сотрудника: UniqOrderId.OrdersCount
+        в строке «склад × день × скидка» - уникальные чеки, где скидка легла хотя бы
+        на одну позицию. Чек принадлежит одному складу и дню, поэтому сумма по дням
+        точная; у сотрудников чек, позиции которого пробили двое, был бы у обоих.
+
+        Returns:
+            [{'store', 'day', 'discount', 'checks'}] - позиции без скидки пропущены;
+            None - запрос не удался.
+        """
+        rows = self._store_day_rows(
+            'cheki so skidkami po skladam', ["ItemSaleEventDiscountType"],
+            ["UniqOrderId.OrdersCount"], self._sales_period_filters(date_from, date_to), bar_name)
+        if rows is None:
+            return None
+        out = []
+        for row in rows:
+            discount = str(row.get('ItemSaleEventDiscountType') or '').strip()
+            if not discount:
+                continue
+            try:
+                checks = int(float(row.get('UniqOrderId.OrdersCount', 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            out.append({'store': str(row.get('Store.Name') or '').strip(),
+                        'day': row.get('OpenDate.Typed'), 'discount': discount, 'checks': checks})
+        return out
+
+    def get_new_loyalty_phones_by_store_day(self, date_from, date_to, bar_name=None):
+        """Телефоны новых гостей по складу и дню - KPI «Новые карты лояльности» для бара.
+
+        Правило «новый» то же, что у get_new_loyalty_cards_by_waiter: дата создания
+        клиента (Delivery.CustomerCreatedDateTyped) внутри периода и заказ в периоде.
+        Возвращаются телефоны, а не числа: гость с заказами в два дня - одна карта,
+        вызывающая сторона считает уникальные телефоны за свои дни.
+
+        Returns:
+            [{'store', 'day', 'phone'}]; None - запрос не удался.
+        """
+        filters = self._sales_period_filters(date_from, date_to)
+        filters["Delivery.CustomerCreatedDateTyped"] = {
+            "filterType": "DateRange",
+            "periodType": "CUSTOM",
+            "from": f"{date_from}",
+            "to": f"{date_to}"
+        }
+        rows = self._store_day_rows(
+            'novye karty po skladam', ["Delivery.CustomerPhone"],
+            ["UniqOrderId.OrdersCount"], filters, bar_name)
+        if rows is None:
+            return None
+        return [{'store': str(row.get('Store.Name') or '').strip(), 'day': row.get('OpenDate.Typed'),
+                 'phone': str(row.get('Delivery.CustomerPhone') or '').strip()}
+                for row in rows if str(row.get('Delivery.CustomerPhone') or '').strip()]
+
+    def get_cancelled_by_store_day(self, date_from, date_to, bar_name=None):
+        """Отмены и возвраты по складу и дню - KPI «Отмены/возвраты» для бара.
+
+        Фильтр и агрегат - как у _build_cancelled_orders_request (позиции, удалённые
+        со списанием и без, агрегат OrderNum), только строки по складу и дню вместо
+        сотрудника: сумма по бару та же, что сумма по его сотрудникам.
+
+        Returns:
+            [{'store', 'day', 'count'}]; None - запрос не удался.
+        """
+        filters = {
+            "OpenDate.Typed": {
+                "filterType": "DateRange",
+                "periodType": "CUSTOM",
+                "from": f"{date_from}",
+                "to": f"{date_to}"
+            },
+            "DeletedWithWriteoff": {"filterType": "ExcludeValues", "values": ["NOT_DELETED"]},
+        }
+        rows = self._store_day_rows('otmeny po skladam', [], ["OrderNum"], filters, bar_name)
+        if rows is None:
+            return None
+        out = []
+        for row in rows:
+            try:
+                count = int(float(row.get('OrderNum', 0) or 0))
+            except (TypeError, ValueError):
+                continue
+            out.append({'store': str(row.get('Store.Name') or '').strip(),
+                        'day': row.get('OpenDate.Typed'), 'count': count})
+        return out
+
     def get_dish_names(self, date_from, date_to):
         """Список проданных за период блюд — каталог для выбора в KPI-целях.
 

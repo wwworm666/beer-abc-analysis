@@ -12,7 +12,9 @@
 карта гостя и деньги. Три секции считаются из других источников и грузятся лениво
 по клику на вкладку: «Литры» (проводки кегов, как на /draft), «Краны»
 (data/taps_data.json) и «Виды скидок» (отдельный запрос iiko по названию скидки
-строки - в едином запросе этого поля нет).
+строки - в едином запросе этого поля нет). У карточки «KPI» (2026-12-14) все вкладки
+ленивые (KPI_SECTIONS): «Показатели» и «Бары» - из расчёта core/dashboard_kpi.py
+(кассовые смены, цели месяца), «Сотрудники» - личный KPI, как в «Расчёте ЗП».
 
 Инвариант
 ---------
@@ -85,11 +87,15 @@ METRIC_IDS = [
     'revenue', 'checks', 'averageCheck', 'markupPercent', 'draftShare', 'revenueDraft',
     'markupDraft', 'packagedShare', 'revenuePackaged', 'markupPackaged', 'kitchenShare',
     'revenueKitchen', 'markupKitchen', 'profit', 'loyaltyWriteoffs', 'tapActivity',
-    'cardChecksShare', 'revenueStrong', 'strongShare', 'markupStrong',
+    'cardChecksShare', 'revenueStrong', 'strongShare', 'markupStrong', 'kpi',
 ]
 
 # Ленивые секции: в bulk-ответе метрики отдаются заглушкой, грузятся по клику.
-LAZY_SECTIONS = ('draft_liters', 'taps', 'discount_types')
+LAZY_SECTIONS = ('draft_liters', 'taps', 'discount_types', 'kpi_metrics', 'kpi_bars', 'kpi_employees')
+
+# Вкладки карточки «KPI» (2026-12-14, core/dashboard_kpi.py): все ленивые, считаются
+# из KPI бара (смены и цели), а не из строк единого запроса.
+KPI_SECTIONS = ('kpi_metrics', 'kpi_bars', 'kpi_employees')
 
 # Вкладка «Виды скидок» карточки «Скидки» (2026-12-14): владелец хочет видеть
 # названия скидок (баллы, акции, скидки сотрудникам), а их за период обычно больше
@@ -104,7 +110,7 @@ DISCOUNT_UNNAMED = 'Без названия в iiko'
 # Метрики, у которых ВСЕ секции ленивые: их bulk-ответ - только заглушки, строки
 # единого OLAP-запроса не нужны, и роут в iiko не ходит (тест сверяет с реестром).
 # draftShare здесь с 2026-09-05: после отказа от «Структуры» у неё одни «Литры».
-LAZY_ONLY_METRICS = frozenset({'tapActivity', 'draftShare'})
+LAZY_ONLY_METRICS = frozenset({'tapActivity', 'draftShare', 'kpi'})
 
 WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс']
 
@@ -776,7 +782,8 @@ def sec_top_guests(ctx, value='revenue'):
 
 def lazy_stub(section_id):
     """Заглушка ленивой секции в bulk-ответе: фронт грузит её по клику на вкладку."""
-    title = {'draft_liters': 'Литры', 'taps': 'Краны', 'discount_types': 'Виды скидок'}[section_id]
+    title = {'draft_liters': 'Литры', 'taps': 'Краны', 'discount_types': 'Виды скидок',
+             'kpi_metrics': 'Показатели', 'kpi_bars': 'Бары', 'kpi_employees': 'Сотрудники'}[section_id]
     return _section(section_id, title, title, '', 'number', [], lazy=True)
 
 
@@ -948,6 +955,11 @@ CARD_SECTIONS = {
     'strongShare': [partial(sec_top_dishes, category='strong', value='units', title='По порциям')],
     'markupStrong': [partial(sec_top_dishes, category='strong', value='margin'),
                      partial(sec_low_markup, category='strong')],
+    # KPI (2026-12-14): «Показатели» (открывается первой, DEFAULT_TAB в analytics.js),
+    # «Бары» - только у «Всех баров», «Сотрудники» - личный KPI людей бара.
+    'kpi': [lambda ctx: lazy_stub('kpi_metrics'),
+            lambda ctx: lazy_stub('kpi_bars') if ctx.venue_key == 'all' else None,
+            lambda ctx: lazy_stub('kpi_employees')],
 }
 
 
