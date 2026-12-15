@@ -1442,6 +1442,27 @@ _T_GUESTS = [
         '/api/guests/base-growth',
     ),
     _guests_tool(
+        'analytics_guests_registrations', 'Гости: динамика регистраций по барам',
+        'Динамика регистраций (вкладка «Рост базы», §1): выбранный период по шагам step. '
+        'series (от старых к новым) — p_start, p_end, label, clipped (шаг обрезан границей '
+        'периода), state (complete; partial — считано по asof; future — числа null), by_bar '
+        '(регистраций по бару ПЕРВОЙ ПОКУПКИ гостя: ключ бара, у закрытого бара — название склада '
+        'iiko, пустой ключ — склад не указан), total (сумма by_bar), never (не купившие из '
+        'среза Orderia, бар неизвестен). never есть только без store и только если срез Orderia '
+        'покрывает весь период — иначе null, причина в orderia.reason (как у '
+        'analytics_guests_base_growth). totals — то же за весь период: total = registrations, '
+        'total + never = orderia.period.registered_total у analytics_guests_base_growth. bars — '
+        'бары ряда (key, name, short; бар, открытый позже периода, не входит); steps_allowed — '
+        'шаги, дающие на этом периоде от 2 до ' + str(GUEST_SERIES_STEPS_MAX) + ' точек. '
+        'Источник видит регистрацию только у купивших: прошлые шаги дорастают, когда гость '
+        'покупает впервые. available=false — в источнике нет дат регистрации, ряд пуст. С store — '
+        'только этот бар, never null.',
+        '/api/guests/registrations',
+        extra_props={'step': _guest_step_prop()},
+        extra_query=('step',),
+        examples=({'date_from': '2026-09-01', 'date_to': '2026-11-30', 'step': 'month'},),
+    ),
+    _guests_tool(
         'analytics_guests_churn', 'Гости: отток и баланс базы',
         'Вкладка «Отток» (§17): гость жив, если с последнего визита прошло не больше dead_days '
         'дней, мёртв — если больше (30/60/90/180, по умолчанию 30). period — весь выбранный '

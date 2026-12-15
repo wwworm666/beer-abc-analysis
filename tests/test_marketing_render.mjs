@@ -174,6 +174,17 @@ test('классы вкладок «Отток» и LTV описаны в CSS', 
     assert.deepEqual(missing, [], `классы без стилей: ${missing.join(', ')}`);
 });
 
+test('классы вкладки «Рост базы» (регистрации по шагам) описаны в CSS', () => {
+    const used = classesUsedIn(read('static/js/guests/views-growth.js'));
+    assert.ok(used.has('regs-chips') && used.has('regs-swatch') && used.has('regs-table'),
+        'не найдены классы карточки «Регистрации по шагам»');
+    // Класс переключателя склеен с ' active' — сборщик выше его не видит.
+    assert.ok(allCss.includes('.regs-chip {') && allCss.includes('.regs-chip.active'),
+        'нет стилей переключателя слоя');
+    const missing = [...used].filter((c) => !allCss.includes('.' + c));
+    assert.deepEqual(missing, [], `классы без стилей: ${missing.join(', ')}`);
+});
+
 test('«Отток»: порог по умолчанию и выбор — те же, что в коде, без localStorage', () => {
     const churn = read('static/js/guests/views-churn.js');
     const py = read('core/guest_analytics.py');

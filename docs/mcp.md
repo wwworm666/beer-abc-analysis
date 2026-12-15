@@ -1347,6 +1347,13 @@ py -3 scripts/mcp_eval.py          # сухой план эталонного п
 
 ## Changelog
 
+- **2026-12-15** — Новый инструмент `analytics_guests_registrations` (`GET /api/guests/registrations`,
+  только чтение): динамика регистраций «Роста базы» — период по шагам (`step`, как у оттока и LTV),
+  в шаге регистрации по бару первой покупки (`by_bar`) и некупившие из Orderia (`never`, только если
+  срез покрывает весь период), `totals`, `bars`, `steps_allowed`; больше 120 точек — 400
+  ([guests.md](guests.md), «Регистрации по шагам»). Гостевых инструментов — 20. В тот же день у
+  `analytics_guests_summary`, `base_growth`, `never_bought`, `frequency`, `ltv` уточнены описания
+  (`reason` у конверсии, `null` у пустых средних, блок `orderia`, `meta.period_state`, `ytd_start`).
 - **2026-12-14 (3)** — Новый инструмент `analytics_dashboard_kpi` (`POST /api/dashboard-kpi`, тяжёлый, только
   чтение, виден и в коннекторе staff): карточка «KPI» дашборда — как бар или вся сеть выполняют KPI-цели
   месяца за период (% = (факт − мин) / (цель − мин) × 100 в границах 0…200, среднее показателей; факты

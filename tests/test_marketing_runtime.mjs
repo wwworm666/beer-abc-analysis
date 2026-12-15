@@ -570,6 +570,92 @@ test('«Сводка»: период позже последнего полно�
     });
 });
 
+// Ответ /api/guests/registrations: август 2026 по неделям, данные по 12.08. Неделя 10–16.08
+// идёт, с 17.08 — будущее; 01–02.08 и 31.08 обрезаны границами месяца. Склад '' — «Без бара».
+const REG_BARS = [
+    { key: 'bolshoy', name: 'Большой пр. В.О', short: 'ВО' },
+    { key: 'ligovskiy', name: 'Лиговский', short: 'Лиг' },
+    { key: 'kremenchugskaya', name: 'Кременчугская', short: 'Крем' },
+    { key: 'varshavskaya', name: 'Варшавская', short: 'Вар' },
+    { key: '', name: 'Без бара', short: 'Без бара' },
+];
+function regsRow(start, end, clipped, state, byBar, never) {
+    if (state === 'future') {
+        return { p_start: start, p_end: end, label: start, clipped, state, asof: null,
+                 by_bar: null, total: null, never: null };
+    }
+    return { p_start: start, p_end: end, label: start, clipped, state,
+             asof: end < '2026-08-12' ? end : '2026-08-12', by_bar: byBar,
+             total: Object.values(byBar).reduce((a, b) => a + b, 0), never };
+}
+// По слоям: ВО 8, Лиг 4, Крем 2, Вар 2, без бара 1 — 17 купивших; не купили 3; всего 20.
+function regsBody(over) {
+    return Object.assign({
+        available: true, step: 'week', steps_allowed: ['day', 'week'],
+        data_to: '2026-08-12', scope_from: '2024-02-29', bars: REG_BARS,
+        series: [
+            regsRow('2026-08-01', '2026-08-02', true, 'complete', { bolshoy: 2, ligovskiy: 1 }, 1),
+            regsRow('2026-08-03', '2026-08-09', false, 'complete',
+                    { bolshoy: 5, ligovskiy: 3, varshavskaya: 2, '': 1 }, 2),
+            regsRow('2026-08-10', '2026-08-16', false, 'partial', { bolshoy: 1, kremenchugskaya: 2 }, 0),
+            regsRow('2026-08-17', '2026-08-23', false, 'future'),
+            regsRow('2026-08-24', '2026-08-30', false, 'future'),
+            regsRow('2026-08-31', '2026-08-31', true, 'future'),
+        ],
+        totals: { by_bar: { bolshoy: 8, ligovskiy: 4, kremenchugskaya: 2, varshavskaya: 2, '': 1 },
+                  total: 17, never: 3 },
+        orderia: { covered: true, reason: null, status: 'ok', snapshot_day: '2026-08-12',
+                   coverage_month_start: '2024-02-01' },
+    }, over || {});
+}
+// Срез Orderia не покрывает период: never у шагов и в итоге — null (как отдаёт сервер).
+function regsUncovered(reason, status, snapshotDay) {
+    const body = regsBody({ orderia: { covered: false, reason, status, snapshot_day: snapshotDay,
+                                       coverage_month_start: '2024-02-01' } });
+    body.series = body.series.map((r) => Object.assign({}, r, { never: null }));
+    body.totals = Object.assign({}, body.totals, { never: null });
+    return body;
+}
+// Ответ base-growth к тем же числам: срез покрывает — 20 регистраций (17 купили, 3 нет).
+function growthBody(covered) {
+    const slice = covered
+        ? { registered_total: 20, bought: 17, never: 3, conversion_pct: 85, conversion_available: true,
+            covered: true, reason: null }
+        : { registered_total: null, bought: 17, never: null, conversion_pct: null,
+            conversion_available: false, covered: false, reason: 'after_snapshot' };
+    return {
+        period: { registrations: 17, first_orders: 17, conversion_pct: 100, avg_days_to_first_order: 0 },
+        ytd: { registrations: 50, first_orders: 60, conversion_pct: 100, avg_days_to_first_order: 0.2 },
+        lifetime: { base_size: 100 },
+        orderia: { status: covered ? 'ok' : 'error', error: null, fetched_at: '2026-08-13T08:10:00+03:00',
+                   snapshot_day: covered ? '2026-08-12' : '2026-08-10', coverage_from: '2024-02-29',
+                   never_total: 277, period: slice, ytd: slice },
+    };
+}
+// Вкладка «Рост базы» с ответами по адресу. regs — тело ряда или функция (url) -> ответ;
+// before(pane) — выбор, сохранённый в пейне до открытия (шаг, выключенные слои).
+function renderGrowth(regs, opts) {
+    const o = opts || {};
+    const loaded = loadGuests({
+        views: ['static/js/guests/views-growth.js'], init: true, strip: o.strip || makeStrip(),
+        respond: (url) => {
+            if (!String(url).includes('/api/guests/registrations')) {
+                return { meta: metaOf(null), data: o.growth || growthBody(true) };
+            }
+            return typeof regs === 'function' ? regs(url) : { meta: metaOf(null), data: regs };
+        },
+    });
+    if (o.before) o.before(loaded.byId['pane-growth']);
+    loaded.sandbox.Guests.activateTab('growth');
+    return loaded;
+}
+const regsCalls = (fetchCalls) => fetchCalls.filter((c) => String(c.url).includes('/api/guests/registrations'));
+// Итоговая строка таблицы ряда: числа по слоям и «Итого».
+function regsTotalRow(nums) {
+    return '<tr class="row-total"><td>Итого</td>' +
+        nums.map((n) => '<td class="num">' + n + '</td>').join('') + '</tr>';
+}
+
 test('«Рост базы»: регистрации и конверсия — те же, что в «Сводке» (срез Orderia)', () => {
     const slice = (total, bought, never, pct) => ({ registered_total: total, bought, never,
         conversion_pct: pct, conversion_available: pct !== null, covered: true, reason: null });
@@ -583,7 +669,8 @@ test('«Рост базы»: регистрации и конверсия — т
     };
     const { sandbox, byId } = loadGuests({
         views: ['static/js/guests/views-growth.js'], init: true,
-        respond: () => ({ meta: metaOf(null), data: growth }),
+        respond: (url) => ({ meta: metaOf(null),
+                             data: String(url).includes('/registrations') ? regsBody() : growth }),
     });
     sandbox.Guests.activateTab('growth');
     return later(() => {
@@ -593,6 +680,201 @@ test('«Рост базы»: регистрации и конверсия — т
         assert.equal(cardValue(html, 'Конверсия в заказ'), '71,4%', 'справочные 100% вместо честной');
         assert.ok(html.includes('YTD: 62,5%'));
         assert.equal(cardValue(html, 'Дней до первого заказа'), '0,0');
+    });
+});
+
+// ---------------------------------------------------------------- «Рост базы»: регистрации по шагам
+test('«Рост базы»: регистрации по шагам — бары и не купившие, итог таблицы равен карточке', () => {
+    const { byId, fetchCalls } = renderGrowth(regsBody());
+    const calls = regsCalls(fetchCalls);
+    assert.equal(calls.length, 1, 'ряд регистраций не запрошен');
+    const q = query(calls[0].url);
+    assert.deepEqual([q.get('date_from'), q.get('date_to'), q.has('step')],
+        ['2026-08-01', '2026-08-31', false], 'период не из полосы или шаг без выбора: ' + calls[0].url);
+    return later(() => {
+        const html = byId['pane-growth'].innerHTML;
+        const at = html.indexOf('id="regsDyn"');
+        // Конец вкладки — строка-ссылка на «Отток» (слова «на вкладке «Отток»» есть и в формулах).
+        const tail = html.indexOf('<div class="note-line">Сколько гостей база теряет');
+        assert.ok(at > html.indexOf('metric-grid') && at < tail, 'карточка ряда не под карточками роста');
+        assert.ok(html.includes('<h3>Регистрации по неделям'), 'в заголовке нет шага');
+        assert.ok(html.includes('по бару первой покупки · не купившие — отдельно'), 'нет подписи');
+        // Кнопки шага — ровно steps_allowed ответа, активна кнопка шага ответа.
+        assert.ok(html.includes('class="sub-btn" data-step="day">Дни<'), 'нет кнопки «Дни»');
+        assert.ok(html.includes('class="sub-btn active" data-step="week">Недели<'), 'не отмечен шаг ответа');
+        assert.ok(!html.includes('data-step="month"'), 'кнопка шага, которого нет в steps_allowed');
+        // Переключатели — 5 баров и не купившие, все включены; они же легенда (цвет бара сайта).
+        assert.equal((html.match(/class="regs-chip active"/g) || []).length, 6, 'не все слои включены');
+        assert.ok(html.includes('background:#D957A8"></span>Большой пр. В.О</button>'),
+            'у бара не его фирменный цвет');
+        assert.ok(html.includes('Не купили — бар неизвестен</button>'), 'нет слоя не купивших');
+        assert.ok(html.includes('Неполная неделя по краю периода: 01.08–02.08.26. ' +
+            '10.08–16.08.26 ещё идёт: данные по 12.08.2026.'), 'неполные шаги не подписаны');
+        // Таблица: новые шаги сверху, будущих нет, неполные подписаны.
+        const tbl = html.slice(html.indexOf('regs-table'));
+        assert.ok(tbl.includes('<th class="num" title="Не купили — бар неизвестен">Не купили</th>'),
+            'в таблице нет колонки не купивших');
+        assert.ok(tbl.indexOf('<td>10.08–16.08.26 · по 12.08</td>') <
+                  tbl.indexOf('<td>03.08–09.08.26</td>'), 'новые шаги не сверху');
+        assert.ok(tbl.includes('<td>01.08–02.08.26 · неполная неделя</td>'), 'обрезанная неделя');
+        assert.ok(!tbl.includes('17.08–23.08.26'), 'будущая неделя в таблице');
+        // Итог: 17 купивших по барам + 3 не купивших = 20 — столько же, сколько в карточке.
+        assert.ok(tbl.includes(regsTotalRow([8, 4, 2, 2, 1, 3, 20])), 'итог таблицы не сходится');
+        assert.equal(cardValue(html, 'Регистрации за период'), '20');
+        // Три шага с данными — таблица открыта, итог виден и в строке над ней.
+        assert.ok(html.includes('<details class="regs-table-box" open><summary>Числа по шагам · итого 20' +
+            '</summary>'), 'короткая таблица свёрнута или без итога');
+        // «Как считается» — у своей карточки.
+        const card = html.slice(at, tail);
+        assert.ok(card.includes('<details class="how-block"><summary>Как считается</summary>' +
+            '<div class="how-item"><b>Регистрации по шагам.</b>'), 'нет пояснения у карточки');
+    });
+});
+
+test('«Рост базы»: срез Orderia не покрывает период — только купившие, причина в «Как считается»', () => {
+    const { byId } = renderGrowth(regsUncovered('after_snapshot', 'error', '2026-08-10'),
+                                  { growth: growthBody(false) });
+    return later(() => {
+        const html = byId['pane-growth'].innerHTML;
+        const card = html.slice(html.indexOf('id="regsDyn"'));
+        assert.ok(card.includes('по бару первой покупки · только купившие'), 'нет подписи');
+        assert.ok(!html.includes('Не купили — бар неизвестен</button>') && !card.includes('>Не купили<'),
+            'слой не купивших без среза');
+        assert.equal((html.match(/class="regs-chip active"/g) || []).length, 5);
+        assert.ok(card.includes('<summary>Как считается</summary><div class="how-item">Не купившие на ' +
+            'графике не показаны: срез Orderia по 10.08.2026 — обновление не проходит. Они видны, ' +
+            'когда срез Orderia покрывает весь выбранный период.</div>'), 'нет причины первым пунктом');
+        // Без среза итог таблицы — купившие, как карточка «Регистрации за период».
+        assert.ok(card.includes(regsTotalRow([8, 4, 2, 2, 1, 17])), 'итог таблицы без среза');
+        assert.equal(cardValue(html, 'Регистрации за период'), '17');
+    });
+});
+
+test('«Рост базы»: выключенный слой уходит из таблицы; выключено всё — видно всё', () => {
+    const first = renderGrowth(regsBody(), { before: (pane) => {
+        pane.dataset.regsHidden = JSON.stringify(['bolshoy', '_never']);
+    } });
+    return later(() => {
+        const html = first.byId['pane-growth'].innerHTML;
+        assert.ok(html.includes('class="regs-chip" data-idx="0" aria-pressed="false" title="Большой пр. В.О">'),
+            'выключенный бар не отмечен');
+        assert.ok(html.includes('class="regs-chip" data-idx="5" aria-pressed="false" ' +
+            'title="Не купили — бар неизвестен">'),
+            'выключенные не купившие не отмечены');
+        assert.equal((html.match(/class="regs-chip active"/g) || []).length, 4);
+        const tbl = html.slice(html.indexOf('regs-table'));
+        assert.ok(!tbl.includes('>ВО<') && !tbl.includes('>Не купили<'), 'выключенный слой в таблице');
+        assert.ok(tbl.includes(regsTotalRow([4, 2, 2, 1, 9])), 'итог без выключенных слоёв');
+        assert.ok(html.includes('<summary>Числа по шагам · итого 9</summary>'), 'итог над таблицей');
+    }).then(() => {
+        // Выбор с другого периода выключил все слои — пустой график ничего не говорит.
+        const all = JSON.stringify(REG_BARS.map((b) => b.key).concat(['_never']));
+        const second = renderGrowth(regsBody(), { before: (pane) => { pane.dataset.regsHidden = all; } });
+        return later(() => {
+            const html = second.byId['pane-growth'].innerHTML;
+            assert.equal((html.match(/class="regs-chip active"/g) || []).length, 6, 'все слои выключены');
+            assert.ok(html.includes(regsTotalRow([8, 4, 2, 2, 1, 3, 20])));
+        });
+    });
+});
+
+test('«Рост базы»: несколько складов вне таблицы баров — один слой «Другие склады»', () => {
+    const body = regsBody();
+    body.bars = REG_BARS.concat([{ key: 'Старый бар', name: 'Старый бар', short: 'Старый бар' }]);
+    body.series = body.series.map((r) => (r.state === 'future' ? r : Object.assign({}, r, {
+        by_bar: Object.assign({ 'Старый бар': 2 }, r.by_bar), total: r.total + 2 })));
+    const { byId } = renderGrowth(body);
+    return later(() => {
+        const html = byId['pane-growth'].innerHTML;
+        assert.ok(html.includes('title="Другие склады: Без бара, Старый бар">' +
+            '<span class="regs-swatch" style="background:#7C6BD0"></span>Другие склады</button>'),
+            'склады вне таблицы не сведены в один слой');
+        assert.ok(!html.includes('>Без бара</button>') && !html.includes('>Старый бар</button>'));
+        const tbl = html.slice(html.indexOf('regs-table'));
+        assert.ok(tbl.includes('<th class="num" title="Другие склады: Без бара, Старый бар">Другие</th>'));
+        // «Без бара» 1 + «Старый бар» 2 x 3 шага = 7 в слое «Другие»; итог 20 + 6 = 26.
+        assert.ok(tbl.includes(regsTotalRow([8, 4, 2, 2, 7, 3, 26])), 'итог со слоем «Другие склады»');
+    });
+});
+
+test('«Рост базы»: длинный ряд — таблица свёрнута под строкой с итогом, выбор владельца держится', () => {
+    // Две недели по дням: 14 шагов с данными — больше 12.
+    const days = [];
+    for (let i = 1; i <= 14; i++) {
+        const day = '2026-08-' + String(i).padStart(2, '0');
+        days.push(regsRow(day, day, false, 'complete', { bolshoy: 1 }, 0));
+    }
+    const body = regsBody({ step: 'day', series: days });
+    const closed = renderGrowth(body);
+    const opened = renderGrowth(body, { before: (pane) => { pane.dataset.regsTable = 'open'; } });
+    return later(() => {
+        assert.ok(closed.byId['pane-growth'].innerHTML.includes('<details class="regs-table-box">' +
+            '<summary>Числа по шагам · итого 14</summary>'), 'длинная таблица не свёрнута');
+        assert.ok(opened.byId['pane-growth'].innerHTML.includes('<details class="regs-table-box" open>'),
+            'открытая владельцем таблица свернулась');
+    });
+});
+
+test('«Рост базы»: выбранный шаг уходит в запрос и держится, пока подходит периоду', () => {
+    const body = regsBody({ step: 'day' });
+    const { byId, fetchCalls } = renderGrowth(body, { before: (pane) => { pane.dataset.regsStep = 'day'; } });
+    return later(() => {
+        const calls = regsCalls(fetchCalls);
+        assert.equal(calls.length, 1, 'лишний запрос ряда');
+        assert.equal(query(calls[0].url).get('step'), 'day', 'выбранный шаг не ушёл в запрос');
+        assert.equal(byId['pane-growth'].dataset.regsStep, 'day', 'выбор шага сброшен');
+        assert.ok(byId['pane-growth'].innerHTML.includes('<h3>Регистрации по дням'));
+    });
+});
+
+test('«Рост базы»: шаг одной точкой на новом периоде — снова по длине периода', () => {
+    // «Годы», выбранные на длинном периоде, для августа дают одну точку: их нет в steps_allowed.
+    const { byId, fetchCalls } = renderGrowth((url) => {
+        const step = query(url).get('step');
+        return { meta: metaOf(null), data: step ? regsBody({ step }) : regsBody() };
+    }, { before: (pane) => { pane.dataset.regsStep = 'year'; } });
+    return later(() => {
+        const steps = regsCalls(fetchCalls).map((c) => query(c.url).get('step'));
+        assert.deepEqual(steps, ['year', null], 'шаг не сброшен на «по длине периода»');
+        assert.equal(byId['pane-growth'].dataset.regsStep, '');
+        assert.ok(byId['pane-growth'].innerHTML.includes('<h3>Регистрации по неделям'));
+    });
+});
+
+test('«Рост базы»: шаг больше чем на 120 точек — сервер отказал, шаг по длине периода', () => {
+    const { byId, fetchCalls } = renderGrowth((url) => (query(url).get('step')
+        ? { error: 'Слишком много точек (больше 120) — укрупните шаг или сократите период' }
+        : { meta: metaOf(null), data: regsBody() }),
+    { before: (pane) => { pane.dataset.regsStep = 'day'; } });
+    return later(() => {
+        const steps = regsCalls(fetchCalls).map((c) => query(c.url).get('step'));
+        assert.deepEqual(steps, ['day', null]);
+        const html = byId['pane-growth'].innerHTML;
+        assert.ok(html.includes('<h3>Регистрации по неделям') && !html.includes('Ошибка'),
+            'отказ по шагу показан ошибкой вместо ряда');
+    });
+});
+
+test('«Рост базы»: ошибка ряда — в его карточке, остальная вкладка на месте', () => {
+    const { byId } = renderGrowth(() => ({ error: 'База занята' }));
+    return later(() => {
+        const html = byId['pane-growth'].innerHTML;
+        assert.equal(cardValue(html, 'Регистрации за период'), '20', 'вкладка упала вместе с рядом');
+        assert.ok(html.includes('<div class="gcard" id="regsDyn"><h3>Регистрации по шагам</h3>' +
+            '<div class="pane-error">Ошибка: База занята</div></div>'), 'нет ошибки в карточке ряда');
+    });
+});
+
+test('«Рост базы»: источник без дат регистрации и период без регистраций — подписи, не график', () => {
+    const fallback = renderGrowth(regsBody({ available: false, series: [], bars: [], steps_allowed: ['week'],
+                                             totals: { by_bar: {}, total: null, never: null } }));
+    const empty = renderGrowth(regsBody({ series: [], bars: [], steps_allowed: ['week'],
+                                          totals: { by_bar: {}, total: 0, never: 0 } }));
+    return later(() => {
+        const a = fallback.byId['pane-growth'].innerHTML;
+        assert.ok(a.includes('Нет данных о регистрации') && !a.includes('regsDynChart'));
+        const b = empty.byId['pane-growth'].innerHTML;
+        assert.ok(b.includes('Регистраций за период нет.') && !b.includes('regsDynChart'));
     });
 });
 

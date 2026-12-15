@@ -173,6 +173,26 @@ def api_base_growth():
         return _error(e)
 
 
+@guests_bp.route('/api/guests/registrations')
+def api_registrations():
+    """Динамика регистраций (§1, «Рост базы»): выбранный период по шагам, по бару первой покупки.
+
+    ?step=day|week|month|year — шаг ряда, как у оттока (без него — по длине периода,
+    ga.series_step); больше 120 точек — 400. С ?store= — только этот бар и без некупивших из
+    Orderia (у них бара нет). Кэш, как у «Роста базы»: в ключе шаг, последний полный день
+    данных (сдвигается в 06:00 МСК и без нового синка) и метка среза Orderia.
+    """
+    try:
+        store, period, meta, venue = _ctx()
+        step = ga.series_step(period, request.args.get('step'))
+        never_version = store.never_sync_state()['fetched_at'] or ''
+        data = cached_olap(_cache_key('regs', meta, step, ga.data_to(meta), never_version),
+                           lambda: ga.registrations_series(store, period, meta, venue, step))
+        return jsonify({'meta': meta, 'data': data})
+    except Exception as e:
+        return _error(e)
+
+
 @guests_bp.route('/api/guests/churn')
 def api_churn():
     """Отток (§17, заменил §13 «Динамику базы»). ?dead_days=30|60|90|180&step=day|week|month|year

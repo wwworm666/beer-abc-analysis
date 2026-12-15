@@ -310,7 +310,8 @@ class TestRoutes(VenueBase):
         return response.get_json()
 
     def test_store_reaches_every_report_and_meta(self):
-        for path in ('/api/guests/summary', '/api/guests/base-growth', '/api/guests/churn',
+        for path in ('/api/guests/summary', '/api/guests/base-growth',
+                     '/api/guests/registrations', '/api/guests/churn',
                      '/api/guests/activity', '/api/guests/frequency',
                      '/api/guests/cohorts/lifecycle', '/api/guests/retention',
                      '/api/guests/cohorts/revenue', '/api/guests/rfm', '/api/guests/ltv',

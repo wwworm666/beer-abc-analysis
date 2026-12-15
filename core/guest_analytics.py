@@ -62,7 +62,7 @@ from datetime import date, datetime, timedelta
 
 from core import msk_time, periods
 from core.guest_store import get_store
-from core.venues_config import PHYSICAL_VENUES, VENUES
+from core.venues_config import PHYSICAL_VENUES, SITE_BARS, VENUES
 
 # --- Константы метрик (все пороги объяснены, магических чисел в коде нет) ---
 
@@ -616,6 +616,140 @@ def base_growth(store, period, meta, venue=None):
             'orderia': (_orderia_block(conn, snap, p_start, ytd_start, p_end)
                         if snap is not None else None),
         }
+    return out
+
+
+def steps_allowed(period, scope_from=None):
+    """Шаги ряда, дающие на периоде от 2 до SERIES_STEPS_MAX точек, — кнопки шага на странице.
+
+    Одна точка ничего не показывает в динамике, больше SERIES_STEPS_MAX — ошибка 400
+    (range_steps). Шаг по длине периода (series_step) входит всегда, даже с одной точкой:
+    у одного дня другого шага нет. Порядок — от мелкого к крупному (SERIES_STEPS).
+    """
+    auto = series_step(period)
+    out = []
+    for step in SERIES_STEPS:
+        try:
+            points = len(range_steps(period, step, scope_from))
+        except ParamError:
+            continue
+        if step == auto or points >= 2:
+            out.append(step)
+    return out
+
+
+def registrations_series(store, period, meta, venue=None, step=None):
+    """Динамика регистраций (§1, «Рост базы»): выбранный период по шагам, по барам.
+
+    Регистрация закрепляется за баром ПЕРВОЙ ПОКУПКИ гостя (guests.first_order_store): iiko
+    бара регистрации не хранит. Так же считают «Регистраций на точку» «Сводки» и registrations
+    «Роста базы» с баром, поэтому бары в сумме дают сеть, а totals.total равен registrations
+    «Роста базы» за период.
+
+    - Шаг — series_step: по длине периода (до 7 дней — дни, до 92 — недели, до 5 лет —
+      месяцы, дальше годы) или заданный ?step. Крайние шаги обрезаны границами периода
+      (clipped). Шаги, кончившиеся до первой известной регистрации (у бара — его гостя),
+      отброшены (range_steps). Больше SERIES_STEPS_MAX точек — ParamError (400).
+    - Состояние шага — как у «Оттока»: future (начался позже последнего полного дня
+      данных; числа None), partial (идёт: считан по последний полный день, asof),
+      complete. Регистрации считаются по дату регистрации в iiko, а она у купивших с
+      2024 года на деле равна дню первой покупки.
+    - by_bar — {ключ бара: регистраций}. Ключ — guests.first_order_store: бар сайта,
+      название склада iiko у закрытого бара, '' — склад не указан («Без бара»). total —
+      сумма by_bar.
+    - never — подтверждённые некупившие из среза Orderia (_never_in, бар неизвестен).
+      Только по всей сети и только если срез покрывает ВЕСЬ период по дату среза
+      (_orderia_slice): тогда сумма шага с never — честные регистрации, как карточка
+      «Регистрации за период». Покрыта часть периода — never у всех шагов None: столбики
+      с некупившими и без них рядом читались бы как рост или падение.
+    - bars — бары ряда в порядке таблицы баров сайта; бар, открытый позже конца периода и
+      без регистраций, не входит. Склады вне таблицы — в конце, по убыванию регистраций.
+    - steps_allowed — шаги с 2..SERIES_STEPS_MAX точками на этом периоде (steps_allowed()).
+    - available = False — источник без дат регистрации (fallback_mode, регистрация =
+      первая покупка): ряд пуст, total None.
+
+    -> {'available', 'step', 'steps_allowed', 'data_to', 'scope_from', 'bars', 'series',
+        'totals': {'by_bar', 'total', 'never'}, 'orderia'}; orderia — None с баром, иначе
+       {'covered', 'reason', 'status', 'snapshot_day', 'coverage_month_start'}.
+    """
+    venue = resolve_venue(venue)
+    step = series_step(period, step)
+    last_full = data_to(meta)
+    p_start, p_end = period['p_start'].isoformat(), period['p_end'].isoformat()
+    venue_sql, venue_params = _venue_cond(venue, 'first_order_store')
+    snap = None if venue else _never_snapshot(store)
+    out = {'available': not meta['fallback_mode'], 'step': step, 'steps_allowed': [step],
+           'data_to': last_full, 'scope_from': None, 'bars': [], 'series': [],
+           'totals': {'by_bar': {}, 'total': None if meta['fallback_mode'] else 0,
+                      'never': None},
+           'orderia': None}
+    with store.conn() as conn:
+        scope_from = conn.execute(
+            "SELECT MIN(registration_date) d FROM guests WHERE registration_source='iiko' "
+            "AND registration_date IS NOT NULL AND registration_date != ''" + venue_sql,
+            venue_params).fetchone()['d']
+        out['scope_from'] = scope_from
+        if snap is not None:
+            whole = _orderia_slice(conn, snap, p_start, meta['asof'])
+            out['orderia'] = {'covered': whole['covered'], 'reason': whole['reason'],
+                              'status': snap['src']['status'],
+                              'snapshot_day': snap['snapshot_day'],
+                              'coverage_month_start': snap['coverage_month_start']}
+        if meta['fallback_mode'] or not last_full or not scope_from:
+            return out
+        windows = range_steps(period, step, scope_from)
+        out['steps_allowed'] = steps_allowed(period, scope_from)
+        rows = conn.execute(
+            "SELECT registration_date d, first_order_store s, COUNT(*) n FROM guests "
+            "WHERE registration_source='iiko' AND registration_date >= ? "
+            "AND registration_date <= ?" + venue_sql +
+            " GROUP BY registration_date, first_order_store",
+            [p_start, min(p_end, last_full)] + venue_params).fetchall()
+
+    covered = bool(out['orderia'] and out['orderia']['covered'])
+    series, starts = [], []
+    for w in windows:
+        s, e = w['p_start'].isoformat(), w['p_end'].isoformat()
+        row = {'p_start': s, 'p_end': e, 'label': w['label'], 'clipped': w['clipped']}
+        if s > last_full:
+            row.update({'state': 'future', 'asof': None, 'by_bar': None, 'total': None,
+                        'never': None})
+        else:
+            asof = min(e, last_full)
+            row.update({'state': 'complete' if e <= last_full else 'partial', 'asof': asof,
+                        'by_bar': {}, 'total': 0,
+                        'never': _never_in(snap, s, asof) if covered else None})
+        series.append(row)
+        starts.append(s)
+    totals = {}
+    for r in rows:
+        # Шаги идут подряд и покрывают период целиком: шаг даты — последний начавшийся не позже неё.
+        i = bisect_right(starts, r['d']) - 1
+        if i < 0 or series[i]['state'] == 'future':
+            continue
+        key = r['s'] or ''
+        series[i]['by_bar'][key] = series[i]['by_bar'].get(key, 0) + r['n']
+        series[i]['total'] += r['n']
+        totals[key] = totals.get(key, 0) + r['n']
+
+    bars = []
+    for b in SITE_BARS:
+        if venue and b['key'] != venue:
+            continue
+        if b['key'] in totals or not b['opened'] or b['opened'] <= p_end:
+            bars.append({'key': b['key'], 'name': b['name'], 'short': b['short']})
+    for key in sorted((k for k in totals if k not in PHYSICAL_VENUES),
+                      key=lambda k: (-totals[k], k)):
+        # Пустой склад — «Без бара», как в таблице «Регистраций на точку»; «бар неизвестен»
+        # там и здесь — только у некупивших из Orderia.
+        bars.append({'key': key, 'name': key or 'Без бара', 'short': key or 'Без бара'})
+    out.update({
+        'series': series,
+        'bars': bars,
+        'totals': {'by_bar': totals, 'total': sum(totals.values()),
+                   'never': (sum(r['never'] for r in series if r['never'] is not None)
+                             if covered else None)},
+    })
     return out
 
 
@@ -2284,6 +2418,16 @@ def _never_snapshot(store):
     }
 
 
+def _never_in(snap, d_from, d_to):
+    """Подтверждённых некупивших среза с датой регистрации в Orderia внутри [d_from..d_to] (ISO).
+
+    Одно правило для карточек (_orderia_slice) и шагов «Динамики регистраций»
+    (registrations_series): шаги в сумме дают ровно число карточки. Покрытие отрезка срезом
+    проверяет вызывающий.
+    """
+    return sum(1 for r in snap['real'] if d_from <= (r['registered_at'] or '') <= d_to)
+
+
 def _orderia_slice(conn, snap, d_from, d_to):
     """Регистрации и честная конверсия за [d_from..d_to] (ISO, включительно) по срезу Orderia.
 
@@ -2337,7 +2481,7 @@ def _orderia_slice(conn, snap, d_from, d_to):
         return {'registered_total': None, 'bought': bought, 'never': None,
                 'conversion_pct': None, 'conversion_available': False,
                 'covered': False, 'reason': reason}
-    never = sum(1 for r in snap['real'] if d_from <= (r['registered_at'] or '') <= d_to)
+    never = _never_in(snap, d_from, d_to)
     total = bought + never
     conversion = _pct(bought, total) if total else None
     return {'registered_total': total, 'bought': bought, 'never': never,
