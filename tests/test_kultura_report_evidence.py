@@ -35,7 +35,7 @@ def _history():
         {'role': 'user', 'content': [_text(QUESTION)]},
         {'role': 'assistant', 'content': [
             {'type': 'thinking', 'thinking': THINKING, 'signature': SIGNATURE},
-            _use('find-1', 'kultura_find_tools', {'query': 'monthly'}),
+            _use('find-1', 'tool_search_tool_bm25', {'query': 'monthly'}),
         ]},
         {'role': 'user', 'content': [_result('find-1', FIND_BODY)]},
         {'role': 'assistant', 'content': [_use('ins-1', 'common_instructions', {'topic': 'reports'})]},
@@ -71,7 +71,7 @@ def test_successful_report_keeps_question_name_arguments_and_text():
     assert 'analytics_monthly_report {"bar": "Лиговский", "month": "2026-09"}' in text
     assert REPORT in text
     for hidden in (FIND_BODY, INSTRUCTION_BODY, ERROR_BODY, UNKNOWN_BODY, THINKING, SIGNATURE,
-                   'kultura_find_tools', 'common_instructions', '2026-08'):
+                   'tool_search_tool_bm25', 'common_instructions', '2026-08'):
         assert hidden not in text
 
 
@@ -79,7 +79,7 @@ def test_no_business_result_returns_empty_without_mutating_history():
     samples = [
         [],
         [{'role': 'user', 'content': [_text(QUESTION)]}],
-        [{'role': 'assistant', 'content': [_use('find-1', 'kultura_find_tools', {'query': 'monthly'})]},
+        [{'role': 'assistant', 'content': [_use('find-1', 'tool_search_tool_bm25', {'query': 'monthly'})]},
          {'role': 'user', 'content': [_result('find-1', FIND_BODY)]}],
         [{'role': 'assistant', 'content': [_use('bad-1', 'analytics_monthly_report', {'month': '2026-08'})]},
          {'role': 'user', 'content': [_result('bad-1', ERROR_BODY, is_error=True)]}],

@@ -2508,7 +2508,7 @@ def test_telegram_profile_photo_goes_as_multipart(monkeypatch):
 def test_menu_fits_telegram_and_every_command_works():
     import re
     names = [item['command'] for item in settings.MENU]
-    assert names == ['sales', 'stock', 'staff', 'content', 'research', 'fast', 'model', 'history', 'new', 'help']
+    assert names == ['sales', 'stock', 'staff', 'content', 'research', 'fast', 'history', 'new', 'help']
     assert len(set(names)) == len(names) and 'rich' not in names and 'start' not in names, \
         'в меню — работа с данными; вид ответов и привязка — нет'
     for item in settings.MENU:
@@ -2519,12 +2519,13 @@ def test_menu_fits_telegram_and_every_command_works():
             assert formatting.menu_data(question) == formatting.MENU_PREFIX + question, 'влез в 64 байта целиком'
     sections = [item['command'] for item in settings.MENU if item.get('questions')]
     assert sections == ['sales', 'stock', 'staff', 'content'], 'по команде на каждый раздел сайта'
-    assert set(names) - set(sections) == {settings.REPORT_COMMAND, settings.FAST_COMMAND, 'model', 'history', 'new', 'help'}, \
+    assert set(names) - set(sections) == {settings.REPORT_COMMAND, settings.FAST_COMMAND, 'history', 'new', 'help'}, \
         'остальные бот и так знает'
     assert telegram_io.menu_commands() == [{'command': i['command'], 'description': i['description']}
                                            for i in settings.MENU if settings.FAST_MODE or i['command'] != settings.FAST_COMMAND]
     assert all('/' + command in service.HELP_TEXT for command in sections)
     assert '/rich' in service.HELP_TEXT, 'вид ответов — в справке, не в меню'
+    assert '/model' not in service.HELP_TEXT, 'выбор модели убран вместе с ClaudeHub (2026-12-15)'
 
 
 def test_menu_is_set_on_start_and_only_when_changed(bot):

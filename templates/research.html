@@ -95,33 +95,6 @@
                 <textarea id="rsInput" rows="1" maxlength="8000" enterkeyhint="send"
                           placeholder="Спросите о выручке, остатках, сменах…"></textarea>
                 <div class="rx-bar">
-                    {% if model_choices %}
-                    <div class="rx-model" id="rsModelPicker">
-                        <input type="hidden" id="rsModel" value="gpt-6-astra" data-storage-key="{{ model_preference_key }}">
-                        <button class="rx-effort-btn" id="rsModelBtn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="rsModelMenu" aria-label="Выбрать модель">
-                            <span id="rsModelLabel">GPT-6 Astra</span>
-                            <svg class="rx-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
-                        </button>
-                        <div class="rx-effort-menu rx-model-menu" id="rsModelMenu" role="menu" aria-label="Модель" hidden>
-                            <div class="rx-model-caption"><span>Модель</span><span>Стоимость</span></div>
-                            {% for item in model_choices %}
-                            <button type="button" role="menuitemradio" aria-checked="{{ 'true' if item.id == 'gpt-6-astra' else 'false' }}" tabindex="-1" data-model="{{ item.id }}">
-                                <span>{{ item.label }}</span>
-                                {% if item.cost_level %}
-                                <span class="rx-model-cost" role="img" aria-label="Стоимость: {{ item.cost_level }} из 4" title="{{ item.cost_rates }}">
-                                    {% for level in range(1, 5) %}<i{% if level <= item.cost_level %} class="is-filled"{% endif %} aria-hidden="true"></i>{% endfor %}
-                                </span>
-                                {% else %}<span class="rx-model-cost" aria-label="Стоимость неизвестна">—</span>{% endif %}
-                                <svg class="rx-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
-                            </button>
-                            {% endfor %}
-                            <details class="rx-model-cost-note">
-                                <summary>Как сравниваем стоимость</summary>
-                                <p>Больше делений — выше тариф. Сравнение для одинакового количества входных и выходных токенов без кэша, по тарифам ClaudeHub на 17.11.2026. Стоимость ответа зависит от объёма работы модели.</p>
-                            </details>
-                        </div>
-                    </div>
-                    {% endif %}
                     {#- файлы: кнопка, выбор, перетаскивание на поле и вставка картинки из буфера (research.js) -#}
                     <button class="rx-attach" type="button" id="rsAttach" aria-label="Приложить файл"
                             title="Приложить файл: картинку, PDF, Excel, CSV или текст">
@@ -135,8 +108,8 @@
                                 aria-describedby="rsFastTip">
                             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2.5L5 13.2h6l-1 8.3 8-10.7h-6z"/></svg>
                         </button>
-                        <span class="rx-tip" id="rsFastTip" role="tooltip">{% if model_choices %}Быстрый режим недоступен для этого подключения{% else %}{% if openai_mode %}Быстрый режим{% else %}Быстро: до {{ fast_speedup }} раза быстрее{% endif %},
-                            но в {{ fast_price }} раза дороже — только для этого вопроса{% endif %}</span>
+                        <span class="rx-tip" id="rsFastTip" role="tooltip">{% if openai_mode %}Быстрый режим{% else %}Быстро: до {{ fast_speedup }} раза быстрее{% endif %},
+                            но в {{ fast_price }} раза дороже — только для этого вопроса</span>
                     </span>
                     {%- endif %}
                     {#- глубина ответа — как выбор усилия у моделей: кнопка справа, меню с описаниями -#}
@@ -207,9 +180,8 @@
            вопроса. В обоих режимах стоимость шага учитывается по его завершении. Итоговый ответ или
            оформление отчёта могут увеличить сумму сверх порога.</p>
         {% if fast_mode %}
-        {% if model_choices %}<p>Быстрый режим для этого подключения недоступен.</p>{% else %}
         <p><b>Быстро</b> (молния слева в поле) — {% if openai_mode %}ускоренный режим той же модели{% else %}та же модель отвечает до {{ fast_speedup }} раза быстрее{% endif %}, но в
-           {{ fast_price }} раза дороже; включается для одного вопроса (как команда /fast в Telegram).</p>{% endif %}
+           {{ fast_price }} раза дороже; включается для одного вопроса (как команда /fast в Telegram).</p>
         {% endif %}
         <p><b>Файлы</b> (скрепка слева в поле, перетаскивание или вставка картинки) — картинки, PDF, Excel (.xlsx),
            CSV и текст: до {{ files_max }} к вопросу, каждый до {{ file_max_mb }} МБ, все вместе до

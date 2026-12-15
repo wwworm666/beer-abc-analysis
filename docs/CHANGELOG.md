@@ -1,5 +1,21 @@
 # Changelog
 
+### 2026-12-15 (2) — ClaudeHub в архив, бот снова на официальном ключе OpenAI
+
+| Что | Почему | Где | Что сломается при неверной правке |
+|---|---|---|---|
+| Посредник ClaudeHub убран из бота kultura.research: модуль шлюза, его поток, локальный поиск функций `kultura_find_tools`, повторы шлюза (`GATEWAY_RETRY_DELAYS_S`, `GATEWAY_MAX_RETRY_WAIT_S`), скрипты сравнения моделей. Код и тесты — в `docs/archive/claudehub.zip` | Решение владельца: «медленное, с кучей ошибок и сомнительной безопасностью». Журнал за 30 дней: 9 ошибок из 34 вопросов, все у посредника; шаг модели 67–147 с против ~10 с напрямую | `kultura_bot/engine/providers.py`, `agent.py`, `tools.py`, `report_text.py`, `settings.py`; архив `docs/archive/claudehub.zip` | — |
+| Провайдеры — только `anthropic` и `openai`. Прежняя настройка `claudehub` читается как OpenAI (GPT-6 Astra); сайт при первом чтении настроек переписывает её на `openai` и стирает сохранённый ключ ClaudeHub (`credentials.forget_claudehub`); ключ ClaudeHub больше не принимается и не уходит серверу бота | «Возвращаемся на официальный токен OpenAI»; ключ посредника не должен лежать в базе | `kultura_bot/credentials.py`, `kultura_bot/engine/providers.py` (`LEGACY_PROVIDERS`), `routes/mcp.py`, `templates/admin_mcp.html`, `static/js/admin_mcp.js` | Без перевода `claudehub` → `openai` бот после выкладки остался бы на несуществующем подключении и молчал |
+| Выбор модели убран: меню моделей в поле вопроса `/research`, команда `/model` и её кнопки в Telegram, поле `model` в вопросе | Модель одна — из настроек бота | `routes/research.py`, `templates/research.html`, `static/js/research.js`, `static/research.css`, `kultura_bot/engine/service.py`, `kultura_bot/settings.py` (`MENU`), `kultura_bot/web.py`, `kultura_bot/telegram_history.py` | — |
+| Автопродолжение вопроса после сбоя посредника убрано: очередь `research_recovery` / `research_report_writing`, поля `retry_checkpoint`, `report_checkpoint`, `recovery`, параметры `resume`, `write_report` у `/api/bot/web/next`. Таблицы удаляются при первом открытии базы; вопрос, ждавший в них, закрывается текстом `web.CLAUDEHUB_GONE_TEXT` | Очередь существовала только из-за обрывов посредника | `kultura_bot/web.py`, `routes/bot_api.py`, `kultura_bot/engine/site.py`, `kultura_bot/engine/service.py` | Без закрытия такой вопрос остался бы в очереди без продолжения |
+| Общее для любой модели осталось: обрыв связи с моделью (соединение, HTTP 502–504) после исчерпания предела вопроса — ответ по полученным данным или частичный результат; шаги сохраняются с пометкой `service.PARTIAL_CHECKPOINT` (было `GATEWAY_CHECKPOINT`), «Продолжи» продолжает с них даже при длинном диалоге. `agent.InterruptedGatewayTurn` → `agent.InterruptedTurn`, `gateway.GatewayError` → `agent.ModelStepError` | Оплаченная работа не должна пропадать при любом провайдере | `kultura_bot/engine/agent.py`, `kultura_bot/engine/service.py` | Потеря пометки сломает «Продолжи» после обрыва |
+| Тесты: удалены тесты шлюза (в архиве); тесты прерванного вопроса — на обрыв соединения и HTTP 502 без шлюза; новые `test_claudehub_removed_choice_becomes_openai_and_key_is_erased`, `test_claudehub_recovery_queue_is_dropped_and_its_waiting_question_closed`; меню Telegram без `/model` | Закрепить уборку и перевод на OpenAI | `tests/test_research_page.py`, `tests/test_kultura_bot_site.py`, `tests/test_kultura_bot.py`, `tests/test_kultura_report_evidence.py`, `tests/conftest.py` | — |
+| Документация: `docs/kultura-claudehub.md` → `docs/archive/kultura-claudehub.md` с вердиктом и цифрами журнала; урок «Посредник к ИИ-моделям»; Research — раздел 1 (обрыв связи с моделью); Astra — настройка `claudehub` | Documentation First | `docs/archive/kultura-claudehub.md`, `docs/lessons.md`, `docs/research-page.md`, `docs/kultura-astra.md`, `.claude/INDEX.md` | — |
+
+После выкладки: на `/admin/mcp`, раздел бота, должен быть сохранён ключ OpenAI и выбран OpenAI.
+Ключ в личном кабинете ClaudeHub стоит отозвать; переменную окружения `ClaudeHub` на сервере сайта, если
+она задана, код больше не читает — её можно удалить.
+
 ### 2026-12-15 — Поиск полей iiko объясняет пустой результат
 
 | Что | Почему | Где | Что сломается при неверной правке |

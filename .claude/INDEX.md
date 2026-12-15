@@ -409,4 +409,4 @@ Beer ABC/XYZ Analysis (Flask + iiko + ЧЗ)
 
 [kultura-astra.md](../docs/kultura-astra.md) — адаптер Responses для Research и Telegram, серверный поиск OpenAI по каталогу роли, medium, раздельная статистика времени, совместимость истории, ключи, стоимость, завершение по бюджету, сравнение сохранённых ответов и условия выкладки.
 
-[kultura-claudehub.md](../docs/kultura-claudehub.md) — выбор модели в Research и Telegram, шкала стоимости, потоковые ответы Claude, локальный поиск, тарифы, продолжение прерванного исследования и оформление отчёта по сохранённым данным.
+[archive/kultura-claudehub.md](../docs/archive/kultura-claudehub.md) — **в архиве с 2026-12-15**: посредник ClaudeHub убран (медленный, сбои, сомнительная безопасность), цифры журнала, что удалено, код — `docs/archive/claudehub.zip`. Бот — на официальном ключе OpenAI.
