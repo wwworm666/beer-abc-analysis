@@ -1003,7 +1003,7 @@ coverage_month_start}` или `null` с баром, `available`),
     `routes/guests.py`, `core/mcp/tools/analytics.py`, `static/js/guests/` (views-growth, charts,
     formulas), `static/guests/guests.css`.
   - Тесты: `tests/test_guests_registrations.py` (новый, 11), `tests/test_marketing_runtime.mjs`
-    (+9), `tests/test_marketing_render.mjs` (+1), `tests/test_guests_venue.py`,
+    (+10), `tests/test_marketing_render.mjs` (+1), `tests/test_guests_venue.py`,
     `tests/test_mcp_tools_analytics.py`, `tests/test_bar_table.py` (палитра «Маркетинга»).
 
 - **2026-12-15** — Проверка «Сводки»: исправлены логика Orderia и края.
