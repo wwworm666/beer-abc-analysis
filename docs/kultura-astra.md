@@ -132,6 +132,23 @@ Server-side compaction включается на 200K токенов: следу
   приходит отдельным блоком вопроса, поэтому смысл разговора не теряется.
 - Пределы $2 / $5 / $15 одни для всех моделей: у дешёвой модели в них помещается больше шагов.
 
+### Быстрый режим (турбо, 2026-12-15)
+
+Владелец: «а турбо x2 скорость». `FAST_MODE = True`: молния у поля вопроса на `/research` и команда
+`/fast` в Telegram — для одного вопроса и его агентов, как было до 2026-11-17 (тогда турбо выключили
+вместе с меню ClaudeHub). У OpenAI это Fast mode: запрос с `service_tier: "fast"`, «до 2,5 раза
+быстрее» (руководство OpenAI). По таблице Fast в прайсе OpenAI (сверено 2026-12-15) режим есть у всех
+пяти моделей каталога и стоит ровно ×2 обычной цены: вход, кэш и выход, при коротком и длинном входе
+(GPT-6.2 Sol — $4 / $20, при входе длиннее 272 000 — $8 / $30). Поэтому множитель один —
+`FAST_PRICE_MULTIPLIER = 2`, отдельных цен быстрого режима в каталоге нет.
+
+- Ответ пришёл с `service_tier: "default"` (OpenAI понизил запрос при резком росте нагрузки) — шаг
+  считается по обычной цене: цена идёт по фактическому тарифу ответа.
+- 429, сбой или отказ именно в быстром режиме — тот же шаг сразу на обычной скорости, и
+  `FAST_COOLDOWN_S` секунд быстрый режим не просится (общий механизм `agent.fast_failure`).
+- Ultrafast (только GPT-6.2 Astra, GPT-6.2 Sol, GPT-6 Astra, GPT-6.1 Sol; ×3–×6 цены; рекомендуется
+  через WebSocket) бот не использует.
+
 ### Стоимость
 
 Цены — `settings.OPENAI_MODELS`, $ за 1 млн токенов, стандартная обработка, вход до 272 000
@@ -234,6 +251,8 @@ Telegram polling-процесс с тем же токеном не запуск�
 
 ## Changelog
 
+- 2026-12-15 (3): турбо снова включено (`FAST_MODE = True`) — молния на `/research`, `/fast` в Telegram;
+  у всех моделей каталога Fast mode ×2 по прайсу OpenAI.
 - 2026-12-15 (2): выбор модели OpenAI и уровня рассуждения на вопрос — меню на `/research`,
   `/model` в Telegram; каталог `OPENAI_MODELS` (GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra,
   GPT-6 Luna, GPT-6 Astra) с ценами по моделям, `fit_effort`, новый диалог при смене модели.
@@ -251,4 +270,5 @@ Telegram polling-процесс с тем же токеном не запуск�
 [Astra](https://developers.openai.com/api/docs/models/gpt-6-astra),
 [tool search](https://developers.openai.com/api/docs/guides/tools-tool-search),
 [compaction](https://developers.openai.com/api/docs/guides/compaction),
-[fast](https://developers.openai.com/api/docs/guides/priority-processing).
+[fast](https://developers.openai.com/api/docs/guides/fast-mode),
+[ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode).

@@ -131,7 +131,6 @@ def research_page():
                            question_budget=settings.QUESTION_BUDGET_USD,
                            report_budget=settings.REPORT_BUDGET_USD, user_budget=settings.USER_DAILY_BUDGET_USD,
                            fast_mode=settings.FAST_MODE, idle_minutes=settings.DIALOG_IDLE_MINUTES,
-                           openai_mode=credentials.provider() == 'openai',
                            fast_speedup=_times(settings.FAST_SPEEDUP_UP_TO),
                            fast_price=_times(settings.FAST_PRICE_MULTIPLIER),
                            files_max=settings.WEB_FILES_MAX, file_max_bytes=settings.WEB_FILE_MAX_BYTES,

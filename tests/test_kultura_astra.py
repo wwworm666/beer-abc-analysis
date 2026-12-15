@@ -536,3 +536,29 @@ def test_chosen_model_reaches_openai_and_new_model_starts_new_dialog(bot, web):
     assert record['model'] == 'gpt-6.2-sol' and record['provider'] == 'openai'
     assert record['cost_usd'] == pytest.approx((1000 * 2 + 200 * 10) / 1e6, abs=1e-6), 'цена Sol, не Astra'
     assert bot.client.calls == [], 'Claude не вызывался'
+
+
+def test_fast_with_chosen_model_is_fast_tier_at_twice_its_price(bot):
+    """Турбо (2026-12-15): молния или /fast с выбранной моделью — service_tier "fast"; цена — ×2 прайса
+    этой модели (таблица Fast у OpenAI: у всех моделей каталога ровно вдвое, и при длинном входе)."""
+    from test_research_page import web_job
+    usage = {'input_tokens': 300_000, 'output_tokens': 1_000, 'cache_read_input_tokens': 0,
+             'cache_creation_input_tokens': 0}
+    for mid in settings.OPENAI_MODELS:
+        assert astra.cost_usd(usage, 'fast', mid) == pytest.approx(2 * astra.cost_usd(usage, None, mid))
+    assert astra.cost_usd(usage, 'fast', 'gpt-6.2-sol') == pytest.approx((300_000 * 8 + 1_000 * 30) / 1e6), \
+        'прайс OpenAI, Fast, длинный вход: $8 / $30'
+    bot.env.site.cfg.update(openai_key='sk-astra')
+    bot.svc.refresh_config(force=True)
+    bot.svc.ready()
+    terra = response(output_text('Итог: 42'), tier='fast')
+    terra['model'] = 'gpt-6.1-terra-2026-10-01'              # OpenAI отвечает снимком с датой
+    client = FakeResponses(terra)
+    bot.svc.client_factory = None
+    bot.env.monkeypatch.setattr(providers, 'client_for', lambda key, selected: providers.BoundClient(client, selected))
+    bot.env.site.web_queue.append(web_job(model='gpt-6.1-terra', effort='high', fast=True))
+    bot.svc.take_web_job()
+    assert client.calls[0]['model'] == 'gpt-6.1-terra' and client.calls[0]['service_tier'] == 'fast'
+    record = bot.env.site.journal_records[-1]
+    assert record['model'] == 'gpt-6.1-terra'
+    assert record['cost_usd'] == pytest.approx((1000 * 1 + 200 * 5) * 2 / 1e6, abs=1e-6), 'Terra ×2'

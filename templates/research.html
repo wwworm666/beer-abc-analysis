@@ -109,7 +109,7 @@
                                 aria-describedby="rsFastTip">
                             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2.5L5 13.2h6l-1 8.3 8-10.7h-6z"/></svg>
                         </button>
-                        <span class="rx-tip" id="rsFastTip" role="tooltip">{% if openai_mode %}Быстрый режим{% else %}Быстро: до {{ fast_speedup }} раза быстрее{% endif %},
+                        <span class="rx-tip" id="rsFastTip" role="tooltip">Быстро: до {{ fast_speedup }} раза быстрее,
                             но в {{ fast_price }} раза дороже — только для этого вопроса</span>
                     </span>
                     {%- endif %}
@@ -220,7 +220,7 @@
            вопроса. В обоих режимах стоимость шага учитывается по его завершении. Итоговый ответ или
            оформление отчёта могут увеличить сумму сверх порога.</p>
         {% if fast_mode %}
-        <p><b>Быстро</b> (молния слева в поле) — {% if openai_mode %}ускоренный режим той же модели{% else %}та же модель отвечает до {{ fast_speedup }} раза быстрее{% endif %}, но в
+        <p><b>Быстро</b> (молния слева в поле) — та же модель отвечает до {{ fast_speedup }} раза быстрее, но в
            {{ fast_price }} раза дороже; включается для одного вопроса (как команда /fast в Telegram).</p>
         {% endif %}
         {% if model_choices %}

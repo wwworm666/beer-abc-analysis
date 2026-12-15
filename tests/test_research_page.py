@@ -308,7 +308,9 @@ def test_page_and_api_are_for_admins_and_json_only(web_app):
     # усилия у моделей; молния — «до 2,5 раза быстрее, в 2 раза дороже» (FAST_SPEEDUP_UP_TO,
     # FAST_PRICE_MULTIPLIER; владелец написал наоборот — цифры из прайса Anthropic).
     assert '>Ответ<' in body and '>Исследование<' in body and '>Research<' not in body and 'rsMode' not in body
-    assert 'id="rsFast"' not in body
+    # Турбо снова включено (2026-12-15, «а турбо x2 скорость»): молния слева, подсказка — цифры прайса.
+    assert 'id="rsFast"' in body and 'Быстро: до 2,5 раза быстрее' in body and 'в 2 раза дороже' in body
+    assert body.index('id="rsAttach"') < body.index('id="rsFast"') < body.index('id="rsEffortBtn"')
     assert body.index('id="rsEffortBtn"') < body.index('id="rsSend"')
     assert 'sidebar-link' not in body and 'dashboard/styles' not in body and 'admin_mcp.css' not in body, \
         'свой дизайн (2026-11-09): без меню, шапки и стилей сайта'
@@ -340,9 +342,9 @@ def test_page_and_api_are_for_admins_and_json_only(web_app):
     assert r.status_code == 400 and 'JSON' in r.get_json()['error'], 'форма с чужого сайта не пройдёт'
     asked = c.post('/api/research/ask', json={'question': 'Выручка вчера', 'mode': 'answer', 'fast': True}).get_json()
     q = asked['question']
-    assert q['status'] == 'queued' and q['fast'] is False
+    assert q['status'] == 'queued' and q['fast'] is True, 'молния — быстрый режим для этого вопроса'
     listing = c.get('/api/research/threads').get_json()
-    assert listing['threads'][0]['id'] == q['thread_id'] and listing['fast'] is False
+    assert listing['threads'][0]['id'] == q['thread_id'] and listing['fast'] is True
     assert listing['suggestions'] == [{'question': x['question'], 'hint': x['hint']} for x in bot_settings.WEB_SUGGESTIONS]
     assert 'engine' in listing and c.get('/api/research/threads').headers['Cache-Control'] == 'no-store'
     assert c.get(f'/api/research/threads/{q["thread_id"]}').get_json()['thread']['questions'][0]['id'] == q['id']
@@ -918,7 +920,13 @@ def test_page_in_browser(web_app, monkeypatch):
             first = page.get_attribute('.rx-sq >> nth=0', 'data-question')
             assert first in pool and pool[first] in page.inner_text('#rsSuggest'), 'случайные — из списка'
             assert page.is_disabled('#rsSend'), 'пустой вопрос не отправить'
-            assert page.locator('#rsFast').count() == 0
+            # Молния: включается для одного вопроса, подсказка — при наведении.
+            assert page.get_attribute('#rsFast', 'aria-pressed') == 'false'
+            page.hover('#rsFast')
+            page.wait_for_selector('#rsFastTip', state='visible')
+            assert 'до 2,5 раза быстрее' in page.inner_text('#rsFastTip')
+            page.click('#rsFast')
+            assert page.get_attribute('#rsFast', 'aria-pressed') == 'true'
             # Глубина ответа: меню справа, выбранное — галочкой, Esc закрывает.
             assert page.inner_text('#rsEffortBtn').strip() == 'Ответ' and not page.is_visible('#rsEffortMenu')
             page.click('#rsEffortBtn')
@@ -967,6 +975,8 @@ def test_page_in_browser(web_app, monkeypatch):
             assert not page.locator('.rx-main.is-empty').count()
             job = engine.get('/api/bot/web/next', headers=ENGINE).get_json()['job']
             assert job['mode'] == 'report' and [f['name'] for f in job['files']] == ['Накладная.pdf']
+            assert job['fast'] is True and 'БЫСТРО' in page.inner_text('.rx-q-meta')
+            assert page.get_attribute('#rsFast', 'aria-pressed') == 'false', 'молния — только для этого вопроса'
             engine.post(f'/api/bot/web/{job["id"]}/beat', headers=ENGINE,
                         json={'progress': 'Собираю отчёт · 0:42\n▰▰▰▱▱▱▱▱▱▱ ≈ 2 мин осталось\nСейчас: «Сравнение '
                                           'периодов» — 12 с\nСделано: 4 шага, 2 запроса данных · $0.61 из $5.00'})

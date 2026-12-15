@@ -140,11 +140,18 @@ AGENT_EFFORT = 'xhigh'
 # не просит: у него свой предел частоты, а каждая смена скорости — промах кэша.
 # FAST_MODE = False — команды нет: из меню и справки она уходит, «/fast вопрос» — ответ на
 # обычной скорости с пометкой об этом.
-FAST_MODE = False
+# 2026-11-17 выключен вместе с меню ClaudeHub; 2026-12-15 снова включён (владелец: «а турбо x2
+# скорость») — молния на /research и /fast в Telegram, по-прежнему для одного вопроса. У OpenAI
+# это Fast mode (service_tier "fast"): по прайсу OpenAI (developers.openai.com/api/docs/pricing,
+# таблица Fast, сверено 2026-12-15) он есть у всех моделей OPENAI_MODELS и стоит ровно ×2 обычной
+# цены — и вход, и кэш, и выход, и при длинном входе. Ultrafast (×3–×6, только часть моделей и
+# через WebSocket) бот не использует.
+FAST_MODE = True
 FAST_COMMAND = 'fast'
 FAST_COOLDOWN_S = 600
-# «Вывод до 2,5 раза быстрее» (Anthropic, fast mode) — только для подсказки у молнии на странице
-# /research; расчёты им не пользуются. Цена — FAST_PRICE_MULTIPLIER ниже.
+# «Вывод до 2,5 раза быстрее» — только для подсказки у молнии на странице /research; расчёты им не
+# пользуются. Так пишут и Anthropic (fast mode), и OpenAI («Fast mode delivers up to 2.5× faster
+# speeds», developers.openai.com/api/docs/guides/fast-mode). Цена — FAST_PRICE_MULTIPLIER ниже.
 FAST_SPEEDUP_UP_TO = 2.5
 
 # Предел одного шага модели в токенах: рассуждения плюс текст или вызовы инструментов (шаг —
