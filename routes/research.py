@@ -81,10 +81,43 @@ def _times(value) -> str:
     return ('%g' % float(value)).replace('.', ',')
 
 
-# Display-only catalogue snapshot, 2026-11-17: USD / 1M input and output tokens.
-# Rank equal uncached token volumes; billing continues to use live gateway prices.
-_MODEL_COST_RATES = {'gpt-6.1-sol': (0.33, 0.33), 'gpt-6-astra': (0.4, 0.4),
-                     'claude-opus-5-5': (0.6, 0.6), 'claude-fable-5-1': (1, 2)}
+# Подписи моделей в ленте у вопросов до 2026-12-15 (ClaudeHub, docs/archive/kultura-claudehub.md):
+# выбрать их нельзя, но старые вопросы показывают, кто отвечал.
+_LEGACY_MODEL_NAMES = {'claude-opus-5-5': 'Opus 5.5', 'claude-fable-5-1': 'Fable 5.1', 'gpt-6.1-sol': 'GPT-6.1 Sol'}
+
+
+def _price(value) -> str:
+    return ('$%g' % value).replace('.', ',')
+
+
+def _model_menu(credentials, settings) -> dict:
+    """Меню «модель и уровень рассуждения» у поля вопроса (решение владельца 2026-12-15). Пусто, если
+    ключ OpenAI не сохранён: вопрос с выбранной моделью идёт в OpenAI. Цены и уровни — settings.OPENAI_MODELS;
+    по умолчанию — настройка бота: модель OpenAI с её уровнем, а при Claude — пункт «Claude … · настройка бота»
+    (без выбора вопрос идёт как раньше)."""
+    from kultura_bot.engine import providers
+    names = dict(_LEGACY_MODEL_NAMES, **{mid: m['label'] for mid, m in settings.OPENAI_MODELS.items()})
+    if not credentials.openai_key():
+        return {'model_choices': [], 'model_names': names, 'effort_names': settings.EFFORT_LABELS}
+    config = credentials.model_config()
+    choices = []
+    if config['provider'] != 'openai':
+        choices.append({'id': '', 'label': 'Claude ' + _LEGACY_MODEL_NAMES.get(config['model'], config['model']),
+                        'note': 'настройка бота', 'price': '', 'efforts': []})
+    for mid, m in settings.OPENAI_MODELS.items():
+        choices.append({'id': mid, 'label': m['label'], 'note': m['note'],
+                        'price': f"{_price(m['input'])} / {_price(m['output'])}", 'efforts': list(m['efforts'])})
+    if config['provider'] == 'openai':
+        default_model = config['model'] if config['model'] in settings.OPENAI_MODELS else settings.OPENAI_MODEL
+        default_effort = providers.fit_effort(default_model, config['effort'])
+    else:
+        default_model, default_effort = '', ''
+    return {'model_choices': choices, 'model_default': default_model, 'effort_default': default_effort,
+            'effort_bot': config['effort'],
+            'effort_choices': [{'id': e, 'label': settings.EFFORT_LABELS[e]} for e in settings.MODEL_EFFORTS],
+            'model_names': names, 'effort_names': settings.EFFORT_LABELS,
+            'long_context': f'{settings.OPENAI_LONG_CONTEXT_TOKENS:,}'.replace(',', ' '),
+            'prices_checked': settings.OPENAI_PRICES_CHECKED}
 
 
 @research_bp.route('/research', methods=['GET'])
@@ -93,19 +126,11 @@ def research_page():
     from kultura_bot import credentials, settings
     # Числа для «Как работает» — из настроек бота, а не из текста страницы. has_thread — открыта беседа
     # по ссылке (?t=): страница не рисуется сначала пустой (само значение в разметку не попадает).
-    from kultura_bot.engine import gateway
-    models = gateway.choices() if credentials.claudehub_key() else []
-    cost_order = sorted(_MODEL_COST_RATES, key=lambda model: sum(_MODEL_COST_RATES[model]))
-    for model in models:
-        rates = _MODEL_COST_RATES.get(model['id'])
-        if rates:
-            model.update(cost_level=cost_order.index(model['id']) + 1,
-                         cost_rates=f'${rates[0]:g} вход / ${rates[1]:g} выход за 1 млн токенов')
-    return render_template('research.html', model_choices=models,
-                           model_preference_key='kultura.research.model.' + str(current_user()['id']), question_budget=settings.QUESTION_BUDGET_USD,
+    return render_template('research.html', **_model_menu(credentials, settings),
+                           model_preference_key='kultura.research.model.' + str(current_user()['id']),
+                           question_budget=settings.QUESTION_BUDGET_USD,
                            report_budget=settings.REPORT_BUDGET_USD, user_budget=settings.USER_DAILY_BUDGET_USD,
                            fast_mode=settings.FAST_MODE, idle_minutes=settings.DIALOG_IDLE_MINUTES,
-                           openai_mode=credentials.provider() == 'openai',
                            fast_speedup=_times(settings.FAST_SPEEDUP_UP_TO),
                            fast_price=_times(settings.FAST_PRICE_MULTIPLIER),
                            files_max=settings.WEB_FILES_MAX, file_max_bytes=settings.WEB_FILE_MAX_BYTES,
@@ -152,7 +177,8 @@ def research_ask():
     from kultura_bot import settings, web
     try:
         data = _body(_ask_max_bytes())
-        question = web.ask(current_user(), data.get('question'), model=data.get('model') or '', mode=data.get('mode') or 'answer',
+        question = web.ask(current_user(), data.get('question'), model=data.get('model') or '',
+                           effort=data.get('effort') or '', mode=data.get('mode') or 'answer',
                            fast=bool(data.get('fast')) and settings.FAST_MODE, thread_id=data.get('thread_id'),
                            files=data.get('files'), request_id=data.get('request_id') or '')
     except (ValueError, web.WebError) as exc:

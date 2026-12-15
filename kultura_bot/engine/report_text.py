@@ -84,7 +84,7 @@ def _confirmed_results(history):
                 if not call or block.get('is_error'):
                     continue
                 name = call.get('name') or ''
-                if not name or name in ('kultura_find_tools', 'common_instructions', 'common_bars_reference', 'common_whoami',
+                if not name or name in ('common_instructions', 'common_bars_reference', 'common_whoami',
                             'common_report_send', 'common_chart_send') or name.startswith('tool_search'):
                     continue
                 result = '\n'.join(item['text'] for item in (block.get('content') or [])

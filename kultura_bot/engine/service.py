@@ -102,7 +102,7 @@ from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 from kultura_bot import links, rich_demo, settings
-from kultura_bot.engine import agent, claude, config, formatting, gateway, journal, progress, providers, report_text, rich, tools
+from kultura_bot.engine import agent, astra, claude, config, formatting, journal, progress, providers, report_text, rich, tools
 from kultura_bot.engine.site import SiteError
 from kultura_bot.engine.store import is_telegram_chat, msk_day, msk_now
 from kultura_bot.engine import telegram_io
@@ -155,7 +155,7 @@ def _help_text() -> str:
             f'/{settings.REPORT_COMMAND} вопрос — отчёт: полный разбор на странице (графики, таблицы), в чат — '
             'выжимка с кнопкой «Открыть отчёт». Так же — «Отчёт: вопрос».\n'
             f'{fast}'
-            '/model — выбрать модель для следующих вопросов.\n'
+            '/model — модель OpenAI и уровень рассуждения для ваших вопросов.\n'
             '/new — начать новый диалог: прошлый разговор я забуду.\n\n'
             'Графики приходят с кнопкой «Открыть интерактивно», пояснение расчёта — «Как считается». '
             'Вернуться к прошлой работе — ответьте на моё сообщение с отчётом или графиком («Ответить»).\n\n'
@@ -202,10 +202,10 @@ NEW_DIALOG_TEXT = 'Начинаю новый диалог.'
 INTERRUPTED_TEXT = 'Ответ на прошлый вопрос прервался: сервер перезапускался. Повторите вопрос, пожалуйста.'
 RESTARTING_TEXT = 'Сервер перезапускается — повторите вопрос через минуту.'
 STOPPED_TEXT = 'Остановил. Уточните вопрос — отвечу заново.'
-RESUME_QUESTION = ('Продолжи тот же вопрос с сохранённого шага. '
-                   'Используй уже полученные результаты и заверши запрос пользователя.')
-GATEWAY_CHECKPOINT = {'role': 'assistant', 'content': [{'type': 'text', 'text': (
-    'Шлюз временно не дал завершить ответ. Предыдущие вызовы инструментов уже выполнены. '
+# Ход прерванного вопроса (связь с моделью, лимит расходов) сохраняется с этой пометкой в конце: на
+# «Продолжи» модель видит полученные данные и не повторяет уже выполненные вызовы.
+PARTIAL_CHECKPOINT = {'role': 'assistant', 'content': [{'type': 'text', 'text': (
+    'Ответ на этот вопрос прервался. Предыдущие вызовы инструментов уже выполнены. '
     'При продолжении используй их сохранённые результаты, не повторяй выполненные действия.')}]}
 STOPPING_TEXT = 'Останавливаю: доделаю текущий шаг и дальше не пойду.'
 RICH_OFF_TEXT = 'Новый вид ответов выключен в настройках бота (RICH_MESSAGES в kultura_bot/settings.py).'
@@ -223,6 +223,10 @@ WEB_RETRY_S = 30                        # сайт не ответил на «е
 # это значит для человека и как продолжить; пауза дольше DIALOG_IDLE_MINUTES — без пометки).
 FINGERPRINT_NOTICE = ('Бот обновился и не помнит переписку до этого вопроса. Продолжить прошлую работу — '
                       'ответьте на её сообщение.')
+# Вопрос задан другой моделью OpenAI, чем прошлые ответы диалога (выбор модели, 2026-12-15): зашифрованные
+# рассуждения одной модели другой не передаются — разговор с моделью начинается заново.
+MODEL_CHANGED_NOTICE = ('Модель сменилась — она не видит переписку до этого вопроса. Продолжить прошлую работу — '
+                        'ответьте на её сообщение.')
 LONG_DIALOG_NOTICE = ('Переписка стала слишком длинной: бот начал её заново и не помнит сообщения до этого '
                       'вопроса. Продолжить прошлую работу — ответьте на её сообщение.')
 
@@ -300,35 +304,6 @@ def person_key(actor: Optional[Dict[str, Any]]) -> str:
     if actor.get('user_id') not in (None, ''):
         return f'user:{actor["user_id"]}'
     return str(actor.get('tg_user_id') or '')
-
-
-def checkpoint_digest(messages):
-    encoded = json.dumps(messages, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def checkpoint_question_start(messages):
-    """Find the human question behind this checkpoint, across automatic continuations of that question."""
-    for i in range(len(messages) - 1, -1, -1):
-        message = messages[i]
-        if message.get('role') != 'user':
-            continue
-        blocks = message.get('content') or []
-        if isinstance(blocks, str):
-            return i
-        if any(b.get('type') == 'tool_result' for b in blocks):
-            continue
-        if i and messages[i - 1] == GATEWAY_CHECKPOINT and any(
-                b.get('text', '').endswith(RESUME_QUESTION) for b in blocks):
-            continue
-        return i
-    return len(messages)
-
-
-def checkpoint_model(messages):
-    return next((block.get('model') for msg in reversed(messages) if msg.get('role') == 'assistant'
-                 for block in msg.get('content') or () if isinstance(block, dict)
-                 and block.get('type') == 'provider_state' and block.get('provider') == 'claudehub'), None)
 
 
 WEB_FILE_KINDS = ('image', 'pdf', 'table', 'text')
@@ -420,7 +395,6 @@ class WebOut:
     def __init__(self, svc: 'Service', job: Dict[str, Any]):
         self.svc = svc
         self.web_question = job['web_id']
-        self.recovery = job.get('recovery') or {}
         self.payload: Dict[str, Any] = {}
         self.said: List[str] = []
 
@@ -453,13 +427,6 @@ class WebOut:
                     shown=shown or ('\n'.join(self.said) if status != 'done' else ''),
                     cost_usd=round(float(getattr(spend, 'usd', 0.0) or 0.0), 6),
                     steps=int(getattr(spend, 'steps', 0) or 0), fast_steps=int(getattr(spend, 'fast_steps', 0) or 0))
-        if self.recovery:
-            body['recovery_attempt'] = self.recovery['checkpoint']
-            if self.recovery.get('write_report'):
-                body['write_report'] = True
-            body['cost_usd'] = max(body['cost_usd'], self.recovery['cost_usd'])
-            body['steps'] = max(body['steps'], self.recovery['steps'])
-            body['fast_steps'] = max(body['fast_steps'], self.recovery['fast_steps'])
         if status == 'done' and self.said:
             body['notice'] = ' '.join([body.get('notice') or ''] + self.said).strip()
         self.svc.web_finish(self.web_question, body)
@@ -566,7 +533,7 @@ class Service:
         """Что не должно попасть в текст ошибки для чата и страницы."""
         cfg = self.config or {}
         return (self.token, self.key, getattr(self.site, 'key', ''),
-                cfg.get('openai_key', ''), cfg.get('anthropic_key', ''), cfg.get('claudehub_key', ''))
+                cfg.get('openai_key', ''), cfg.get('anthropic_key', ''))
 
     def set_status(self, state: str, detail: str = '', *, claude_error: Optional[str] = None) -> None:
         with self.status_lock:
@@ -653,7 +620,7 @@ class Service:
         if not key:
             self.key = ''
             self.model_selection = selected
-            label = {'openai': 'OpenAI', 'claudehub': 'ClaudeHub'}.get(selected.provider, 'Claude')
+            label = 'OpenAI' if selected.provider == 'openai' else 'Claude'
             self.set_status('waiting', f'нет ключа {label} API: вставьте его на странице «Доступ агентов»')
             return False
         if self.config.get('paused'):
@@ -922,7 +889,8 @@ class Service:
                  if isinstance(f, dict) and isinstance(f.get('n'), int) and f.get('kind') in WEB_FILE_KINDS]
         job = {
             'kind': 'web', 'web_id': qid, 'chat_id': chat_id, 'message': {}, 'chat_type': 'web', 'source': 'web',
-            'text': found['question'], 'model': found.get('model') or '', 'mode': 'report' if found.get('mode') == 'report' else 'answer',
+            'text': found['question'], 'model': str(found.get('model') or ''), 'effort': str(found.get('effort') or ''),
+            'mode': 'report' if found.get('mode') == 'report' else 'answer',
             'fast': bool(found.get('fast')), 'history': found.get('history') or [], 'files': files,
             'asked_ts': float(found.get('asked_ts') or time.time()),
             'actor': {'tg_user_id': '', 'user_id': actor.get('user_id'), 'login': str(actor.get('login') or ''),
@@ -940,8 +908,6 @@ class Service:
                        message={'message_id': dest['message_id'], 'from': {'id': int(tg)}},
                        reply_to=dest['message_id'] if source == 'button' or not private else None)
             job['actor'] = dict(actor)
-        elif found.get('recovery'):
-            job['recovery'] = found['recovery']
         return job
 
     def web_finish(self, qid: str, body: Dict[str, Any]) -> bool:
@@ -1273,7 +1239,6 @@ class Service:
                 self.store.get_meta('research:unconfirmed') != json.dumps([chat_id, event_id])):
             self.enqueue(chat_id, job)
             return
-        from kultura_bot.engine import gateway
         tg = str(job['actor']['tg_user_id'])
         message = job['message']
         reply = message.get('reply_to_message') or {}
@@ -1283,9 +1248,9 @@ class Service:
                 'reply_to_message_id': reply.get('message_id') or 0}
         if reply and self._from_bot(reply):
             body['reply_hint'] = self.reply_block(chat_id, message)
-        chosen = self.store.get_meta('model:' + tg)
-        if chosen in gateway.MODELS:
-            body['model'] = chosen
+        model, effort = self.model_choice(tg)
+        if model:
+            body.update(model=model, effort=effort)
         uploads = []
         if message.get('photo'):
             uploads.append((max(message['photo'], key=lambda p: p.get('file_size') or 0), 'photo.jpg'))
@@ -1306,11 +1271,6 @@ class Service:
     # ---------------------------------------------------------------- очередь
 
     def enqueue(self, chat_id: str, job: Dict[str, Any]) -> None:
-        if job.get('kind') != 'web':
-            from kultura_bot.engine import gateway
-            chosen = self.store.get_meta('model:' + str(job.get('actor', {}).get('tg_user_id') or ''))
-            if chosen in gateway.MODELS:
-                job.setdefault('model', chosen)
         job.setdefault('asked_ts', time.time())          # журнал: когда пришёл вопрос (ждал ли очереди)
         if job.get('kind') not in ('new', 'rich'):
             # Вопрос записан сразу ('queued'): остановка, пока он ждёт очереди, не потеряет его
@@ -1392,6 +1352,73 @@ class Service:
             {'text': rich_demo.CHOICE_RICH, 'callback_data': 'fmt:rich'},
             {'text': rich_demo.CHOICE_PLAIN, 'callback_data': 'fmt:plain'}]]})
 
+    # ---------------------------------------------------------------- /model: модель OpenAI и уровень (2026-12-15)
+
+    def model_choice(self, tg_user_id: str) -> tuple:
+        """Выбор человека из /model: (модель, уровень) из каталога settings.OPENAI_MODELS или ('', '') —
+        как в настройках бота. Модель убрали из каталога или ключа OpenAI нет — выбор не действует."""
+        model = self.store.get_meta('model:' + str(tg_user_id)) or ''
+        if model not in settings.OPENAI_MODELS or not (self.config or {}).get('openai_key'):
+            return '', ''
+        effort = self.store.get_meta('effort:' + str(tg_user_id)) or ''
+        return model, providers.fit_effort(model, effort) if effort in settings.MODEL_EFFORTS else ''
+
+    def model_text(self, tg_user_id: str) -> str:
+        model, effort = self.model_choice(tg_user_id)
+        if not model:
+            current = self.model_selection
+            label = astra.label(current.model) if current.provider == 'openai' else 'Claude'
+            return f'Сейчас — как в настройках бота: {label}, {settings.EFFORT_LABELS.get(current.effort, current.effort).lower()}.'
+        level = settings.EFFORT_LABELS[effort].lower() if effort else 'уровень из настроек бота'
+        return f'Сейчас: {astra.label(model)}, {level}.'
+
+    def model_menu(self, chat_id: str, tg_user_id: str) -> None:
+        """Шаг 1: модели с ценой вход / выход за 1 млн токенов (settings.OPENAI_MODELS)."""
+        if not (self.config or {}).get('openai_key'):
+            self.tg.send_plain(chat_id, 'Выбор модели недоступен: в настройках бота нет ключа OpenAI.')
+            return
+        price = lambda value: f'${value:g}'.replace('.', ',')     # noqa: E731 — как на /research: $0,1
+        buttons = [[{'text': f"{m['label']} · {price(m['input'])} / {price(m['output'])}", 'callback_data': 'model:' + mid}]
+                   for mid, m in settings.OPENAI_MODELS.items()]
+        buttons.append([{'text': 'Как в настройках бота', 'callback_data': 'model:-'}])
+        self.tg.send_plain(chat_id, 'Модель для ваших следующих вопросов. ' + self.model_text(tg_user_id) +
+                           '\nЦена — $ за 1 млн токенов, вход / выход.', reply_markup={'inline_keyboard': buttons})
+
+    def model_callback(self, callback_id: str, data: str, chat_id: str, tg_user_id: str, message_id) -> None:
+        """«model:<id>» — показать уровни этой модели; «effort:<id>:<уровень>» — запомнить выбор;
+        «model:-» — вернуть настройку бота."""
+        kind, _, rest = data.partition(':')
+        model, _, effort = rest.partition(':')
+        if kind == 'model' and model == '-':
+            self.store.set_meta('model:' + tg_user_id, '')
+            self.store.set_meta('effort:' + tg_user_id, '')
+            self.tg.answer_callback(callback_id, 'Как в настройках бота')
+            if message_id:
+                self.tg.edit_plain(chat_id, message_id, 'Модель для ваших вопросов: ' + self.model_text(tg_user_id))
+            return
+        entry = settings.OPENAI_MODELS.get(model)
+        if entry is None or (kind == 'effort' and effort not in entry['efforts']):
+            self.tg.answer_callback(callback_id, 'Этой модели больше нет в списке — откройте /model заново')
+            return
+        if not (self.config or {}).get('openai_key'):
+            self.tg.answer_callback(callback_id, 'В настройках бота нет ключа OpenAI')
+            return
+        if kind == 'model':
+            self.tg.answer_callback(callback_id)
+            if message_id:
+                self.tg.edit_plain(chat_id, message_id, f"Модель: {entry['label']}. Уровень рассуждения — ниже.")
+            buttons = [[{'text': settings.EFFORT_LABELS[e], 'callback_data': f'effort:{model}:{e}'}]
+                       for e in entry['efforts']]
+            self.tg.send_plain(chat_id, f"{entry['label']}: уровень рассуждения. Выше — дольше и дороже "
+                                        '(рассуждения оплачиваются как выход).', reply_markup={'inline_keyboard': buttons})
+            return
+        self.store.set_meta('model:' + tg_user_id, model)
+        self.store.set_meta('effort:' + tg_user_id, effort)
+        text = f"{entry['label']}, {settings.EFFORT_LABELS[effort].lower()}"
+        self.tg.answer_callback(callback_id, 'Для новых вопросов: ' + text)
+        if message_id:
+            self.tg.edit_plain(chat_id, message_id, f'Для ваших следующих вопросов: {text}. Поменять — /model.')
+
     def set_format(self, chat_id: str, fmt: str, tg_user_id: str, *, edit_message_id: Optional[int] = None,
                    callback_id: str = '') -> None:
         """Выбор вида ответов (кнопка под примерами или «/rich on|off») -> сайт; ответ в чат."""
@@ -1414,17 +1441,6 @@ class Service:
         if edit_message_id is not None and self.tg.edit_plain(chat_id, edit_message_id, text):
             return
         self.tg.send_plain(chat_id, text)
-
-    def model_menu(self, chat_id, tg_user_id):
-        from kultura_bot.engine import gateway
-        if not (self.config or {}).get('claudehub_key') and not gateway.api_key():
-            self.tg.send_plain(chat_id, 'Выбор моделей пока не подключён: добавьте ключ ClaudeHub в настройках бота.')
-            return
-        selected = self.store.get_meta('model:' + str(tg_user_id))
-        label = gateway.LABELS.get(selected or self.model_selection.model, 'по настройке сервиса')
-        buttons = [[{'text': item['label'], 'callback_data': 'model:' + item['id']}] for item in gateway.choices()]
-        self.tg.send_plain(chat_id, 'Модель для ваших следующих вопросов: ' + label,
-                           reply_markup={'inline_keyboard': buttons})
 
     # ---------------------------------------------------------------- кнопки и «Остановить»
 
@@ -1460,18 +1476,8 @@ class Service:
             from kultura_bot.engine import history
             history.callback(self, query, chat_id, tg_user_id, chat.get('type') == 'private')
             return
-        if data.startswith('model:'):
-            from kultura_bot.engine import gateway
-            chosen = data[len('model:'):]
-            if chosen not in gateway.MODELS:
-                self.tg.answer_callback(callback_id, 'Неизвестная модель')
-                return
-            if not (self.config or {}).get('claudehub_key') and not gateway.api_key():
-                self.tg.answer_callback(callback_id, 'Ключ ClaudeHub не настроен')
-                return
-            self.store.set_meta('model:' + str(tg_user_id), chosen)
-            self.tg.answer_callback(callback_id, 'Для новых вопросов: ' + gateway.LABELS[chosen])
-            self.model_menu(chat_id, tg_user_id)
+        if data.startswith(('model:', 'effort:')):
+            self.model_callback(callback_id, data, chat_id, tg_user_id, message.get('message_id'))
             return
         if data in ('fmt:rich', 'fmt:plain'):
             self.set_format(chat_id, data[4:], tg_user_id, edit_message_id=message.get('message_id'),
@@ -1828,7 +1834,7 @@ class Service:
             return result, reason.strip()[:300] or 'сайт не ответил'
         return dataclasses.replace(result, text=''), 'auto'
 
-    def question_limit(self, report_mode: bool, user: str = '', already_spent: float = 0.0) -> float:
+    def question_limit(self, report_mode: bool, user: str = '') -> float:
         """Предел расхода на этот вопрос: обычный или отчёта, но не больше остатка дня этого человека
         (USER_DAILY_BUDGET_USD) и всех (DAILY_BUDGET_USD, если задан) минус DAILY_RESERVE_USD — вопрос
         завершается ответом (страницей) раньше дневной остановки."""
@@ -1840,7 +1846,7 @@ class Service:
             rests.append(settings.USER_DAILY_BUDGET_USD - self.store.spent_by(user))
         for rest in rests:
             # Остаток дня не меньше цента: 0 значил бы «без предела».
-            left = already_spent + max(rest - settings.DAILY_RESERVE_USD, 0.01)
+            left = max(rest - settings.DAILY_RESERVE_USD, 0.01)
             limit = min(limit, left) if limit else left
         return limit
 
@@ -1866,8 +1872,7 @@ class Service:
         """Finalize the work already paid for. A failure of the writer must preserve the original checkpoint."""
         agent.check_stop(ctx)
         evidence = report_text.evidence_messages(current)
-        long_wait = getattr(failure.cause, 'retry_after', 0) > settings.GATEWAY_MAX_RETRY_WAIT_S
-        if evidence and not long_wait and self._daily_budget_left(ctx.user):
+        if evidence and self._daily_budget_left(ctx.user):
             try:
                 written = self.write_from_evidence(client, ctx, evidence, failure.messages)
             except agent.Stopped:
@@ -1886,7 +1891,7 @@ class Service:
         text = '\n\n'.join(filter(None, [
             'Частичный результат. Итоговый вывод по вопросу составить не удалось.', draft, sources,
             'Чтобы продолжить по сохранённым данным, напишите «Продолжи» в этой беседе.']))
-        return agent.TurnResult(text=text, messages=[*failure.messages, GATEWAY_CHECKPOINT],
+        return agent.TurnResult(text=text, messages=[*failure.messages, PARTIAL_CHECKPOINT],
                                 notes=['question_budget', 'partial'])
 
     def answer(self, chat_id: str, job: Dict[str, Any]) -> None:
@@ -1894,8 +1899,14 @@ class Service:
         (WebOut, 2026-11-09): разговор, инструменты, агенты, пределы и журнал — одни и те же."""
         # Одно чтение конфигурации: смена ключа/модели в ready не меняет этот вопрос.
         config_snapshot = dict(self.config or {})
-        if job.get('model'):
-            config_snapshot.update(provider='claudehub', model=job['model'], effort='xhigh', agent_effort='xhigh')
+        if job.get('kind') != 'web' and 'model' not in job:     # вопрос из Telegram: выбор человека в /model
+            job['model'], job['effort'] = self.model_choice((job.get('actor') or {}).get('tg_user_id') or '')
+        if job.get('model') in settings.OPENAI_MODELS:
+            # Модель и уровень, выбранные для вопроса (меню на /research, /model в Telegram): вопрос и его
+            # агенты идут в OpenAI; уровень не выбран — из настроек бота (providers.fit_effort подгонит).
+            config_snapshot.update(provider='openai', model=job['model'])
+            if job.get('effort') in settings.MODEL_EFFORTS:
+                config_snapshot.update(effort=job['effort'], agent_effort=job['effort'])
         selected = providers.selection(config_snapshot) if config_snapshot else self.model_selection
         key = providers.api_key(config_snapshot, selected) if config_snapshot else self.key
         question_secrets = self._secrets() + (key,)
@@ -1942,14 +1953,12 @@ class Service:
         report_mode = job.get('mode') == 'report'
         mode = 'report' if report_mode else 'answer'
         asker = person_key(actor) or person_key(job['actor'])
-        recovery = job.get('recovery') or {}
-        writing = bool(recovery.get('write_report'))
-        limit = self.question_limit(report_mode, asker, already_spent=recovery.get('cost_usd', 0.0))
-        spend = agent.Spend(limit=limit, usd=recovery.get('cost_usd', 0.0), steps=recovery.get('steps', 0),
-                            fast_steps=recovery.get('fast_steps', 0))
+        writing = False                            # ответ дописан по сохранённым данным (лимит вопроса исчерпан)
+        limit = self.question_limit(report_mode, asker)
+        spend = agent.Spend(limit=limit)
         rich_view = False if web else self.chat_rich(destination)
         stop = threading.Event()                   # «Остановить»: у черновика Telegram или на странице сайта
-        fast = bool(job.get('fast')) and settings.FAST_MODE and selected.provider != 'claudehub'      # «/fast …» — этот вопрос и его агенты
+        fast = bool(job.get('fast')) and settings.FAST_MODE      # «/fast …» — этот вопрос и его агенты
         ctx = tools.ToolContext(site=self.site, chat_id=destination, allowed=catalog.bot.toolset.names, spend=spend,
                                 report_mode=report_mode, stop=stop, user=asker, fast=fast,
                                 web_question=job['web_id'] if web else '')
@@ -1967,7 +1976,7 @@ class Service:
                                    tool_typical=self._tool_typical(), titles=catalog.titles,
                                    is_finishing=lambda: ctx.report_only)
         tracker.stats_mode = stats_mode
-        tracker.use_default_history = selected.provider not in ('openai', 'claudehub')
+        tracker.use_default_history = selected.provider != 'openai'
         ctx.progress = tracker
         reporter = out.reporter(tracker, mode=mode, job_id=job_id, rich_view=rich_view, stop=stop)
         try:
@@ -1978,8 +1987,7 @@ class Service:
             user_content = [{'type': 'text', 'text': f'{header}\n{reply}{job["text"] or "(без текста)"}'
                                                      f'{web_files_line(job.get("files")) if archived else ""}'}]
             if archived:
-                if not recovery:
-                    user_content += self._web_files(job, out)
+                user_content += self._web_files(job, out)
             else:
                 files = self._files(message)
                 document = message.get('document') or {}
@@ -1992,38 +2000,22 @@ class Service:
                 user_content += files
 
             persona = catalog.bot
-            # An operator may have matched a still-retained document to this exact finished
-            # question after the normal idle interval. Read it before normal cache maintenance.
-            reviewed = writing and recovery.get('source_finished_ts')
-            retained = self.store.get_dialog(chat_id) if reviewed else None
-            if archived and retained is None:
+            if archived:
                 self.store.prune_dialogs('web:', settings.DIALOG_IDLE_MINUTES * 60)
-            dialog = retained or self.store.get_dialog(chat_id)
+            dialog = self.store.get_dialog(chat_id)
             notice = ''
-            recent_review = False
-            if recovery:
-                recent_review = (retained is not None and abs(retained['last_ts'] - reviewed) <= 5
-                                 and 0 <= time.time() - recovery['reviewed_ts'] < settings.DIALOG_IDLE_MINUTES * 60)
-                if (selected.provider != 'claudehub' or not dialog or dialog['fingerprint'] != persona.fingerprint
-                        or dialog['messages'][-1:] != [GATEWAY_CHECKPOINT]
-                        or checkpoint_digest(dialog['messages']) != recovery['checkpoint']
-                        or (job.get('model') or checkpoint_model(dialog['messages'])) != selected.model
-                        or (time.time() - dialog['last_ts'] > settings.DIALOG_IDLE_MINUTES * 60 and not recent_review)):
-                    raise ValueError('Сохранённый шаг этой беседы уже недоступен. Продолжение остановлено.')
-                if spend.at_limit() and not writing:
-                    raise agent.BudgetExceeded('Лимит расходов этого вопроса уже исчерпан.')
-                user_content = [{'type': 'text', 'text': f'{header}\n{RESUME_QUESTION}'}]
             if dialog is not None:
-                # Only the explicit continuation of a saved gateway failure can reuse a large
-                # history that was already sent on this question. New topics keep the usual cap.
-                resume_checkpoint = (selected.provider == 'claudehub'
-                                     and (recovery or (job.get('text') or '').strip().casefold() == 'продолжи')
-                                     and dialog['messages'][-1:] == [GATEWAY_CHECKPOINT])
+                # «Продолжи» после прерванного вопроса продолжает сохранённый ход целиком, даже длинный:
+                # данные за него уже оплачены. Новая тема — с обычным пределом длины диалога.
+                resume_checkpoint = ((job.get('text') or '').strip().casefold() == 'продолжи'
+                                     and dialog['messages'][-1:] == [PARTIAL_CHECKPOINT])
                 idle = time.time() - dialog['last_ts'] > settings.DIALOG_IDLE_MINUTES * 60
-                if idle and not recent_review:
+                if idle:
                     dialog = None                      # молча: прошлую работу продолжают ответом на неё
                 elif dialog['fingerprint'] != persona.fingerprint:
                     notice, dialog = FINGERPRINT_NOTICE, None
+                elif selected.provider == 'openai' and astra.dialog_model(dialog['messages']) not in (None, selected.model):
+                    notice, dialog = MODEL_CHANGED_NOTICE, None
                 elif (selected.provider != 'openai' and not resume_checkpoint and
                       len(str(dialog['messages'])) > settings.DIALOG_MAX_CHARS):
                     notice, dialog = LONG_DIALOG_NOTICE, None
@@ -2052,29 +2044,22 @@ class Service:
                                            header=agent_header, on_usage=self.add_usage)
                 finally:
                     tracker.agent_done()
-            if writing:
-                evidence = report_text.evidence_messages(history[checkpoint_question_start(history):])
-                if not web or not report_mode or not evidence:
-                    raise ValueError('В сохранённых шагах нет данных для оформления отчёта.')
-                result = self.write_from_evidence(client, ctx, evidence, history[:-1])
-            else:
-                ctx.run_agent = run_agent
-                try:
-                    result = agent.run_turn(client, system_text=persona.system, tool_list=persona.toolset.defs,
-                                            history=history, user_content=user_content, ctx=ctx, store=self.store,
-                                            max_rounds=settings.REPORT_MAX_TOOL_ROUNDS if report_mode else None,
-                                            on_usage=self.add_usage, fast=ctx.fast)
-                except agent.InterruptedGatewayTurn as exc:
-                    if not spend.at_limit():
-                        raise
-                    agent.check_stop(ctx)
-                    if ctx.reports_sent or ctx.charts_sent:
-                        result = agent.TurnResult(text='', messages=exc.messages, notes=['question_budget'])
-                    else:
-                        start = checkpoint_question_start(history) if recovery else len(history)
-                        current = [m for m in exc.messages[start:] if m != GATEWAY_CHECKPOINT]
-                        result = self.finish_budget_interruption(client, ctx, exc, current)
-                        writing = report_mode
+            ctx.run_agent = run_agent
+            try:
+                result = agent.run_turn(client, system_text=persona.system, tool_list=persona.toolset.defs,
+                                        history=history, user_content=user_content, ctx=ctx, store=self.store,
+                                        max_rounds=settings.REPORT_MAX_TOOL_ROUNDS if report_mode else None,
+                                        on_usage=self.add_usage, fast=ctx.fast)
+            except agent.InterruptedTurn as exc:
+                if not spend.at_limit():
+                    raise
+                agent.check_stop(ctx)
+                if ctx.reports_sent or ctx.charts_sent:
+                    result = agent.TurnResult(text='', messages=exc.messages, notes=['question_budget'])
+                else:
+                    current = [m for m in exc.messages[len(history):] if m != PARTIAL_CHECKPOINT]
+                    result = self.finish_budget_interruption(client, ctx, exc, current)
+                    writing = report_mode
             if report_mode and not ctx.reports_sent:
                 result, path = self.finish_report(client, persona, ctx, result, job['text'], saved_data=writing)
                 error = 'report: ' + REPORT_PATHS.get(path, path)
@@ -2089,26 +2074,18 @@ class Service:
             # «Остановить»: диалог не пишется — следующий вопрос продолжает разговор до этого.
             status, error, shown = 'error', 'stopped', STOPPED_TEXT
             out.stopped(stop_notice)
-        except agent.InterruptedGatewayTurn as exc:
+        except agent.InterruptedTurn as exc:
             status, error = 'error', f'server: {exc}'
             if isinstance(exc.cause, agent.BudgetExceeded):
                 error, shown = 'budget', str(exc)
             else:
-                shown = str(exc).rstrip('.') + '. Шлюз временно недоступен.'
+                shown = str(exc).rstrip('.') + '. Модель временно недоступна.'
             try:
-                checkpoint = [*exc.messages, GATEWAY_CHECKPOINT]
+                checkpoint = [*exc.messages, PARTIAL_CHECKPOINT]
                 self.store.save_dialog(chat_id, persona.fingerprint, started_at, checkpoint, turns + 1)
             except Exception:
                 log.exception('[BOT] не удалось сохранить ход прерванного вопроса')
             else:
-                if (web and not writing and (job.get('model') or checkpoint_model(checkpoint)) == selected.model
-                        and not ctx.cards and not stop.is_set() and (not limit or spend.usd < limit)):
-                    temporary = isinstance(exc.cause, gateway.TemporaryGatewayError)
-                    if temporary and exc.cause.retry_after <= settings.GATEWAY_MAX_RETRY_WAIT_S and not recovery:
-                        out.payload['retry_checkpoint'] = checkpoint_digest(checkpoint)
-                    elif (report_mode and (not temporary or exc.cause.retry_after <= settings.GATEWAY_MAX_RETRY_WAIT_S)
-                          and report_text.evidence_messages(checkpoint)):
-                        out.payload['report_checkpoint'] = checkpoint_digest(checkpoint)
                 shown += ' Выполненные шаги сохранены.'
                 if error != 'budget':
                     if report_mode and web:
@@ -2149,9 +2126,6 @@ class Service:
             self.store.finish_job(job_id, status, error)
             outcome = {'budget': 'budget', 'stopped': 'stopped'}.get(error, status)
             out.done(outcome, '' if outcome in ('budget', 'stopped') else error, shown, spend=spend)
-            attempt_spend = (dataclasses.replace(spend, usd=spend.usd-recovery['cost_usd'],
-                             steps=spend.steps-recovery['steps'], fast_steps=spend.fast_steps-recovery['fast_steps'])
-                             if recovery else spend)
             self._journal(entry, status=outcome, error='' if outcome in ('budget', 'stopped') else error,
-                          shown=shown, ctx=ctx, tracker=tracker, spend=attempt_spend, result=result,
+                          shown=shown, ctx=ctx, tracker=tracker, spend=spend, result=result,
                           started_ts=started_ts)

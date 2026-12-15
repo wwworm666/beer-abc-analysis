@@ -2519,12 +2519,14 @@ def test_menu_fits_telegram_and_every_command_works():
             assert formatting.menu_data(question) == formatting.MENU_PREFIX + question, 'влез в 64 байта целиком'
     sections = [item['command'] for item in settings.MENU if item.get('questions')]
     assert sections == ['sales', 'stock', 'staff', 'content'], 'по команде на каждый раздел сайта'
-    assert set(names) - set(sections) == {settings.REPORT_COMMAND, settings.FAST_COMMAND, 'model', 'history', 'new', 'help'}, \
+    assert set(names) - set(sections) == {settings.REPORT_COMMAND, settings.FAST_COMMAND, 'model', 'history', 'new',
+                                          'help'}, \
         'остальные бот и так знает'
     assert telegram_io.menu_commands() == [{'command': i['command'], 'description': i['description']}
                                            for i in settings.MENU if settings.FAST_MODE or i['command'] != settings.FAST_COMMAND]
     assert all('/' + command in service.HELP_TEXT for command in sections)
     assert '/rich' in service.HELP_TEXT, 'вид ответов — в справке, не в меню'
+    assert '/model' in service.HELP_TEXT, 'модель OpenAI и уровень рассуждения (2026-12-15)'
 
 
 def test_menu_is_set_on_start_and_only_when_changed(bot):
@@ -2599,3 +2601,43 @@ def test_old_menu_check_retries_when_telegram_is_silent(bot):
     bot.env.store.set_meta(f'menu_cleared:{bot.svc._bot_key()}', '')
     assert bot.svc.sync_profile()['menu'] == 'Telegram не ответил'
     assert bot.svc.status['profile'] == 'не обновился: меню — Telegram не ответил', 'через час — ещё раз'
+
+
+# ------------------------------------------------------------------ /model (2026-12-15)
+
+def test_model_command_picks_openai_model_then_effort(bot):
+    bot.svc.handle_update(message('/model'))
+    assert 'нет ключа OpenAI' in bot.tg.sent[-1][1], 'без ключа OpenAI выбирать не из чего'
+    bot.env.site.cfg.update(openai_key='sk-astra')
+    bot.svc.refresh_config(force=True)
+    bot.svc.handle_update(message('/model'))
+    assert 'как в настройках бота' in bot.tg.sent[-1][1] and 'вход / выход' in bot.tg.sent[-1][1]
+    rows = bot.tg.plain_markups[-1]['inline_keyboard']
+    assert [r[0]['callback_data'] for r in rows] == ['model:' + m for m in settings.OPENAI_MODELS] + ['model:-']
+    assert rows[1][0]['text'] == 'GPT-6.2 Sol · $2 / $10', 'цена за 1 млн токенов: вход / выход'
+    assert rows[3][0]['text'] == 'GPT-6 Luna · $0,1 / $0,5', 'дробная цена — с запятой, как на /research'
+    assert all(len(r[0]['callback_data'].encode()) <= 64 for r in rows)
+
+    bot.svc.handle_update(callback('model:gpt-6.2-sol'))
+    assert bot.tg.edits[-1][2].startswith('Модель: GPT-6.2 Sol')
+    efforts = bot.tg.plain_markups[-1]['inline_keyboard']
+    assert [r[0]['callback_data'] for r in efforts] == ['effort:gpt-6.2-sol:' + e for e in ('low', 'medium', 'high', 'xhigh')]
+    assert bot.svc.model_choice(OWNER_TG) == ('', ''), 'выбор — после уровня'
+
+    bot.svc.handle_update(callback('effort:gpt-6.2-sol:high'))
+    assert bot.tg.callbacks[-1] == ('cb1', 'Для новых вопросов: GPT-6.2 Sol, высокое')
+    assert bot.svc.model_choice(OWNER_TG) == ('gpt-6.2-sol', 'high')
+    assert bot.svc.model_choice('777') == ('', ''), 'выбор — у каждого свой'
+    bot.svc.handle_update(callback('effort:gpt-6.2-sol:max'))
+    assert 'больше нет в списке' in bot.tg.callbacks[-1][1] and bot.svc.model_choice(OWNER_TG)[1] == 'high'
+    bot.svc.handle_update(callback('model:gpt-4o'))
+    assert 'больше нет в списке' in bot.tg.callbacks[-1][1]
+
+    bot.env.site.cfg.update(openai_key='')
+    bot.svc.refresh_config(force=True)
+    assert bot.svc.model_choice(OWNER_TG) == ('', ''), 'ключ OpenAI убрали — вопросы идут как в настройках'
+    bot.env.site.cfg.update(openai_key='sk-astra')
+    bot.svc.refresh_config(force=True)
+    bot.svc.handle_update(callback('model:-'))
+    assert bot.svc.model_choice(OWNER_TG) == ('', '') and 'как в настройках бота' in bot.tg.edits[-1][2]
+    assert bot.client.calls == [], 'меню — без запросов к модели'

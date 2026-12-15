@@ -1,5 +1,66 @@
 # Changelog
 
+### 2026-12-15 (5) — ClaudeHub: файлы вырезаны и отложены в архив, не удалены
+
+| Что | Почему | Где | Что сломается при неверной правке |
+|---|---|---|---|
+| 13 файлов ClaudeHub перенесены `git mv` в `docs/archive/claudehub/` с прежней раскладкой: модули шлюза и локального поиска (`kultura_bot/engine/gateway*.py`, `local_search.py`), скрипты `scripts/claudehub_*.py`, шесть тестов, прежняя документация `docs/kultura-claudehub.md`; туда же — README с описью и `tests/test_research_page_gateway_recovery.py` из zip. `claudehub.zip` остался, его README обновлён | Владелец: «пока всё в архив, не удаляй — просто деактивируй, вырежи и отложи». На прежнем месте тесты шлюза собирал CI (`pytest tests`) и они падали — деплой бы не прошёл; модули попадали на сервер бота с папкой `kultura_bot/` | `docs/archive/claudehub/`, `docs/archive/claudehub.zip`, `docs/archive/kultura-claudehub.md` | Вернуть файлы в `tests/` без общего кода ClaudeHub — CI падает, автодеплой останавливается |
+| Ссылки старых записей CHANGELOG на `kultura-claudehub.md` ведут в архив | Файл переехал | `docs/CHANGELOG.md` | — |
+
+### 2026-12-15 (4) — Турбо снова включено: молния и /fast
+
+| Что | Почему | Где | Что сломается при неверной правке |
+|---|---|---|---|
+| `FAST_MODE = True`: молния у поля вопроса на `/research` и `/fast` в меню и справке Telegram — быстрый режим для одного вопроса и его агентов, как до 2026-11-17 | Владелец: «а турбо x2 скорость». Выключали 2026-11-17 вместе с меню ClaudeHub | `kultura_bot/settings.py` | Включить быстрый режим умолчанием (а не по молнии / `/fast`) — каждый ответ снова вдвое дороже |
+| У моделей OpenAI турбо — Fast mode (`service_tier: "fast"`): по прайсу OpenAI (таблица Fast, сверено 2026-12-15) он есть у всех пяти моделей меню и стоит ровно ×2 обычной цены, в том числе при входе длиннее 272 000 токенов — множитель один (`FAST_PRICE_MULTIPLIER`). Ultrafast (×3–×6, часть моделей, WebSocket) не используется | Проверить, что ×2 верно для каждой модели, а не только для GPT-6 Astra | `kultura_bot/settings.py` (комментарий), `kultura_bot/engine/astra.py` (без изменений) | — |
+| Подсказка молнии и справка страницы одни для Claude и OpenAI: «до 2,5 раза быстрее, в 2 раза дороже» (так пишут оба); флаг шаблона `openai_mode` убран | Раньше у OpenAI было просто «Быстрый режим» | `templates/research.html`, `routes/research.py` | — |
+| Тесты: молния в разметке и в браузере (подсказка, включение, сброс после отправки, `fast` у вопроса и пометка «БЫСТРО»), вопрос с выбранной моделью и молнией — `service_tier: "fast"` и цена ×2 этой модели (снимок с датой в ответе) | Закрепить турбо с моделями OpenAI | `tests/test_research_page.py`, `tests/test_kultura_astra.py` | — |
+| Документация | Documentation First | `docs/kultura-astra.md` («Быстрый режим»), `docs/research-page.md` (раздел 11), `docs/kultura-bot.md`, `.claude/INDEX.md` | — |
+
+### 2026-12-15 (3) — Выбор модели OpenAI и уровня рассуждения
+
+| Что | Почему | Где | Что сломается при неверной правке |
+|---|---|---|---|
+| Каталог моделей OpenAI для выбора на вопрос: `OPENAI_MODELS` — GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Luna (текущие модели со страницы моделей OpenAI) и GPT-6 Astra (модель бота с 2026-11-16); у каждой подпись, цены за 1 млн токенов (вход, чтение кэша, запись кэша, выход) и уровни рассуждения. `EFFORT_LABELS` — названия уровней. `OPENAI_LONG_CONTEXT_TOKENS` / `OPENAI_LONG_INPUT_X` / `OPENAI_LONG_OUTPUT_X` — надбавка за вход длиннее 272 000 токенов. `OPENAI_PRICES_CHECKED` — дата сверки | Решение владельца: «сохраним возможность выбора модели и уровня рассуждения из официального списка OpenAI». Цены и уровни — developers.openai.com, сверено 2026-12-15; `none` не предлагаем (не для цепочек инструментов), `max` у GPT-6.2 Sol не подтверждён | `kultura_bot/settings.py` | Модель не из каталога не принимается: `providers.selection` и `web.choice` отказывают, цена без каталога — `ValueError`, а не ноль |
+| Цена шага OpenAI — по прайсу своей модели (`astra.cost_usd(usage, speed, model)`); снимок с датой — цена своей модели (`astra.catalog_model`); модель ответа хранится в `provider_state` (`model`) | Цены моделей различаются в 100 раз (Luna $0,10 против Astra $10 за вход) | `kultura_bot/engine/astra.py`, `kultura_bot/engine/providers.py` | Общая цена Astra для всех моделей завысила бы расход дешёвых моделей и остановила бы вопросы по пределу раньше времени |
+| `providers.fit_effort`: уровень из списка модели, иначе ближайший ниже, иначе самый низкий; применяется к уровню бота и агентов | У моделей разные наборы уровней; запрос с неподдерживаемым уровнем OpenAI отклонит | `kultura_bot/engine/providers.py`, `static/js/research.js` (та же подгонка в меню) | — |
+| `/research`: меню «модель и уровень» слева от глубины ответа (только при ключе OpenAI), с ценой и свёрнутым «Как считается стоимость»; выбор помнит браузер; вопрос хранит `model` и `effort` (новая колонка `bot_web_questions.effort`); `POST /api/research/ask` принимает `model`, `effort` | Выбор на сайте | `routes/research.py`, `templates/research.html`, `static/js/research.js`, `static/research.css`, `kultura_bot/web.py` (`choice`) | — |
+| Telegram: команда `/model` (меню и справка) — модели с ценой и «Как в настройках бота», затем уровни; выбор у каждого свой (meta `model:<tg id>`, `effort:<tg id>`); вопрос из Telegram берёт его в `Service.answer`, через общую историю — передаёт сайту | Выбор в Telegram, как на сайте | `kultura_bot/engine/service.py` (`model_menu`, `model_callback`, `model_choice`), `kultura_bot/settings.py` (`MENU`), `kultura_bot/telegram_history.py` | — |
+| Модель вопроса меняет в снимке настроек провайдера, модель и уровень бота и агентов; смена модели посреди беседы начинает новый диалог с пометкой `MODEL_CHANGED_NOTICE` | Зашифрованные рассуждения и сжатие контекста одной модели другой не передать | `kultura_bot/engine/service.py`, `kultura_bot/engine/astra.py` (`dialog_model`, `state_model`) | Отправка чужого `provider_state` другой модели — ошибка OpenAI на каждом вопросе беседы |
+| Тесты: цены всех моделей и надбавка за длинный вход, `fit_effort`, отказ модели не из каталога, модель диалога, вопрос с выбранной моделью в Telegram и на сайте (модель, уровень, цена, новый диалог), `/model` по шагам, проверка выбора на сайте, меню на странице и в браузере (уровень после пункта Claude, меню не выходит за экран) | Закрепить выбор | `tests/test_kultura_astra.py`, `tests/test_kultura_bot.py`, `tests/test_research_page.py` | — |
+| Документация | Documentation First | `docs/kultura-astra.md` («Выбор модели на вопрос», «Стоимость»), `docs/research-page.md` (раздел 11), `docs/kultura-bot.md` («Команды»), `.claude/INDEX.md` | — |
+
+Модель по умолчанию не менялась: `OPENAI_MODEL = 'gpt-6-astra'`. OpenAI сейчас называет флагманом
+GPT-6.3 Astra — она дешевле ($8 / $40 против $10 / $50); переключение по умолчанию — отдельным решением.
+
+### 2026-12-15 (2) — ClaudeHub в архив, бот снова на официальном ключе OpenAI
+
+| Что | Почему | Где | Что сломается при неверной правке |
+|---|---|---|---|
+| Посредник ClaudeHub убран из бота kultura.research: модуль шлюза, его поток, локальный поиск функций `kultura_find_tools`, повторы шлюза (`GATEWAY_RETRY_DELAYS_S`, `GATEWAY_MAX_RETRY_WAIT_S`), скрипты сравнения моделей. Код и тесты — в `docs/archive/claudehub.zip` | Решение владельца: «медленное, с кучей ошибок и сомнительной безопасностью». Журнал за 30 дней: 9 ошибок из 34 вопросов, все у посредника; шаг модели 67–147 с против ~10 с напрямую | `kultura_bot/engine/providers.py`, `agent.py`, `tools.py`, `report_text.py`, `settings.py`; архив `docs/archive/claudehub.zip` | — |
+| Провайдеры — только `anthropic` и `openai`. Прежняя настройка `claudehub` читается как OpenAI (GPT-6 Astra); сайт при первом чтении настроек переписывает её на `openai` и стирает сохранённый ключ ClaudeHub (`credentials.forget_claudehub`); ключ ClaudeHub больше не принимается и не уходит серверу бота | «Возвращаемся на официальный токен OpenAI»; ключ посредника не должен лежать в базе | `kultura_bot/credentials.py`, `kultura_bot/engine/providers.py` (`LEGACY_PROVIDERS`), `routes/mcp.py`, `templates/admin_mcp.html`, `static/js/admin_mcp.js` | Без перевода `claudehub` → `openai` бот после выкладки остался бы на несуществующем подключении и молчал |
+| Выбор модели убран: меню моделей в поле вопроса `/research`, команда `/model` и её кнопки в Telegram, поле `model` в вопросе | Модель одна — из настроек бота | `routes/research.py`, `templates/research.html`, `static/js/research.js`, `static/research.css`, `kultura_bot/engine/service.py`, `kultura_bot/settings.py` (`MENU`), `kultura_bot/web.py`, `kultura_bot/telegram_history.py` | — |
+| Автопродолжение вопроса после сбоя посредника убрано: очередь `research_recovery` / `research_report_writing`, поля `retry_checkpoint`, `report_checkpoint`, `recovery`, параметры `resume`, `write_report` у `/api/bot/web/next`. Таблицы удаляются при первом открытии базы; вопрос, ждавший в них, закрывается текстом `web.CLAUDEHUB_GONE_TEXT` | Очередь существовала только из-за обрывов посредника | `kultura_bot/web.py`, `routes/bot_api.py`, `kultura_bot/engine/site.py`, `kultura_bot/engine/service.py` | Без закрытия такой вопрос остался бы в очереди без продолжения |
+| Общее для любой модели осталось: обрыв связи с моделью (соединение, HTTP 502–504) после исчерпания предела вопроса — ответ по полученным данным или частичный результат; шаги сохраняются с пометкой `service.PARTIAL_CHECKPOINT` (было `GATEWAY_CHECKPOINT`), «Продолжи» продолжает с них даже при длинном диалоге. `agent.InterruptedGatewayTurn` → `agent.InterruptedTurn`, `gateway.GatewayError` → `agent.ModelStepError` | Оплаченная работа не должна пропадать при любом провайдере | `kultura_bot/engine/agent.py`, `kultura_bot/engine/service.py` | Потеря пометки сломает «Продолжи» после обрыва |
+| Тесты: удалены тесты шлюза (в архиве); тесты прерванного вопроса — на обрыв соединения и HTTP 502 без шлюза; новые `test_claudehub_removed_choice_becomes_openai_and_key_is_erased`, `test_claudehub_recovery_queue_is_dropped_and_its_waiting_question_closed`; меню Telegram без `/model` | Закрепить уборку и перевод на OpenAI | `tests/test_research_page.py`, `tests/test_kultura_bot_site.py`, `tests/test_kultura_bot.py`, `tests/test_kultura_report_evidence.py`, `tests/conftest.py` | — |
+| Документация: `docs/kultura-claudehub.md` → `docs/archive/kultura-claudehub.md` с вердиктом и цифрами журнала; урок «Посредник к ИИ-моделям»; Research — раздел 1 (обрыв связи с моделью); Astra — настройка `claudehub` | Documentation First | `docs/archive/kultura-claudehub.md`, `docs/lessons.md`, `docs/research-page.md`, `docs/kultura-astra.md`, `.claude/INDEX.md` | — |
+
+После выкладки: на `/admin/mcp`, раздел бота, должен быть сохранён ключ OpenAI и выбран OpenAI.
+Ключ в личном кабинете ClaudeHub стоит отозвать; переменную окружения `ClaudeHub` на сервере сайта, если
+она задана, код больше не читает — её можно удалить.
+
+### 2026-12-15 — Поиск полей iiko объясняет пустой результат
+
+| Что | Почему | Где | Что сломается при неверной правке |
+|---|---|---|---|
+| Пустой поиск по каталогу полей (`GET /api/explorer/columns`, MCP `analytics_explorer_columns`) приходит с `empty_hint` — почему пусто и где искать. Неизвестная категория `tag` — плюс `tags` (все категории каталога); поля по `q` есть, но фильтр `tag` их убрал — плюс `fields_without_tag` (до 20, `EMPTY_HINT_FIELDS_MAX`); полей по `q` нет — подсказка, что названия блюд, баров, сотрудников ищут в значениях поля (`analytics_explorer_values`), с полями из `VALUE_LOOKUP_FIELDS`. `fields` остаётся результатом запроса как есть | Журнал бота 2026-12-10: Astra передала `tag=". "`, получила пустой каталог, затем искала название пива среди полей и ответила «уточните период» вместо цифр. Решение владельца: модели должно быть легче, но без жёстких сценариев — сайт честно говорит, что не так, решает модель | `core/olap_catalog.py` (`Catalog.tags`, `Catalog.empty_hint`, `to_json`, `VALUE_LOOKUP_FIELDS`) | Подмена `fields` найденным без фильтра скроет ошибку запроса от модели; потеря `empty_hint` вернёт немой пустой список, который модель читает как «данных нет» |
+| `tag` сравнивается без учёта регистра и пробелов по краям («блюда» = «Блюда») | Та же категория в другом регистре давала пустой каталог | `core/olap_catalog.py` (`to_json`) | — |
+| Описание инструмента `analytics_explorer_columns`: каталог — поля, а не значения; что значат `empty_hint`, `tags`, `fields_without_tag`; `tag` необязательный | Модель читает описание до вызова | `core/mcp/tools/analytics.py` | — |
+| Тесты: `test_catalog_empty_search_explains_why_and_where_to_look` (все три причины, регистр, проводки), маршрут с `tag=.` в `test_routes_report_values_columns_presets` | Закрепить живой случай | `tests/test_olap_constructor.py` | — |
+| Документация: «Каталог полей» — поиск и таблица причин, Changelog; урок «Пустой ответ инструмента без причины ИИ-модель читает как «данных нет»» | Documentation First | `docs/explorer.md`, `docs/lessons.md`, `.claude/INDEX.md` | — |
+
+Страница конструктора `q` и `tag` не передаёт — её каталог не меняется.
+
 ### 2026-12-14 (5) — Карточка «KPI» в ряду «Лояльность и KPI»
 
 | Что | Почему | Где | Что сломается при неверной правке |
@@ -196,7 +257,7 @@
 Рабочий адаптер ClaudeHub получает длинные ответы Claude потоком. Поиск передаёт
 краткие страницы каталога. Сайт может продолжить прерванный вопрос с сохранёнными
 результатами и прежним бюджетом. Условия продолжения и учёт затрат описаны в
-[документации подключения](kultura-claudehub.md).
+[документации подключения](archive/kultura-claudehub.md).
 
 ### 2026-12-02 — общая история бесед kultura.research
 
@@ -209,7 +270,7 @@
 
 Повтор ограничен одним шагом модели, уже выполненные инструменты и доставленные отчёты
 сохраняются. При длительном сбое диалог можно продолжить с полученными результатами.
-Условия повторов и продолжения описаны в [документации подключения](kultura-claudehub.md).
+Условия повторов и продолжения описаны в [документации подключения](archive/kultura-claudehub.md).
 
 ### 2026-11-22 — командный доступ Культура OS 1.1.0
 
@@ -289,14 +350,14 @@
 - Живой Astra Chat Completions: выбор 14 функций -> справочник баров через MCP ->
   правильный итог за два вызова модели. Рабочий провайдер пока не переключён.
 - Исправлена трактовка некорректного принудительного Responses-теста; зафиксирован
-  повтор с required и границы выводов в `docs/kultura-claudehub.md`.
+  повтор с required и границы выводов в `docs/kultura-claudehub.md` (с 2026-12-15 — `docs/archive/claudehub/docs/kultura-claudehub.md`).
 
 ### 2026-11-17 — подготовка ClaudeHub, проверка совместимости
 
 - Добавлены отдельный ключ и метаданные четырёх разрешённых моделей шлюза,
   валидация его тарифов и ошибок внутри HTTP 200. SDK допускают явный base_url.
 - Живые проверки обнаружили отличия штатного поиска инструментов; переход
-  не активирован до решения о совместимости. Подробности: `docs/kultura-claudehub.md`.
+  не активирован до решения о совместимости. Подробности: `docs/kultura-claudehub.md` (с 2026-12-15 — `docs/archive/claudehub/docs/kultura-claudehub.md`).
 
 
 ### 2026-11-17 — финальная проверка интерфейса и выпуск Astra
