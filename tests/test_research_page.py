@@ -1139,6 +1139,7 @@ def test_model_menu_on_the_page_only_with_openai_key(web_app, monkeypatch):
     assert (q['model'], q['effort']) == ('gpt-6-luna', 'low')
 
 
+@browser_only
 def test_model_picker_in_browser(web_app, monkeypatch):
     from playwright.sync_api import sync_playwright
     from werkzeug.serving import make_server
