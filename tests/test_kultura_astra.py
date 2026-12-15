@@ -449,3 +449,90 @@ def test_astra_timing_does_not_mix_models_efforts_or_speed(env):
     assert 'оцениваю время' in tracker.draft_lines()[1]
     tracker.durations = [20, 30, 40, 50, 60]
     assert tracker.estimate()[0] == 40
+
+
+# ------------------------------------------------------------------ выбор модели OpenAI (2026-12-15)
+
+def test_openai_catalog_prices_follow_each_model():
+    """Цены — settings.OPENAI_MODELS (developers.openai.com, проверено OPENAI_PRICES_CHECKED)."""
+    usage = {'input_tokens': 10_000, 'output_tokens': 1_000, 'cache_read_input_tokens': 0,
+             'cache_creation_input_tokens': 0}
+    assert astra.cost_usd(usage, model='gpt-6.2-sol') == .03, 'пример из docstring: (10 000×2 + 1 000×10)/1e6'
+    assert astra.cost_usd(usage, model='gpt-6.3-astra') == .12
+    assert astra.cost_usd(usage, model='gpt-6.1-terra') == .015
+    assert astra.cost_usd(usage, model='gpt-6-luna') == .0015
+    assert astra.cost_usd(usage) == astra.cost_usd(usage, model='gpt-6-astra') == .15, 'по умолчанию — OPENAI_MODEL'
+    assert astra.cost_usd(usage, 'fast', 'gpt-6.2-sol') == .06
+    assert astra.cost_usd(usage, model='gpt-6.2-sol-2026-11-01') == .03, 'снимок с датой — цена своей модели'
+    long = dict(usage, input_tokens=272_001)
+    assert astra.cost_usd(long, model='gpt-6.2-sol') == pytest.approx((272_001 * 2 * 2 + 1_000 * 10 * 1.5) / 1e6)
+    with pytest.raises(ValueError):
+        astra.cost_usd(usage, model='gpt-5')
+    for mid, entry in settings.OPENAI_MODELS.items():
+        assert set(entry['efforts']) <= set(settings.MODEL_EFFORTS) and 'none' not in entry['efforts']
+        assert entry['label'] and entry['note'] and 0 < entry['cached'] < entry['input'] < entry['output']
+        assert astra.catalog_model(mid) == mid
+    assert astra.catalog_model('gpt-6') is None and astra.catalog_model('') is None
+
+
+def test_effort_fits_the_model_and_unknown_model_is_refused():
+    assert providers.fit_effort('gpt-6.2-sol', 'max') == 'xhigh', 'у Sol «max» не подтверждён'
+    assert providers.fit_effort('gpt-6.2-sol', 'high') == 'high'
+    assert providers.fit_effort('gpt-6.3-astra', 'max') == 'max'
+    selected = providers.selection({'provider': 'openai', 'model': 'gpt-6.2-sol', 'effort': 'max', 'agent_effort': 'max'})
+    assert (selected.model, selected.effort, selected.agent_effort) == ('gpt-6.2-sol', 'xhigh', 'xhigh')
+    with pytest.raises(ValueError):
+        providers.selection({'provider': 'openai', 'model': 'gpt-4o'})
+
+
+def test_dialog_model_reads_provider_state():
+    assert astra.dialog_model([]) is None
+    assert astra.dialog_model([{'role': 'assistant', 'content': [text('Claude')]}]) is None
+    old = {'type': 'provider_state', 'provider': 'openai', 'version': 1, 'output': []}
+    assert astra.dialog_model([{'role': 'assistant', 'content': [old]}]) == 'gpt-6-astra', 'до 2026-12-15 — GPT-6 Astra'
+    new = dict(old, model='gpt-6.1-terra-2026-10-01')
+    assert astra.dialog_model([{'role': 'assistant', 'content': [old]},
+                               {'role': 'assistant', 'content': [new]}]) == 'gpt-6.1-terra'
+    normalized = astra.normalize(response(output_text('Итог')))
+    assert normalized.content[0]['model'] == settings.OPENAI_MODEL
+
+
+@pytest.mark.parametrize('web', [False, True])
+def test_chosen_model_reaches_openai_and_new_model_starts_new_dialog(bot, web):
+    """Модель и уровень вопроса (меню /research, /model в Telegram) — для вопроса и его агентов; цена —
+    по прайсу этой модели; прежний диалог другой модели не продолжается (её reasoning зашифрован)."""
+    from test_kultura_bot import message
+    from test_research_page import web_job, TID
+    chat_id = 'web:' + TID if web else OWNER_TG
+    persona = bot.svc.get_catalog().bot
+    state = {'type': 'provider_state', 'provider': 'openai', 'version': 1, 'output': [], 'model': 'gpt-6-astra'}
+    bot.env.store.save_dialog(chat_id, persona.fingerprint, '2026-12-15T10:00:00+03:00',
+                             [{'role': 'user', 'content': [text('Прошлый вопрос')]},
+                              {'role': 'assistant', 'content': [state, text('Прошлый ответ: 1234')]}], 1)
+    bot.env.site.cfg.update(openai_key='sk-astra')           # бот на Claude, ключ OpenAI сохранён
+    bot.svc.refresh_config(force=True)
+    bot.svc.ready()
+    sol = response(output_text('**Итог:** 42'))
+    sol['model'] = 'gpt-6.2-sol'
+    client = FakeResponses(sol)
+    used = []
+    bot.svc.client_factory = None
+    bot.env.monkeypatch.setattr(providers, 'client_for',
+                                lambda key, selected: used.append((key, selected)) or providers.BoundClient(client, selected))
+    if web:
+        bot.env.site.web_queue.append(web_job(question='Продолжи', model='gpt-6.2-sol', effort='max'))
+        bot.svc.take_web_job()
+        body = bot.env.site.web_finished[-1][1]
+        assert body['answer'] == '**Итог:** 42'
+    else:
+        bot.env.store.set_meta('model:' + OWNER_TG, 'gpt-6.2-sol')
+        bot.env.store.set_meta('effort:' + OWNER_TG, 'max')
+        bot.svc.handle_update(message('Продолжи'))
+        assert any(service.MODEL_CHANGED_NOTICE in s[1] for s in bot.tg.sent)
+    assert [k for k, _ in used] == ['sk-astra'] and used[0][1].provider == 'openai'
+    assert client.calls[0]['model'] == 'gpt-6.2-sol' and client.calls[0]['reasoning']['effort'] == 'xhigh'
+    assert 'Прошлый ответ: 1234' not in str(client.calls[0]['input']), 'другая модель — новый диалог'
+    record = bot.env.site.journal_records[-1]
+    assert record['model'] == 'gpt-6.2-sol' and record['provider'] == 'openai'
+    assert record['cost_usd'] == pytest.approx((1000 * 2 + 200 * 10) / 1e6, abs=1e-6), 'цена Sol, не Astra'
+    assert bot.client.calls == [], 'Claude не вызывался'

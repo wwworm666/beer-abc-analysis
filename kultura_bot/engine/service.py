@@ -102,7 +102,7 @@ from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 from kultura_bot import links, rich_demo, settings
-from kultura_bot.engine import agent, claude, config, formatting, journal, progress, providers, report_text, rich, tools
+from kultura_bot.engine import agent, astra, claude, config, formatting, journal, progress, providers, report_text, rich, tools
 from kultura_bot.engine.site import SiteError
 from kultura_bot.engine.store import is_telegram_chat, msk_day, msk_now
 from kultura_bot.engine import telegram_io
@@ -155,6 +155,7 @@ def _help_text() -> str:
             f'/{settings.REPORT_COMMAND} вопрос — отчёт: полный разбор на странице (графики, таблицы), в чат — '
             'выжимка с кнопкой «Открыть отчёт». Так же — «Отчёт: вопрос».\n'
             f'{fast}'
+            '/model — модель OpenAI и уровень рассуждения для ваших вопросов.\n'
             '/new — начать новый диалог: прошлый разговор я забуду.\n\n'
             'Графики приходят с кнопкой «Открыть интерактивно», пояснение расчёта — «Как считается». '
             'Вернуться к прошлой работе — ответьте на моё сообщение с отчётом или графиком («Ответить»).\n\n'
@@ -222,6 +223,10 @@ WEB_RETRY_S = 30                        # сайт не ответил на «е
 # это значит для человека и как продолжить; пауза дольше DIALOG_IDLE_MINUTES — без пометки).
 FINGERPRINT_NOTICE = ('Бот обновился и не помнит переписку до этого вопроса. Продолжить прошлую работу — '
                       'ответьте на её сообщение.')
+# Вопрос задан другой моделью OpenAI, чем прошлые ответы диалога (выбор модели, 2026-12-15): зашифрованные
+# рассуждения одной модели другой не передаются — разговор с моделью начинается заново.
+MODEL_CHANGED_NOTICE = ('Модель сменилась — она не видит переписку до этого вопроса. Продолжить прошлую работу — '
+                        'ответьте на её сообщение.')
 LONG_DIALOG_NOTICE = ('Переписка стала слишком длинной: бот начал её заново и не помнит сообщения до этого '
                       'вопроса. Продолжить прошлую работу — ответьте на её сообщение.')
 
@@ -884,7 +889,8 @@ class Service:
                  if isinstance(f, dict) and isinstance(f.get('n'), int) and f.get('kind') in WEB_FILE_KINDS]
         job = {
             'kind': 'web', 'web_id': qid, 'chat_id': chat_id, 'message': {}, 'chat_type': 'web', 'source': 'web',
-            'text': found['question'], 'mode': 'report' if found.get('mode') == 'report' else 'answer',
+            'text': found['question'], 'model': str(found.get('model') or ''), 'effort': str(found.get('effort') or ''),
+            'mode': 'report' if found.get('mode') == 'report' else 'answer',
             'fast': bool(found.get('fast')), 'history': found.get('history') or [], 'files': files,
             'asked_ts': float(found.get('asked_ts') or time.time()),
             'actor': {'tg_user_id': '', 'user_id': actor.get('user_id'), 'login': str(actor.get('login') or ''),
@@ -1148,6 +1154,9 @@ class Service:
             else:
                 self.tg.send_plain(chat_id, 'Общая история станет доступна после обновления сайта.')
             return
+        if command == 'model':
+            self.model_menu(chat_id, tg_user_id)
+            return
         if command == 'new':
             if shared:
                 body = {'chat_id': chat_id, 'tg_user_id': tg_user_id, 'event_id': f'm:{message["message_id"]}'}
@@ -1239,6 +1248,9 @@ class Service:
                 'reply_to_message_id': reply.get('message_id') or 0}
         if reply and self._from_bot(reply):
             body['reply_hint'] = self.reply_block(chat_id, message)
+        model, effort = self.model_choice(tg)
+        if model:
+            body.update(model=model, effort=effort)
         uploads = []
         if message.get('photo'):
             uploads.append((max(message['photo'], key=lambda p: p.get('file_size') or 0), 'photo.jpg'))
@@ -1340,6 +1352,73 @@ class Service:
             {'text': rich_demo.CHOICE_RICH, 'callback_data': 'fmt:rich'},
             {'text': rich_demo.CHOICE_PLAIN, 'callback_data': 'fmt:plain'}]]})
 
+    # ---------------------------------------------------------------- /model: модель OpenAI и уровень (2026-12-15)
+
+    def model_choice(self, tg_user_id: str) -> tuple:
+        """Выбор человека из /model: (модель, уровень) из каталога settings.OPENAI_MODELS или ('', '') —
+        как в настройках бота. Модель убрали из каталога или ключа OpenAI нет — выбор не действует."""
+        model = self.store.get_meta('model:' + str(tg_user_id)) or ''
+        if model not in settings.OPENAI_MODELS or not (self.config or {}).get('openai_key'):
+            return '', ''
+        effort = self.store.get_meta('effort:' + str(tg_user_id)) or ''
+        return model, providers.fit_effort(model, effort) if effort in settings.MODEL_EFFORTS else ''
+
+    def model_text(self, tg_user_id: str) -> str:
+        model, effort = self.model_choice(tg_user_id)
+        if not model:
+            current = self.model_selection
+            label = astra.label(current.model) if current.provider == 'openai' else 'Claude'
+            return f'Сейчас — как в настройках бота: {label}, {settings.EFFORT_LABELS.get(current.effort, current.effort).lower()}.'
+        level = settings.EFFORT_LABELS[effort].lower() if effort else 'уровень из настроек бота'
+        return f'Сейчас: {astra.label(model)}, {level}.'
+
+    def model_menu(self, chat_id: str, tg_user_id: str) -> None:
+        """Шаг 1: модели с ценой вход / выход за 1 млн токенов (settings.OPENAI_MODELS)."""
+        if not (self.config or {}).get('openai_key'):
+            self.tg.send_plain(chat_id, 'Выбор модели недоступен: в настройках бота нет ключа OpenAI.')
+            return
+        price = lambda value: f'${value:g}'.replace('.', ',')     # noqa: E731 — как на /research: $0,1
+        buttons = [[{'text': f"{m['label']} · {price(m['input'])} / {price(m['output'])}", 'callback_data': 'model:' + mid}]
+                   for mid, m in settings.OPENAI_MODELS.items()]
+        buttons.append([{'text': 'Как в настройках бота', 'callback_data': 'model:-'}])
+        self.tg.send_plain(chat_id, 'Модель для ваших следующих вопросов. ' + self.model_text(tg_user_id) +
+                           '\nЦена — $ за 1 млн токенов, вход / выход.', reply_markup={'inline_keyboard': buttons})
+
+    def model_callback(self, callback_id: str, data: str, chat_id: str, tg_user_id: str, message_id) -> None:
+        """«model:<id>» — показать уровни этой модели; «effort:<id>:<уровень>» — запомнить выбор;
+        «model:-» — вернуть настройку бота."""
+        kind, _, rest = data.partition(':')
+        model, _, effort = rest.partition(':')
+        if kind == 'model' and model == '-':
+            self.store.set_meta('model:' + tg_user_id, '')
+            self.store.set_meta('effort:' + tg_user_id, '')
+            self.tg.answer_callback(callback_id, 'Как в настройках бота')
+            if message_id:
+                self.tg.edit_plain(chat_id, message_id, 'Модель для ваших вопросов: ' + self.model_text(tg_user_id))
+            return
+        entry = settings.OPENAI_MODELS.get(model)
+        if entry is None or (kind == 'effort' and effort not in entry['efforts']):
+            self.tg.answer_callback(callback_id, 'Этой модели больше нет в списке — откройте /model заново')
+            return
+        if not (self.config or {}).get('openai_key'):
+            self.tg.answer_callback(callback_id, 'В настройках бота нет ключа OpenAI')
+            return
+        if kind == 'model':
+            self.tg.answer_callback(callback_id)
+            if message_id:
+                self.tg.edit_plain(chat_id, message_id, f"Модель: {entry['label']}. Уровень рассуждения — ниже.")
+            buttons = [[{'text': settings.EFFORT_LABELS[e], 'callback_data': f'effort:{model}:{e}'}]
+                       for e in entry['efforts']]
+            self.tg.send_plain(chat_id, f"{entry['label']}: уровень рассуждения. Выше — дольше и дороже "
+                                        '(рассуждения оплачиваются как выход).', reply_markup={'inline_keyboard': buttons})
+            return
+        self.store.set_meta('model:' + tg_user_id, model)
+        self.store.set_meta('effort:' + tg_user_id, effort)
+        text = f"{entry['label']}, {settings.EFFORT_LABELS[effort].lower()}"
+        self.tg.answer_callback(callback_id, 'Для новых вопросов: ' + text)
+        if message_id:
+            self.tg.edit_plain(chat_id, message_id, f'Для ваших следующих вопросов: {text}. Поменять — /model.')
+
     def set_format(self, chat_id: str, fmt: str, tg_user_id: str, *, edit_message_id: Optional[int] = None,
                    callback_id: str = '') -> None:
         """Выбор вида ответов (кнопка под примерами или «/rich on|off») -> сайт; ответ в чат."""
@@ -1396,6 +1475,9 @@ class Service:
         if data.startswith('hist:') and (self.config or {}).get('shared_history'):
             from kultura_bot.engine import history
             history.callback(self, query, chat_id, tg_user_id, chat.get('type') == 'private')
+            return
+        if data.startswith(('model:', 'effort:')):
+            self.model_callback(callback_id, data, chat_id, tg_user_id, message.get('message_id'))
             return
         if data in ('fmt:rich', 'fmt:plain'):
             self.set_format(chat_id, data[4:], tg_user_id, edit_message_id=message.get('message_id'),
@@ -1817,6 +1899,14 @@ class Service:
         (WebOut, 2026-11-09): разговор, инструменты, агенты, пределы и журнал — одни и те же."""
         # Одно чтение конфигурации: смена ключа/модели в ready не меняет этот вопрос.
         config_snapshot = dict(self.config or {})
+        if job.get('kind') != 'web' and 'model' not in job:     # вопрос из Telegram: выбор человека в /model
+            job['model'], job['effort'] = self.model_choice((job.get('actor') or {}).get('tg_user_id') or '')
+        if job.get('model') in settings.OPENAI_MODELS:
+            # Модель и уровень, выбранные для вопроса (меню на /research, /model в Telegram): вопрос и его
+            # агенты идут в OpenAI; уровень не выбран — из настроек бота (providers.fit_effort подгонит).
+            config_snapshot.update(provider='openai', model=job['model'])
+            if job.get('effort') in settings.MODEL_EFFORTS:
+                config_snapshot.update(effort=job['effort'], agent_effort=job['effort'])
         selected = providers.selection(config_snapshot) if config_snapshot else self.model_selection
         key = providers.api_key(config_snapshot, selected) if config_snapshot else self.key
         question_secrets = self._secrets() + (key,)
@@ -1924,6 +2014,8 @@ class Service:
                     dialog = None                      # молча: прошлую работу продолжают ответом на неё
                 elif dialog['fingerprint'] != persona.fingerprint:
                     notice, dialog = FINGERPRINT_NOTICE, None
+                elif selected.provider == 'openai' and astra.dialog_model(dialog['messages']) not in (None, selected.model):
+                    notice, dialog = MODEL_CHANGED_NOTICE, None
                 elif (selected.provider != 'openai' and not resume_checkpoint and
                       len(str(dialog['messages'])) > settings.DIALOG_MAX_CHARS):
                     notice, dialog = LONG_DIALOG_NOTICE, None

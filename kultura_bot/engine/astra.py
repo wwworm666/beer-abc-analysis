@@ -1,7 +1,11 @@
 """OpenAI Responses → контракт шагов существующего движка.
 
+Модели — каталог settings.OPENAI_MODELS (GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Luna,
+GPT-6 Astra): одинаковый протокол, свои цены и уровни рассуждения.
+
 История остаётся append-only. В блоке provider_state версии 1 храним исходные
-output items (reasoning, tool search, compaction, call IDs) для stateless Responses.
+output items (reasoning, tool search, compaction, call IDs) для stateless Responses
+и модель, которая их выдала (state_model): зашифрованные рассуждения другой модели не передаются.
 Текст и tool_use рядом — представление для общего исполнителя/старого адаптера.
 Старые Anthropic messages переводим без thinking signatures и серверного поиска.
 Все функции исполняет только tools.execute: Responses не получает удалённый MCP.
@@ -35,7 +39,13 @@ class ResponseError(RuntimeError):
     """Ошибка внутри потока/незавершённый ответ: никакие действия не исполняются."""
 
 
-def describe_error(exc, secrets=()):
+def label(model):
+    """«GPT-6.2 Sol» для модели каталога; иначе — сам идентификатор."""
+    entry = settings.OPENAI_MODELS.get(model or '')
+    return entry['label'] if entry else str(model or 'модели')
+
+
+def describe_error(exc, secrets=(), model=None):
     import openai
     if isinstance(exc, openai.APIStatusError):
         code = exc.status_code
@@ -47,7 +57,8 @@ def describe_error(exc, secrets=()):
         elif code == 402 or error_code in ('insufficient_quota', 'billing_hard_limit_reached'):
             kind, text = 'billing', 'Недостаточно средств или исчерпан лимит проекта OpenAI. Проверьте Billing.'
         elif code in (403, 404):
-            kind, text = 'denied', 'У проекта OpenAI нет доступа к GPT-6 Astra. Проверьте доступ к модели.'
+            kind, text = 'denied', (f'У проекта OpenAI нет доступа к {label(model or settings.OPENAI_MODEL)}. '
+                                    'Проверьте доступ к модели или выберите другую.')
         elif code == 429:
             kind, text = 'rate', 'OpenAI ограничил частоту запросов. Повторите через минуту.'
         elif code >= 500:
@@ -202,6 +213,8 @@ def normalize(response, definitions=()):
     if searches:
         raise ResponseError('OpenAI запросил клиентский поиск вместо настроенного серверного.')
     content = [{'type': 'provider_state', 'provider': 'openai', 'version': 1, 'output': output}]
+    if raw.get('model'):
+        content[0]['model'] = raw['model']
     calls, refused, truncated = False, False, False
     seen_calls = set()
     for item in output:
@@ -269,12 +282,50 @@ def create_message(client, build):
             raise
 
 
-def cost_usd(usage, speed=None):
-    """Astra: $10/$50, cache read $1, write $12.50 за M; длинный вход >272K: ×2/×1.5."""
+def catalog_model(model):
+    """Модель каталога для имени из ответа: точное совпадение или самое длинное начало с дефисом
+    (снимок «gpt-6.3-astra-2026-05-18» — это gpt-6.3-astra). Нет в каталоге — None: цена
+    неизвестна, нулём не считается."""
+    model = str(model or '')
+    if model in settings.OPENAI_MODELS:
+        return model
+    names = [name for name in settings.OPENAI_MODELS if model.startswith(name + '-')]
+    return max(names, key=len) if names else None
+
+
+def state_model(state):
+    """Модель, выдавшая сохранённые output items. Блоки до 2026-12-15 без поля — GPT-6 Astra:
+    другой модели OpenAI бот тогда не вызывал."""
+    return catalog_model(state.get('model')) or 'gpt-6-astra'
+
+
+def dialog_model(messages):
+    """Модель OpenAI последнего ответа диалога (None — ответов OpenAI в нём нет)."""
+    for message in reversed(messages or []):
+        if message.get('role') != 'assistant' or not isinstance(message.get('content'), list):
+            continue
+        for block in message['content']:
+            if isinstance(block, dict) and block.get('type') == 'provider_state' and block.get('provider') == 'openai':
+                return state_model(block)
+    return None
+
+
+def cost_usd(usage, speed=None, model=None):
+    """Цена шага по прайсу модели (settings.OPENAI_MODELS, $ за 1 млн токенов):
+
+    стоимость = (обычный_вход × input + кэш_чтение × cached + кэш_запись × cache_write) × L_in
+              + выход × output × L_out,   L_in = 2, L_out = 1.5, если весь вход > 272 000 токенов
+              (OPENAI_LONG_*), иначе 1; быстрый режим (service_tier fast) — всё × 2.
+    Пример GPT-6.2 Sol: 10 000 входа + 1 000 выхода = (10 000 × 2 + 1 000 × 10) / 1e6 = $0.03."""
+    name = catalog_model(model or settings.OPENAI_MODEL)
+    if name is None:
+        raise ValueError(f'Нет цены модели {model} в settings.OPENAI_MODELS')
+    price = settings.OPENAI_MODELS[name]
     normal = usage.get('input_tokens', 0)
     cached = usage.get('cache_read_input_tokens', 0)
     written = usage.get('cache_creation_input_tokens', 0)
-    long = normal + cached + written > 272_000
-    cost = (normal * 10 + cached + written * 12.5) * (2 if long else 1)
-    cost += usage.get('output_tokens', 0) * 50 * (1.5 if long else 1)
-    return round(cost * (2 if speed == 'fast' else 1) / 1_000_000, 6)
+    long = normal + cached + written > settings.OPENAI_LONG_CONTEXT_TOKENS
+    cost = ((normal * price['input'] + cached * price['cached'] + written * price['cache_write'])
+            * (settings.OPENAI_LONG_INPUT_X if long else 1))
+    cost += usage.get('output_tokens', 0) * price['output'] * (settings.OPENAI_LONG_OUTPUT_X if long else 1)
+    return round(cost * (settings.FAST_PRICE_MULTIPLIER if speed == 'fast' else 1) / 1_000_000, 6)

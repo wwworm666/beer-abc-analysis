@@ -33,13 +33,27 @@ def selection(config=None):
         raise ValueError('Неизвестный провайдер модели')
     model = (None if legacy else config.get('model')) or (
         settings.OPENAI_MODEL if provider == 'openai' else settings.MODEL)
-    if provider == 'openai' and model != settings.OPENAI_MODEL:
-        raise ValueError('Для OpenAI поддерживается модель ' + settings.OPENAI_MODEL)
+    if provider == 'openai' and model not in settings.OPENAI_MODELS:
+        raise ValueError('Модели OpenAI нет в каталоге бота (settings.OPENAI_MODELS): ' + str(model))
     effort = config.get('effort') or (settings.OPENAI_EFFORT if provider == 'openai' else settings.EFFORT)
     agent_effort = config.get('agent_effort') or effort
     if effort not in settings.MODEL_EFFORTS or agent_effort not in settings.MODEL_EFFORTS:
         raise ValueError('Неизвестное усилие модели')
+    if provider == 'openai':
+        effort, agent_effort = fit_effort(model, effort), fit_effort(model, agent_effort)
     return Selection(provider, model, effort, agent_effort)
+
+
+def fit_effort(model, wanted):
+    """Уровень рассуждения, который модель OpenAI принимает: wanted, если он в её списке
+    (settings.OPENAI_MODELS[model]['efforts']); иначе ближайший ниже по шкале MODEL_EFFORTS
+    (GPT-6.2 Sol и «max» -> «xhigh»); ниже нет — самый низкий из её списка."""
+    allowed = settings.OPENAI_MODELS[model]['efforts']
+    if wanted in allowed:
+        return wanted
+    scale = settings.MODEL_EFFORTS
+    lower = [e for e in allowed if wanted in scale and scale.index(e) < scale.index(wanted)]
+    return max(lower, key=scale.index) if lower else min(allowed, key=scale.index)
 
 
 def api_key(config, selected):
@@ -75,14 +89,15 @@ def check_key(key, selected):
 def describe_error(exc, selected, secrets=()):
     if selected.provider == 'openai':
         from kultura_bot.engine import astra
-        return astra.describe_error(exc, secrets)
+        return astra.describe_error(exc, secrets, selected.model)
     return claude.describe_error(exc, secrets)
 
 
 def cost_usd(client, model, usage, speed):
     if getattr(client, 'provider', '') == 'openai':
         from kultura_bot.engine import astra
-        return astra.cost_usd(usage, speed)
+        # Снимок с датой или незнакомое имя в ответе — по цене модели, которую запросили.
+        return astra.cost_usd(usage, speed, model if astra.catalog_model(model) else client.model)
     return claude.cost_usd(model, usage, speed)
 
 

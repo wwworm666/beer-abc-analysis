@@ -1085,3 +1085,99 @@ def test_page_in_browser(web_app, monkeypatch):
     finally:
         srv.shutdown()
     assert web.threads(1) == []
+
+
+# ------------------------------------------------------------------ модель и уровень рассуждения (2026-12-15)
+
+def test_model_choice_is_checked_and_reaches_the_engine(site_db, monkeypatch):
+    from kultura_bot import credentials, web
+    with pytest.raises(web.WebError, match='Ключ OpenAI'):
+        web.ask(ADMIN, 'Выручка вчера', model='gpt-6.2-sol', effort='high')
+    monkeypatch.setenv(credentials.OPENAI_ENV, 'sk-test')
+    with pytest.raises(web.WebError, match='нет уровня'):
+        web.ask(ADMIN, 'Выручка вчера', model='gpt-6.2-sol', effort='max')
+    with pytest.raises(web.WebError, match='Такой модели нет'):
+        web.ask(ADMIN, 'Выручка вчера', model='gpt-4o')
+    with pytest.raises(web.WebError, match='вместе с моделью'):
+        web.ask(ADMIN, 'Выручка вчера', effort='high')
+    asked = web.ask(ADMIN, 'Выручка вчера', model='gpt-6.2-sol', effort='high')
+    assert asked['model'] == 'gpt-6.2-sol' and asked['effort'] == 'high'
+    job = web.claim()
+    assert (job['model'], job['effort']) == ('gpt-6.2-sol', 'high')
+    plain = web.ask(ADMIN, 'Остатки')
+    assert (plain['model'], plain['effort']) == ('', ''), 'без выбора — как в настройках бота'
+
+
+def test_model_menu_on_the_page_only_with_openai_key(web_app, monkeypatch):
+    from kultura_bot import credentials
+    body = web_app.client.get('/research').get_data(as_text=True)
+    assert 'id="rsModelPicker"' not in body, 'без ключа OpenAI выбирать не из чего'
+    monkeypatch.setenv(credentials.OPENAI_ENV, 'sk-test')
+    body = web_app.client.get('/research').get_data(as_text=True)
+    assert 'id="rsModelPicker"' in body and 'data-storage-key="kultura.research.model.1"' in body
+    for mid, entry in bot_settings.OPENAI_MODELS.items():
+        assert f'data-model="{mid}"' in body and entry['label'] in body
+    assert '$2 / $10' in body.replace(',', '.') or '$2 / $10' in body, 'цена Sol: вход / выход за 1 млн'
+    assert 'data-model=""' in body and 'Claude Opus 5.5' in body, 'бот на Claude — пункт «настройка бота»'
+    assert '<summary>Как считается стоимость</summary>' in body
+    assert 'команда /model' in body, 'в справке страницы — где выбрать модель и что делает выбор'
+    assert body.index('id="rsModelBtn"') < body.index('id="rsEffortBtn"') < body.index('id="rsSend"')
+    r = web_app.client.post('/api/research/ask', json={'question': 'Выручка', 'model': 'gpt-6.2-sol', 'effort': 'max'})
+    assert r.status_code == 400 and 'нет уровня' in r.get_json()['error']
+    q = web_app.client.post('/api/research/ask', json={'question': 'Выручка', 'model': 'gpt-6-luna',
+                                                       'effort': 'low'}).get_json()['question']
+    assert (q['model'], q['effort']) == ('gpt-6-luna', 'low')
+
+
+def test_model_picker_in_browser(web_app, monkeypatch):
+    from playwright.sync_api import sync_playwright
+    from werkzeug.serving import make_server
+    from kultura_bot import credentials, web
+    monkeypatch.setenv(credentials.OPENAI_ENV, 'sk-test')
+    monkeypatch.setattr(web, 'engine_state', lambda now=None: {'ok': True, 'text': ''})
+    engine = web_app.app.test_client()
+    srv = make_server('127.0.0.1', 0, web_app.app, threaded=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{srv.server_port}'
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=CHROMIUM, headless=True)
+            page = browser.new_page(viewport={'width': 1280, 'height': 860}, device_scale_factor=2 if SHOTS else 1)
+            errors = []
+            page.on('pageerror', lambda exc: errors.append(str(exc)))
+            page.goto(base + '/research')
+            page.wait_for_selector('#rsModelBtn')
+            assert page.inner_text('#rsModelLabel').strip() == 'Claude Opus 5.5', 'по умолчанию — настройка бота'
+            page.click('#rsModelBtn')
+            page.wait_for_selector('#rsModelMenu', state='visible')
+            assert page.is_hidden('#rsModelEffortHead'), 'у Claude уровня здесь нет'
+            page.click('#rsModelMenu [data-model="gpt-6.3-astra"]')
+            assert page.is_visible('#rsModelMenu'), 'после модели — выбрать уровень'
+            assert page.get_attribute('#rsModelMenu [data-effort="xhigh"]', 'aria-checked') == 'true', \
+                'после пункта Claude — уровень из настроек бота, а не самый низкий'
+            box = page.locator('#rsModelMenu').bounding_box()
+            assert box['y'] >= 0 and box['y'] + box['height'] <= 860, 'меню не уходит за край экрана'
+            page.click('#rsModelMenu [data-effort="max"]')
+            page.wait_for_selector('#rsModelMenu', state='hidden')
+            assert page.inner_text('#rsModelLabel').strip() == 'GPT-6.3 Astra · максимальное'
+            page.click('#rsModelBtn')
+            page.click('#rsModelMenu [data-model="gpt-6.2-sol"]')
+            assert page.is_hidden('#rsModelMenu [data-effort="max"]'), 'у Sol «max» нет'
+            assert page.get_attribute('#rsModelMenu [data-effort="xhigh"]', 'aria-checked') == 'true', 'ближайший ниже'
+            if SHOTS:
+                page.locator('.rx-composer').screenshot(path=os.path.join(SHOTS, 'research-model.png'))
+            page.keyboard.press('Escape')
+            page.wait_for_selector('#rsModelMenu', state='hidden')
+            page.fill('#rsInput', 'Выручка вчера по барам')
+            page.keyboard.press('Enter')
+            page.wait_for_selector('.rx-turn .rx-run')
+            job = engine.get('/api/bot/web/next', headers=ENGINE).get_json()['job']
+            assert (job['model'], job['effort']) == ('gpt-6.2-sol', 'xhigh')
+            assert 'GPT-6.2 Sol' in page.inner_text('.rx-q-meta')
+            page.reload()
+            page.wait_for_selector('#rsModelBtn')
+            assert page.inner_text('#rsModelLabel').strip() == 'GPT-6.2 Sol · очень высокое', 'выбор помнит браузер'
+            assert not errors, errors
+            browser.close()
+    finally:
+        srv.shutdown()

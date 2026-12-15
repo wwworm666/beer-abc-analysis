@@ -146,7 +146,7 @@ def _ensure() -> None:
         return
     with db.write() as conn:
         columns = {row['name'] for row in conn.execute('PRAGMA table_info(bot_web_questions)')}
-        defaults = {'model': '', 'files': '[]', 'origin': 'web', 'tg_user_id': '', 'delivery': '{}',
+        defaults = {'model': '', 'effort': '', 'files': '[]', 'origin': 'web', 'tg_user_id': '', 'delivery': '{}',
                     'event_key': '', 'legacy_uid': '', 'unavailable_files': '[]'}
         for column, default in defaults.items():
             if column not in columns:
@@ -244,7 +244,7 @@ def _can_delete(actor, rows):
 
 
 def ask(user: Dict[str, Any], question: Any, *, mode: Any = 'answer', fast: Any = False,
-        thread_id: Any = None, files: Any = None, now: Optional[float] = None,
+        thread_id: Any = None, files: Any = None, model: Any = '', effort: Any = '', now: Optional[float] = None,
         request_id: str = '', delivery: Optional[dict] = None) -> Dict[str, Any]:
     """Register one turn. Re-delivery of the same transport event returns its original question."""
     actor = _reader(user)
@@ -261,6 +261,7 @@ def ask(user: Dict[str, Any], question: Any, *, mode: Any = 'answer', fast: Any 
             existing = conn.execute('SELECT qid FROM research_events WHERE event_key=?', (event_key,)).fetchone()
         if existing:
             return _registered(actor, existing['qid'])
+    model, effort = choice(model, effort)
     text = str(question if question is not None else '').strip()
     if not text:
         raise WebError('Напишите вопрос')
@@ -282,13 +283,34 @@ def ask(user: Dict[str, Any], question: Any, *, mode: Any = 'answer', fast: Any 
     except web_files.FileError as exc:
         raise WebError(str(exc)) from None
     try:
-        saved = _insert(actor, qid, text, mode, fast, thread_id, meta, now, '', delivery, event_key)
+        saved = _insert(actor, qid, text, mode, fast, thread_id, meta, now, model, effort, delivery, event_key)
     except BaseException:
         web_files.delete(qid)                    # вопрос не записан — и файлам незачем лежать
         raise
     if saved != qid:
         web_files.delete(qid)
     return _registered(actor, saved)
+
+
+def choice(model: Any, effort: Any) -> tuple:
+    """Модель и уровень рассуждения, выбранные для вопроса (меню у поля на /research, /model в Telegram).
+    Пусто — как в настройках бота. Модель — только из каталога settings.OPENAI_MODELS, уровень — только
+    из её списка; нужен сохранённый ключ OpenAI: вопрос с выбранной моделью идёт в OpenAI."""
+    from kultura_bot import credentials, settings
+    model = str(model or '').strip()
+    effort = str(effort or '').strip()
+    if not model:
+        if effort:
+            raise WebError('Уровень рассуждения выбирается вместе с моделью')
+        return '', ''
+    entry = settings.OPENAI_MODELS.get(model)
+    if entry is None:
+        raise WebError('Такой модели нет в списке OpenAI бота')
+    if effort and effort not in entry['efforts']:
+        raise WebError(f'У {entry["label"]} нет уровня рассуждения «{effort}»')
+    if not credentials.openai_key():
+        raise WebError('Ключ OpenAI не сохранён в настройках бота')
+    return model, effort
 
 
 def _registered(actor, qid):
@@ -318,7 +340,7 @@ def _telegram_thread(conn, delivery):
     return tid
 
 
-def _insert(user, qid, text, mode, fast, thread_id, meta, now, model, delivery, event_key):
+def _insert(user, qid, text, mode, fast, thread_id, meta, now, model, effort, delivery, event_key):
     from kultura_bot import history_import
     with db.write() as conn:
         if event_key:
@@ -339,11 +361,11 @@ def _insert(user, qid, text, mode, fast, thread_id, meta, now, model, delivery, 
         if active >= ACTIVE_MAX:
             raise WebError(f'Уже идут {active} вопроса — дождитесь ответа хотя бы на один')
         conn.execute('INSERT INTO bot_web_questions (id, thread_id, user_id, login, name, question, mode, fast, '
-                     'status, asked_ts, files, model, origin, tg_user_id, delivery, event_key) '
-                     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                     'status, asked_ts, files, model, effort, origin, tg_user_id, delivery, event_key) '
+                     'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                      (qid, thread_id, _author_id(user), str(user.get('login') or ''),
                       str(user.get('display_name') or user.get('login') or ''), text, mode, 1 if fast else 0,
-                      'queued', int(now), json.dumps(meta, ensure_ascii=False, separators=(',', ':')), model,
+                      'queued', int(now), json.dumps(meta, ensure_ascii=False, separators=(',', ':')), model, effort,
                       'telegram' if delivery else 'web', str(user.get('tg_user_id') or ''),
                       json.dumps(delivery or {}, ensure_ascii=False), event_key))
         if event_key:
@@ -612,7 +634,8 @@ def view(row: Dict[str, Any], actor=None) -> Dict[str, Any]:
     cards = [c for c in (_card_view(card) for card in row['cards']) if c is not None]
     done = row['status'] in FINAL
     return {
-        'id': row['id'], 'thread_id': row['thread_id'], 'question': row['question'], 'model': row['model'], 'mode': row['mode'],
+        'id': row['id'], 'thread_id': row['thread_id'], 'question': row['question'], 'model': row['model'],
+        'effort': row.get('effort') or '', 'mode': row['mode'],
         'name': row['name'] or row['login'], 'origin': row.get('origin') or 'web',
         'can_stop': bool(actor and active and _is_author(actor, row)), 'answer_text': row['answer'],
         'fast': bool(row['fast']), 'status': row['status'], 'active': active,
@@ -717,7 +740,8 @@ def claim(now: Optional[float] = None, *, shared: bool = False) -> Optional[Dict
             history = _history(conn, row['thread_id'], row['asked_ts'])
         return {
             'id': row['id'], 'thread_id': row['thread_id'], 'chat_id': chat_id(row['thread_id']),
-            'question': row['question'], 'model': row['model'], 'mode': row['mode'], 'fast': bool(row['fast']),
+            'question': row['question'], 'model': row['model'], 'effort': row['effort'], 'mode': row['mode'],
+            'fast': bool(row['fast']),
             'asked_at': _iso(row['asked_ts']), 'asked_ts': int(row['asked_ts']),
             'actor': actor, 'origin': row['origin'], 'delivery': json.loads(row['delivery']),
             'history': history,

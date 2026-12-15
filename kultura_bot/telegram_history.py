@@ -90,5 +90,6 @@ def dispatch(action, data):
                 'reply_to_message_id': int(data.get('reply_to_message_id') or 0), 'source_kind': source,
                 'reply_hint': str(data.get('reply_hint') or '')[:web.QUESTION_MAX]}
     item = web.ask(actor, data.get('question'), mode=data.get('mode', 'answer'), fast=bool(data.get('fast')),
+                   model=data.get('model') or '', effort=data.get('effort') or '',
                    request_id=event, delivery=delivery, files=data.get('files'))
     return {'question': {key: item[key] for key in ('id', 'thread_id', 'status')}}

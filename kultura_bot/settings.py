@@ -77,9 +77,49 @@ TELEGRAM_USERNAMES = ('ivanwiwkin', 'pk_kvvo', 'Chappssful')
 # claude-sonnet-5-5 вдвое дешевле, claude-haiku-5-5 — в сорок раз, но слабее на задачах
 # в много шагов. Цены — PRICES_PER_MTOK ниже.
 MODEL = 'claude-opus-5-5'
-OPENAI_MODEL = 'gpt-6-astra'
+OPENAI_MODEL = 'gpt-6-astra'   # модель OpenAI по умолчанию (настройка сайта); вопрос может выбрать другую
 OPENAI_EFFORT = 'xhigh'  # 2026-11-17: сверхвысокое усилие по умолчанию для всех моделей
 MODEL_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+
+# Модели OpenAI, которые человек выбирает для своего вопроса: меню у поля вопроса на /research и
+# команда /model в Telegram (решение владельца 2026-12-15: «выбор модели и уровня рассуждения из
+# официального списка OpenAI»). Источник — developers.openai.com/api/docs/models (текущие модели:
+# GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Luna) и /api/docs/pricing, сверено 2026-12-15;
+# плюс GPT-6 Astra — модель бота с 2026-11-16. Порядок — как в меню.
+#
+# Цены — $ за 1 млн токенов, стандартная обработка (Standard), контекст до 272 000 токенов входа:
+# input — обычный вход, cached — чтение кэша, cache_write — запись кэша (хранение 30 минут),
+# output — выход (рассуждения входят в выход). Длиннее OPENAI_LONG_CONTEXT_TOKENS входа — у всех этих
+# моделей вход и кэш ×2, выход ×1.5 на весь запрос (OPENAI_LONG_INPUT_X, OPENAI_LONG_OUTPUT_X).
+#
+# efforts — уровни reasoning.effort со страницы модели, только из нашей шкалы MODEL_EFFORTS: «none»
+# (без рассуждений, «не для цепочек вызовов инструментов» по документации) бот не предлагает.
+# У GPT-6.2 Sol страница называет только запрет «none», а «Extra high» — в руководстве по выбору модели;
+# «max» для неё не подтверждён — не предлагаем, пока OpenAI его не назовёт.
+OPENAI_MODELS = {
+    'gpt-6.3-astra': {'label': 'GPT-6.3 Astra', 'note': 'флагман OpenAI, самые сложные задачи',
+                      'input': 8.00, 'cached': 0.40, 'cache_write': 10.00, 'output': 40.00,
+                      'efforts': ('low', 'medium', 'high', 'xhigh', 'max')},
+    'gpt-6.2-sol': {'label': 'GPT-6.2 Sol', 'note': 'повседневная работа, баланс цены и ума',
+                    'input': 2.00, 'cached': 0.10, 'cache_write': 2.50, 'output': 10.00,
+                    'efforts': ('low', 'medium', 'high', 'xhigh')},
+    'gpt-6.1-terra': {'label': 'GPT-6.1 Terra', 'note': 'быстрая, экономная',
+                      'input': 1.00, 'cached': 0.05, 'cache_write': 1.25, 'output': 5.00,
+                      'efforts': ('low', 'medium', 'high', 'xhigh', 'max')},
+    'gpt-6-luna': {'label': 'GPT-6 Luna', 'note': 'самая дешёвая, простые вопросы',
+                   'input': 0.10, 'cached': 0.01, 'cache_write': 0.125, 'output': 0.50,
+                   'efforts': ('low', 'medium', 'high', 'xhigh', 'max')},
+    'gpt-6-astra': {'label': 'GPT-6 Astra', 'note': 'прежняя модель бота',
+                    'input': 10.00, 'cached': 1.00, 'cache_write': 12.50, 'output': 50.00,
+                    'efforts': ('low', 'medium', 'high', 'xhigh', 'max')},
+}
+OPENAI_LONG_CONTEXT_TOKENS = 272_000
+OPENAI_LONG_INPUT_X = 2.0
+OPENAI_LONG_OUTPUT_X = 1.5
+OPENAI_PRICES_CHECKED = '2026-12-15'
+# Подписи уровней рассуждения — одни на сайте и в Telegram.
+EFFORT_LABELS = {'low': 'Низкое', 'medium': 'Среднее', 'high': 'Высокое', 'xhigh': 'Очень высокое',
+                 'max': 'Максимальное'}
 # Compaction до порога удорожания Astra (272K входа); инструкции и каталог передаются заново.
 OPENAI_COMPACT_AT_TOKENS = 200_000
 
@@ -290,6 +330,7 @@ MENU = (
                    'Предложи ответы на отзывы')},
     {'command': REPORT_COMMAND, 'description': 'Отчёт: полный разбор на странице'},
     {'command': FAST_COMMAND, 'description': 'Быстрый ответ, если доступен для модели'},
+    {'command': 'model', 'description': 'Модель OpenAI и уровень рассуждения для ваших вопросов'},
     {'command': 'history', 'description': 'История Research: беседы, ответы, файлы'},
     {'command': 'new', 'description': 'Начать новый диалог'},
     {'command': 'help', 'description': 'Что умеет бот'},

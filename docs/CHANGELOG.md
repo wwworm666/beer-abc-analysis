@@ -1,5 +1,21 @@
 # Changelog
 
+### 2026-12-15 (3) — Выбор модели OpenAI и уровня рассуждения
+
+| Что | Почему | Где | Что сломается при неверной правке |
+|---|---|---|---|
+| Каталог моделей OpenAI для выбора на вопрос: `OPENAI_MODELS` — GPT-6.3 Astra, GPT-6.2 Sol, GPT-6.1 Terra, GPT-6 Luna (текущие модели со страницы моделей OpenAI) и GPT-6 Astra (модель бота с 2026-11-16); у каждой подпись, цены за 1 млн токенов (вход, чтение кэша, запись кэша, выход) и уровни рассуждения. `EFFORT_LABELS` — названия уровней. `OPENAI_LONG_CONTEXT_TOKENS` / `OPENAI_LONG_INPUT_X` / `OPENAI_LONG_OUTPUT_X` — надбавка за вход длиннее 272 000 токенов. `OPENAI_PRICES_CHECKED` — дата сверки | Решение владельца: «сохраним возможность выбора модели и уровня рассуждения из официального списка OpenAI». Цены и уровни — developers.openai.com, сверено 2026-12-15; `none` не предлагаем (не для цепочек инструментов), `max` у GPT-6.2 Sol не подтверждён | `kultura_bot/settings.py` | Модель не из каталога не принимается: `providers.selection` и `web.choice` отказывают, цена без каталога — `ValueError`, а не ноль |
+| Цена шага OpenAI — по прайсу своей модели (`astra.cost_usd(usage, speed, model)`); снимок с датой — цена своей модели (`astra.catalog_model`); модель ответа хранится в `provider_state` (`model`) | Цены моделей различаются в 100 раз (Luna $0,10 против Astra $10 за вход) | `kultura_bot/engine/astra.py`, `kultura_bot/engine/providers.py` | Общая цена Astra для всех моделей завысила бы расход дешёвых моделей и остановила бы вопросы по пределу раньше времени |
+| `providers.fit_effort`: уровень из списка модели, иначе ближайший ниже, иначе самый низкий; применяется к уровню бота и агентов | У моделей разные наборы уровней; запрос с неподдерживаемым уровнем OpenAI отклонит | `kultura_bot/engine/providers.py`, `static/js/research.js` (та же подгонка в меню) | — |
+| `/research`: меню «модель и уровень» слева от глубины ответа (только при ключе OpenAI), с ценой и свёрнутым «Как считается стоимость»; выбор помнит браузер; вопрос хранит `model` и `effort` (новая колонка `bot_web_questions.effort`); `POST /api/research/ask` принимает `model`, `effort` | Выбор на сайте | `routes/research.py`, `templates/research.html`, `static/js/research.js`, `static/research.css`, `kultura_bot/web.py` (`choice`) | — |
+| Telegram: команда `/model` (меню и справка) — модели с ценой и «Как в настройках бота», затем уровни; выбор у каждого свой (meta `model:<tg id>`, `effort:<tg id>`); вопрос из Telegram берёт его в `Service.answer`, через общую историю — передаёт сайту | Выбор в Telegram, как на сайте | `kultura_bot/engine/service.py` (`model_menu`, `model_callback`, `model_choice`), `kultura_bot/settings.py` (`MENU`), `kultura_bot/telegram_history.py` | — |
+| Модель вопроса меняет в снимке настроек провайдера, модель и уровень бота и агентов; смена модели посреди беседы начинает новый диалог с пометкой `MODEL_CHANGED_NOTICE` | Зашифрованные рассуждения и сжатие контекста одной модели другой не передать | `kultura_bot/engine/service.py`, `kultura_bot/engine/astra.py` (`dialog_model`, `state_model`) | Отправка чужого `provider_state` другой модели — ошибка OpenAI на каждом вопросе беседы |
+| Тесты: цены всех моделей и надбавка за длинный вход, `fit_effort`, отказ модели не из каталога, модель диалога, вопрос с выбранной моделью в Telegram и на сайте (модель, уровень, цена, новый диалог), `/model` по шагам, проверка выбора на сайте, меню на странице и в браузере (уровень после пункта Claude, меню не выходит за экран) | Закрепить выбор | `tests/test_kultura_astra.py`, `tests/test_kultura_bot.py`, `tests/test_research_page.py` | — |
+| Документация | Documentation First | `docs/kultura-astra.md` («Выбор модели на вопрос», «Стоимость»), `docs/research-page.md` (раздел 11), `docs/kultura-bot.md` («Команды»), `.claude/INDEX.md` | — |
+
+Модель по умолчанию не менялась: `OPENAI_MODEL = 'gpt-6-astra'`. OpenAI сейчас называет флагманом
+GPT-6.3 Astra — она дешевле ($8 / $40 против $10 / $50); переключение по умолчанию — отдельным решением.
+
 ### 2026-12-15 (2) — ClaudeHub в архив, бот снова на официальном ключе OpenAI
 
 | Что | Почему | Где | Что сломается при неверной правке |
