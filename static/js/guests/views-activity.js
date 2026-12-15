@@ -45,7 +45,7 @@ Guests.registerView('activity', function (pane) {
             '<div class="note-line">Гостей с визитами за период: <b>' +
             G.fmtNum(freq.period.guests_with_visits) + '</b> · визитов: <b>' +
             G.fmtNum(freq.period.total_visits) + '</b> · средняя частота: <b>' +
-            String(freq.period.avg_visits_per_guest).replace('.', ',') + '</b></div></div>';
+            G.fmtDec1(freq.period.avg_visits_per_guest) + '</b></div></div>';
 
         html += '<div class="gcard"><h3>Частота YTD</h3><div class="gtable-wrap">' +
             '<table class="gtable"><thead><tr><th>Сегмент</th><th class="num">Гостей</th>' +
@@ -59,7 +59,7 @@ Guests.registerView('activity', function (pane) {
         html += '</tbody></table>' +
             '<div class="note-line">С начала года: гостей с визитами <b>' +
             G.fmtNum(freq.ytd.guests_with_visits) + '</b>, средняя частота <b>' +
-            String(freq.ytd.avg_visits_per_guest).replace('.', ',') + '</b>.</div></div></div>';
+            G.fmtDec1(freq.ytd.avg_visits_per_guest) + '</b>.</div></div></div>';
 
         html += G.howBlock(['activity_status', 'visit', 'avg_frequency'], results[0].meta);
         pane.innerHTML = html;

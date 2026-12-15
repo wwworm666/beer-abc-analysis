@@ -191,6 +191,8 @@ test('единый словарь раздела: одно слово — оди
     for (const en of ["'Active'", "'Sleeping'", "'At Risk'", "'Lost'", 'Active (до', 'Lost (180']) {
         assert.ok(!views.includes(en), `английский статус в видах: ${en}`);
     }
+    // «Потеряны» — больше 180 дней (ACTIVITY_SEGMENTS: lost от 181): подпись «180+» читалась как «от 180».
+    assert.ok(!views.includes('Потеряны (180+)'), 'граница «Потерянных» — 181 день, а не 180');
     const activity = read('static/js/guests/views-activity.js');
     for (const ru of ['Активные', 'Засыпают', 'Под угрозой', 'Потеряны']) {
         assert.ok(activity.includes(ru), `нет статуса «${ru}»`);

@@ -163,7 +163,12 @@ def api_base_growth():
     """Рост клиентской базы (ТЗ §1)."""
     try:
         store, period, meta, venue = _ctx()
-        return jsonify({'meta': meta, 'data': ga.base_growth(store, period, meta, venue)})
+        # По сети отчёт сверяет срез Orderia с витриной (блок orderia — честные регистрации и
+        # конверсия, те же, что в сводке): кэш, как у сводки, с меткой среза в ключе.
+        never_version = store.never_sync_state()['fetched_at'] or ''
+        data = cached_olap(_cache_key('growth', meta, never_version),
+                           lambda: ga.base_growth(store, period, meta, venue))
+        return jsonify({'meta': meta, 'data': data})
     except Exception as e:
         return _error(e)
 

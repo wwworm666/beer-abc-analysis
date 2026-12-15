@@ -129,11 +129,16 @@
 .churn-hint b { color: var(--text-secondary); }
 .churn-hint + .how-block { margin-bottom: 16px; }
 .churn-jump { margin-top: 12px; }
+/* «Открыть последний период с данными» у периода без данных («Сводка», «Рост базы»). */
+.period-jump { margin-top: 12px; }
 /* Список гостей: первые строки сразу, остальные — по кнопке «Показать ещё». */
 .gtable tr.churn-more[hidden] { display: none; }
 .churn-more-btn { margin-top: 12px; }
 /* «Бары рядом»: строка всей сети под барами. */
 .gtable tr.row-total td { font-weight: 600; border-top: 2px solid var(--border-color); }
+/* Длинная подпись строки переносится: в ячейках таблиц перенос запрещён, и на телефоне такая
+   строка раздвигала бы карточку шире экрана («Не купили — бар неизвестен» в «Сводке»). */
+.gtable td.td-wrap { white-space: normal; }
 /* «Бары рядом»: девять колонок — длинные заголовки переносятся, чтобы таблица помещалась. */
 .gtable.churn-bars-table th { white-space: normal; vertical-align: bottom; }
 /* «Отток по барам»: малые графики на бар, одна легенда над ними. */

@@ -50,11 +50,15 @@ Guests.registerView('never', function (pane) {
             t.false_positives ? 'за ними ' + G.fmtMoney(t.fp_revenue) + ' выручки' : 'нет');
         html += G.metricCard('never_reach', 'Есть Telegram', G.fmtNum(t.reachable_telegram),
             t.confirmed ? G.fmtPct(100 * t.reachable_telegram / t.confirmed) + ' от подтверждённых' : '—');
+        // Конверсия — только там, где срез покрывает период целиком (снизу — месяц самой ранней
+        // карты, сверху — последний полный день среза); иначе причина: по устаревшему срезу
+        // свежие периоды показывали бы ложные 100%.
+        var pr = d.period;
         html += G.metricCard('never_conversion', 'Конверсия за период',
-            d.period.conversion_available ? G.fmtPct(d.period.conversion_pct) : '—',
-            d.period.conversion_available
-                ? G.fmtNum(d.period.bought) + ' из ' + G.fmtNum(d.period.registered_total) + ' зарегистрированных'
-                : 'период старше данных Orderia');
+            G.fmtPct(pr.conversion_pct),
+            pr.conversion_available
+                ? G.fmtNum(pr.bought) + ' из ' + G.fmtNum(pr.registered_total) + ' зарегистрированных'
+                : G.orderiaNote(pr.reason, d.source.status, d.source.snapshot_day));
         html += '</div>';
 
         // --- динамика по месяцу регистрации ---
@@ -62,6 +66,7 @@ Guests.registerView('never', function (pane) {
             G.helpIcon('never_buyers') + '</h3>' +
             '<div class="chart-box"><canvas id="neverChart"></canvas></div>' +
             '<div class="note-line">Срез Orderia от ' + G.esc(fetched) +
+            (d.source.snapshot_day ? ' (полные дни по ' + G.fmtDate(d.source.snapshot_day) + ')' : '') +
             ' · всего в источнике ' + G.fmtNum(t.reported) + ' карт' +
             (t.junk ? ' · отброшено мусорных записей: ' + G.fmtNum(t.junk) : '') +
             (d.coverage.from ? ' · данные с ' + G.fmtDate(d.coverage.from) : '') +

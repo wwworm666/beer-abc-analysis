@@ -258,6 +258,8 @@ class TestNeverBuyersReport(NeverCardsBase):
         d = self._report(anchor='2023-05-15')
         self.assertFalse(d['period']['conversion_available'])
         self.assertIsNone(d['period']['conversion_pct'])
+        self.assertEqual(d['period']['reason'], 'before_coverage')
+        self.assertIsNone(d['period']['never'], 'некупивших того времени в срезе нет — не 0')
 
     def test_duplicate_cardnum_does_not_drag_strangers(self):
         """Неуникальный номер карты нельзя использовать как ключ сшивки.
@@ -356,7 +358,145 @@ class TestSummaryIntegration(NeverCardsBase):
         s = self._summary()['never']
         self.assertFalse(s['available'])
         self.assertEqual(s['source_status'], 'error')
+        self.assertEqual(s['reason'], 'no_source')
         self.assertIsNone(s['conversion_pct'])
+
+
+class TestOrderiaCoverage(NeverCardsBase):
+    """Честная конверсия — только там, где срез Orderia покрывает период (2026-12-15).
+
+    На проде выгрузка перестала проходить после 11.08.2026, а сводка за сентябрь-декабрь
+    показывала «100%, не купили 0»: проверялась только нижняя граница среза.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.add_buyer('79001110011', '2005001', '2026-05-10', '2026-05-10')
+        self.add_buyer('79009990001', '2009991', '2026-06-05', '2026-06-05')   # данные по 05.06
+        self.store.replace_never_cards(guest_sync.transform_never_cards([
+            orderia_row('1', '2005002', '79001110022', '2026-05-11'),
+            orderia_row('2', '2005003', '79001110033', '2026-05-12'),
+        ]))
+
+    def set_fetched_at(self, value):
+        with self.store.conn() as conn:
+            conn.execute("UPDATE never_sync SET fetched_at = ? WHERE id = 1", (value,))
+            conn.commit()
+
+    def summary(self, date_from, date_to, venue=None):
+        period = ga.period_from_range(date.fromisoformat(date_from), date.fromisoformat(date_to))
+        meta = ga.build_meta(self.store, period, venue)
+        return ga.summary(self.store, period, meta, venue)
+
+    def test_snapshot_day_is_day_before_fetch(self):
+        self.assertEqual(ga._orderia_snapshot_day('2026-08-11T22:06:00'), '2026-08-10')
+        self.assertEqual(ga._orderia_snapshot_day('2026-12-15T08:10:00+03:00'), '2026-12-14')
+        self.assertIsNone(ga._orderia_snapshot_day(None))
+        self.assertIsNone(ga._orderia_snapshot_day('мусор'))
+
+    def test_fetch_time_is_moscow(self):
+        """Дата выгрузки — московская: наивное время прод-образа — UTC."""
+        fetched = self.store.never_sync_state()['fetched_at']
+        self.assertTrue(fetched.endswith('+03:00'), fetched)
+
+    def test_stale_snapshot_gives_no_conversion(self):
+        """Срез от 20.05 не покрывает май целиком (по 31.05) — прочерк, а не 100%."""
+        self.set_fetched_at('2026-05-20T08:10:00+03:00')
+        nv = self.summary('2026-05-01', '2026-05-31')['never']
+        self.assertFalse(nv['available'])
+        self.assertEqual(nv['reason'], 'after_snapshot')
+        self.assertEqual(nv['snapshot_day'], '2026-05-19')
+        self.assertIsNone(nv['conversion_pct'])
+        self.assertIsNone(nv['never_period'])
+        self.assertIsNone(nv['registered_total'])
+        # Первую половину мая срез покрывает: честная конверсия есть.
+        nv = self.summary('2026-05-01', '2026-05-15')['never']
+        self.assertTrue(nv['available'])
+        self.assertEqual((nv['registered_total'], nv['bought'], nv['never_period']), (3, 1, 2))
+        self.assertAlmostEqual(nv['conversion_pct'], 33.3, places=1)
+
+    def test_never_tab_uses_same_rule(self):
+        self.set_fetched_at('2026-05-20T08:10:00+03:00')
+        period = ga.period_from_range(date(2026, 5, 1), date(2026, 5, 31))
+        d = ga.never_buyers(self.store, period, ga.build_meta(self.store, period))
+        self.assertEqual(d['source']['snapshot_day'], '2026-05-19')
+        self.assertFalse(d['period']['conversion_available'])
+        self.assertEqual(d['period']['reason'], 'after_snapshot')
+        self.assertIsNone(d['period']['registered_total'])
+        self.assertEqual(d['period']['bought'], 1, 'купившие — витрина, они известны всегда')
+
+    def test_covered_period_without_registrations(self):
+        """День внутри покрытия без регистраций: доступно, нули, конверсии нет — не «старше данных»."""
+        nv = self.summary('2026-05-20', '2026-05-20')['never']
+        self.assertTrue(nv['available'])
+        self.assertIsNone(nv['reason'])
+        self.assertEqual((nv['registered_total'], nv['bought'], nv['never_period']), (0, 0, 0))
+        self.assertIsNone(nv['conversion_pct'])
+
+    def test_growth_and_summary_share_numbers(self):
+        """«Конверсия в заказ» на «Росте базы» и в «Сводке» — одна величина."""
+        period = ga.period_from_range(date(2026, 5, 1), date(2026, 5, 31))
+        meta = ga.build_meta(self.store, period)
+        o = ga.base_growth(self.store, period, meta)['orderia']['period']
+        nv = ga.summary(self.store, period, meta)['never']
+        self.assertEqual((o['registered_total'], o['bought'], o['never'], o['conversion_pct']),
+                         (nv['registered_total'], nv['bought'], nv['never_period'],
+                          nv['conversion_pct']))
+        self.assertEqual(o['registered_total'], 3)
+        bar_meta = ga.build_meta(self.store, period, 'bolshoy')
+        self.assertIsNone(ga.base_growth(self.store, period, bar_meta, 'bolshoy')['orderia'],
+                          'карта без покупок к бару не привязана')
+
+    def test_regs_by_store_plus_never_equals_card(self):
+        """Таблица по барам + не купившие (у них бара нет) = карточка «Новые регистрации»."""
+        s = self.summary('2026-05-01', '2026-05-31')
+        nv = s['never']
+        self.assertTrue(nv['available'])
+        by_store = sum(r['count'] for r in s['registrations_by_store'])
+        self.assertEqual(by_store + nv['never_period'], nv['registered_total'])
+
+
+class TestSummaryEdges(NeverCardsBase):
+    """Края сводки (2026-12-15): период без данных, YTD через Новый год, пустые средние."""
+
+    def setUp(self):
+        super().setUp()
+        # Данные витрины — по 05.06.2026: два чека по 1000 ₽ в Большом.
+        self.add_buyer('79001110011', '2005001', '2026-05-10', '2026-06-05',
+                       orders=2, revenue=2000.0)
+
+    def ctx(self, date_from, date_to, venue=None):
+        period = ga.period_from_range(date.fromisoformat(date_from), date.fromisoformat(date_to))
+        return period, ga.build_meta(self.store, period, venue)
+
+    def test_period_state(self):
+        self.assertEqual(self.ctx('2026-05-01', '2026-05-31')[1]['period_state'], 'complete')
+        self.assertEqual(self.ctx('2026-06-01', '2026-06-30')[1]['period_state'], 'partial')
+        self.assertEqual(self.ctx('2026-07-01', '2026-07-31')[1]['period_state'], 'future')
+
+    def test_ytd_starts_in_year_of_cut(self):
+        """Период нового года при данных прошлого: YTD — с 1 января года среза, а не пустой."""
+        period, meta = self.ctx('2027-01-01', '2027-01-31')
+        self.assertEqual(meta['asof'], '2026-06-05')
+        self.assertEqual(meta['ytd_start'], '2026-01-01')
+        s = ga.summary(self.store, period, meta)
+        self.assertEqual(s['avg_check_ytd'], 1000)
+        self.assertEqual(s['first_orders_ytd'], 1)
+
+    def test_empty_averages_are_none(self):
+        """Чеков, визитов и гостей нет — среднего нет (None), а не 0."""
+        period, meta = self.ctx('2027-01-01', '2027-01-31')          # период после данных
+        s = ga.summary(self.store, period, meta)
+        self.assertEqual((s['revenue_period'], s['orders_period']), (0, 0))
+        self.assertIsNone(s['avg_check'])
+        self.assertIsNone(s['avg_frequency'])
+        # Бар без единого чека: ни среднего чека, ни частоты, ни LTV.
+        period, meta = self.ctx('2026-05-01', '2026-05-31', 'ligovskiy')
+        s = ga.summary(self.store, period, meta, 'ligovskiy')
+        self.assertIsNone(s['avg_check'])
+        self.assertIsNone(s['avg_check_ytd'])
+        self.assertIsNone(s['avg_frequency'])
+        self.assertIsNone(s['avg_ltv'])
 
 
 class TestClientErrorMessages(unittest.TestCase):

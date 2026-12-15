@@ -609,6 +609,7 @@ class TestLtvEmptyStore(ChurnBase):
         d = ga.ltv(self.store, period, meta)
         self.assertEqual((d['asof'], d['series'], d['lifetime']['guests']), (None, [], 0))
         self.assertIsNone(d['lifetime']['avg_check'])
+        self.assertIsNone(d['lifetime']['avg_ltv'], 'без гостей среднего нет — не 0 ₽')
 
 
 class TestParams(unittest.TestCase):

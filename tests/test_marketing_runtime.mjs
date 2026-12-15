@@ -379,7 +379,9 @@ const SUMMARY = {
     revenue_period: 150000, orders_period: 100,
     activity_segments: [{ segment: 'active', count: 10 }],
     registrations_by_store: [{ store: 'bolshoy', store_name: 'Большой пр. В.О', count: 5 }],
-    never: { available: false, reason: null, source_status: 'ok' },
+    // Период раньше начала данных Orderia: регистрации и конверсия — из витрины (справочно).
+    never: { available: false, reason: 'before_coverage', source_status: 'ok',
+             snapshot_day: '2026-08-12' },
 };
 
 // Шаг асинхронного сценария: ждём, пока fetch-промисы и отрисовка отработают.
@@ -468,6 +470,154 @@ test('«Не купившие» при выбранном баре подпис�
         const html = byId['pane-never'].innerHTML;
         assert.ok(html.includes('scope-note') && html.includes('по всей сети'),
             'нет подписи, что отчёт по всей сети');
+    });
+});
+
+// ---------------------------------------------------------------- «Сводка» и «Рост базы»: срез Orderia
+// Значение карточки по её подписи: '<div class="gmetric-value">…</div>' после метки.
+function cardValue(html, label) {
+    const at = html.indexOf('>' + label);
+    if (at < 0) return null;
+    const m = /class="gmetric-value">([^<]*)</.exec(html.slice(at));
+    return m ? m[1].replace(/[  ]/g, ' ') : null;
+}
+// Ответ сводки по всей сети с блоком never (остальное — SUMMARY).
+function summaryWith(over) {
+    return Object.assign({}, SUMMARY, over || {});
+}
+function renderSummary(data, meta) {
+    return loadGuests({
+        views: ['static/js/guests/views-summary.js'], init: true,
+        respond: () => ({ meta: meta || metaOf(null), data }),
+    });
+}
+
+test('«Сводка»: срез Orderia старше периода — прочерк и дата среза, а не 100%', () => {
+    const { byId } = renderSummary(summaryWith({
+        conversion_pct: 100,
+        never: { available: false, reason: 'after_snapshot', source_status: 'error',
+                 snapshot_day: '2026-08-10', registered_total: null, bought: null,
+                 never_period: null, never_total: 277, conversion_pct: null },
+    }));
+    return later(() => {
+        const html = byId['pane-summary'].innerHTML;
+        assert.equal(cardValue(html, 'Конверсия в заказ'), '—', 'устаревший срез снова дал конверсию');
+        assert.equal(cardValue(html, 'Не купили ни разу'), '—');
+        assert.ok(html.includes('срез Orderia по 10.08.2026 — обновление не проходит'),
+            'нет даты среза Orderia и того, что обновление не проходит');
+        assert.ok(html.includes('Конверсия регистрация - покупка (честная)'),
+            'в «Как считается» нет правила честной конверсии');
+    });
+});
+
+test('«Сводка»: срез покрывает период без регистраций — нули, а не «период старше данных»', () => {
+    const { byId } = renderSummary(summaryWith({
+        registrations: 0, conversion_pct: null, registrations_by_store: [],
+        never: { available: true, reason: null, source_status: 'ok', snapshot_day: '2026-08-12',
+                 registered_total: 0, bought: 0, never_period: 0, never_total: 277,
+                 conversion_pct: null },
+    }));
+    return later(() => {
+        const html = byId['pane-summary'].innerHTML;
+        assert.equal(cardValue(html, 'Не купили ни разу'), '0');
+        assert.equal(cardValue(html, 'Новые регистрации'), '0');
+        assert.equal(cardValue(html, 'Конверсия в заказ'), '—');
+        assert.ok(html.includes('нет регистраций за период'), 'нет причины прочерка');
+        assert.ok(!html.includes('период старше данных Orderia'), 'неверная причина');
+    });
+});
+
+test('«Сводка»: «Регистраций на точку» сходится с карточкой — не купившие отдельной строкой', () => {
+    const { byId } = renderSummary(summaryWith({
+        never: { available: true, reason: null, source_status: 'ok', snapshot_day: '2026-08-12',
+                 registered_total: 7, bought: 5, never_period: 2, never_total: 277,
+                 conversion_pct: 71.4 },
+    }));
+    return later(() => {
+        const html = byId['pane-summary'].innerHTML;
+        assert.equal(cardValue(html, 'Новые регистрации'), '7');
+        assert.equal(cardValue(html, 'Конверсия в заказ'), '71,4%');
+        assert.ok(/Не купили — бар неизвестен<\/td><td class="num">2</.test(html),
+            'нет строки не купивших');
+        assert.ok(/<tr class="row-total"><td>Итого<\/td><td class="num">7</.test(html),
+            'итог таблицы не равен карточке');
+        // «Как считается» — у своего блока: у кольца и у таблицы свои раскрывашки.
+        assert.ok((html.match(/<details class="how-block">/g) || []).length >= 3,
+            'пояснения не у своих блоков');
+    });
+});
+
+test('«Сводка»: пустые средние — прочерк, частота с одним знаком', () => {
+    const { byId } = renderSummary(summaryWith({ avg_frequency: 2, avg_check: null,
+                                                 avg_check_ytd: null, avg_ltv: null }));
+    return later(() => {
+        const html = byId['pane-summary'].innerHTML;
+        assert.equal(cardValue(html, 'Средняя частота'), '2,0');
+        assert.equal(cardValue(html, 'Средний чек'), '—', 'средний чек без чеков — не 0 ₽');
+        assert.equal(cardValue(html, 'Средний LTV'), '—');
+    });
+});
+
+test('«Сводка»: период позже последнего полного дня — подпись и кнопка, а не нули', () => {
+    const meta = Object.assign(metaOf(null), { period_state: 'future', data_to: '2026-08-12' });
+    const { byId } = renderSummary(summaryWith({ avg_check: null, avg_frequency: null }), meta);
+    return later(() => {
+        const html = byId['pane-summary'].innerHTML;
+        assert.ok(html.includes('считать пока нечего'), 'нет подписи про период без данных');
+        assert.ok(html.includes('class="sync-btn period-jump" data-day="2026-08-12">Открыть последний ' +
+            'период с данными<'), 'нет кнопки к последнему периоду с данными');
+        assert.ok(!html.includes('metric-grid'), 'у периода без данных показаны нули');
+    });
+});
+
+test('«Рост базы»: регистрации и конверсия — те же, что в «Сводке» (срез Orderia)', () => {
+    const slice = (total, bought, never, pct) => ({ registered_total: total, bought, never,
+        conversion_pct: pct, conversion_available: pct !== null, covered: true, reason: null });
+    const growth = {
+        period: { registrations: 5, first_orders: 6, conversion_pct: 100, avg_days_to_first_order: 0 },
+        ytd: { registrations: 50, first_orders: 60, conversion_pct: 100, avg_days_to_first_order: 0.2 },
+        lifetime: { base_size: 100 },
+        orderia: { status: 'ok', error: null, fetched_at: '2026-08-13T08:10:00+03:00',
+                   snapshot_day: '2026-08-12', coverage_from: '2024-02-29', never_total: 277,
+                   period: slice(7, 5, 2, 71.4), ytd: slice(80, 50, 30, 62.5) },
+    };
+    const { sandbox, byId } = loadGuests({
+        views: ['static/js/guests/views-growth.js'], init: true,
+        respond: () => ({ meta: metaOf(null), data: growth }),
+    });
+    sandbox.Guests.activateTab('growth');
+    return later(() => {
+        const html = byId['pane-growth'].innerHTML;
+        assert.equal(cardValue(html, 'Регистрации за период'), '7');
+        assert.ok(html.includes('не купили 2'), 'нет не купивших в регистрациях');
+        assert.equal(cardValue(html, 'Конверсия в заказ'), '71,4%', 'справочные 100% вместо честной');
+        assert.ok(html.includes('YTD: 62,5%'));
+        assert.equal(cardValue(html, 'Дней до первого заказа'), '0,0');
+    });
+});
+
+test('«Не купившие»: срез старше периода — причина у конверсии и граница среза', () => {
+    const never = {
+        source: { status: 'error', fetched_at: '2026-08-11T22:06:00', snapshot_day: '2026-08-10',
+                  error: 'HTTP 404', reported: 326 },
+        coverage: { from: '2024-02-29', to: '2026-08-11' },
+        totals: { reported: 326, confirmed: 277, junk: 9, false_positives: 40, fp_same_card: 30,
+                  fp_other_card: 10, fp_guests: 38, fp_revenue: 100000, reachable_telegram: 270 },
+        period: { registered_total: null, bought: 102, never: null, conversion_pct: null,
+                  conversion_available: false, covered: false, reason: 'after_snapshot' },
+        by_month: [], by_balance: [], false_positives: [],
+    };
+    const { sandbox, byId } = loadGuests({
+        views: ['static/js/guests/views-never.js'], init: true,
+        respond: () => ({ meta: metaOf(null), data: never }),
+    });
+    sandbox.Guests.activateTab('never');
+    return later(() => {
+        const html = byId['pane-never'].innerHTML;
+        assert.equal(cardValue(html, 'Конверсия за период'), '—');
+        assert.ok(html.includes('срез Orderia по 10.08.2026 — обновление не проходит'),
+            'нет причины прочерка');
+        assert.ok(html.includes('полные дни по 10.08.2026'), 'нет границы среза');
     });
 });
 

@@ -276,7 +276,8 @@ class TestLtvProductsVenues(VenueBase):
         self.assertFalse(s['never']['available'])
         self.assertEqual(s['never']['reason'], 'venue')
         net = ga.summary(self.store, period, ga.build_meta(self.store, period))
-        self.assertIsNone(net['never']['reason'])
+        # По сети причина другая: среза Orderia в этой витрине нет, а не «бар».
+        self.assertEqual(net['never']['reason'], 'no_source')
         self.assertTrue(net['registrations_by_store'])
 
 
