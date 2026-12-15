@@ -301,6 +301,19 @@ TAG_ORDER: Dict[str, Tuple[str, ...]] = {
 TAG_ORDER['DELIVERIES'] = ('Доставка', 'Клиент доставки', 'Отзывы клиентов') + tuple(
     t for t in TAG_ORDER['SALES'] if t not in ('Доставка', 'Клиент доставки', 'Отзывы клиентов'))
 
+# Поля, в значениях которых ищут названия: блюдо, бар, сотрудник, товар, счёт. Подсказка пустого
+# поиска по каталогу (Catalog.empty_hint): каталог — это поля отчёта, а не их значения. Названия
+# пива ИИ-модели искали в каталоге и получали пустой список (журнал бота, 2026-12-10). Пара — id
+# поля и что в его значениях: имя поля в iiko этого не всегда говорит (Store.Name — «Со склада»).
+VALUE_LOOKUP_FIELDS: Dict[str, Tuple[Tuple[str, str], ...]] = {
+    'SALES': (('DishName', 'блюдо'), ('Store.Name', 'бар'), ('AuthUser', 'сотрудник')),
+    'DELIVERIES': (('DishName', 'блюдо'), ('Store.Name', 'бар'), ('AuthUser', 'сотрудник')),
+    'TRANSACTIONS': (('Product.Name', 'товар'), ('Account.Name', 'счёт или склад бара')),
+    'STOCK': (),
+}
+# Сколько полей показать в fields_without_tag пустого ответа: дальше — только счёт.
+EMPTY_HINT_FIELDS_MAX = 20
+
 FAVORITES_TITLE = 'Часто используемые'
 ID_GROUP_TITLE = 'Идентификаторы (ID)'
 OTHER_GROUP_TITLE = 'Прочие поля'
@@ -399,15 +412,57 @@ class Catalog:
             out.append({'title': ID_GROUP_TITLE, 'ids': ids})
         return out
 
+    def tags(self) -> List[str]:
+        """Категории iiko этого каталога: сначала в порядке TAG_ORDER, остальные по алфавиту."""
+        present = {tag for item in self.fields for tag in item.tags}
+        order = [tag for tag in TAG_ORDER.get(self.report_type, ()) if tag in present]
+        return order + sorted(present - set(order))
+
+    def empty_hint(self, q: str, tag: str, by_query: List[Field], compact: bool) -> dict:
+        """Почему поиск по каталогу пуст и где искать: поля ответа empty_hint, tags,
+        fields_without_tag. Решение — за тем, кто спрашивал: сервис ничего не подставляет сам."""
+        q, tag = (q or '').strip(), (tag or '').strip()
+        title = REPORT_TYPE_TITLES[self.report_type]
+        parts: List[str] = []
+        out: dict = {}
+        all_tags = self.tags()
+        tag_known = any(t.casefold() == tag.casefold() for t in all_tags)
+        if tag and not tag_known:
+            parts.append(f'Категории «{tag}» в каталоге «{title}» нет: фильтр tag убрал все поля. '
+                         f'Категории каталога — в tags.')
+            out['tags'] = all_tags
+        if tag and q and by_query:
+            where = 'Без tag' if not tag_known else f'Вне категории «{tag}»'
+            shown = ('все — в fields_without_tag' if len(by_query) <= EMPTY_HINT_FIELDS_MAX else
+                     f'первые {EMPTY_HINT_FIELDS_MAX} — в fields_without_tag')
+            parts.append(f'{where} по q «{q}» найдено полей: {len(by_query)}, {shown}.')
+            out['fields_without_tag'] = [f.to_json(compact=compact)
+                                         for f in by_query[:EMPTY_HINT_FIELDS_MAX]]
+        if q and not by_query:
+            text = (f'Полей по q «{q}» нет. Каталог — это поля отчёта (что ставить в строки, '
+                    f'столбцы и показатели), а не их значения: названия блюд, баров, сотрудников '
+                    f'ищут в значениях поля — GET /api/explorer/values с field и q '
+                    f'(агенту — analytics_explorer_values).')
+            lookup = [f'{fid} — {role}' for fid, role in VALUE_LOOKUP_FIELDS.get(self.report_type, ())
+                      if fid in self.by_id]
+            if lookup:
+                text += ' Поля с названиями: ' + ', '.join(lookup) + '.'
+            parts.append(text)
+        if parts:
+            out['empty_hint'] = ' '.join(parts)
+        return out
+
     def to_json(self, q: str = '', tag: str = '', compact: bool = False) -> dict:
         selected = self.fields
         query = (q or '').strip().casefold()
+        tag_key = (tag or '').strip().casefold()
         if query:
             selected = [f for f in selected if query in f.id.casefold() or
                         query in f.name.casefold() or
                         any(query in t.casefold() for t in f.tags)]
-        if tag:
-            selected = [f for f in selected if tag in f.tags]
+        by_query = selected
+        if tag_key:
+            selected = [f for f in selected if any(t.casefold() == tag_key for t in f.tags)]
         out = {
             'report_type': self.report_type,
             'title': REPORT_TYPE_TITLES[self.report_type],
@@ -419,7 +474,9 @@ class Catalog:
         }
         if self.live_error:
             out['live_error'] = self.live_error
-        if not query and not tag and not compact:
+        if (query or tag_key) and not selected:
+            out.update(self.empty_hint(q, tag, by_query, compact))
+        if not query and not tag_key and not compact:
             out['groups'] = self.groups()
         return out
 

@@ -119,6 +119,38 @@ def test_catalog_groups_and_json():
     assert all('groups' not in x for x in [found])
 
 
+def test_catalog_empty_search_explains_why_and_where_to_look():
+    """Пустой поиск по каталогу говорит, почему пусто и где искать; сам ничего не подставляет
+    (журнал бота 2026-12-10: модель передала tag='. ' и искала название пива среди полей)."""
+    _fresh()
+    cat = olap_catalog.get_catalog('SALES')
+    # Неизвестная категория: поля по q есть, но фильтр tag убрал всё.
+    res = cat.to_json(q='DishName', tag='. ', compact=True)
+    assert res['fields'] == []                                    # результат фильтра не подменяется
+    assert 'Категории «.»' in res['empty_hint'] and 'Без tag' in res['empty_hint']
+    assert [f['id'] for f in res['fields_without_tag']] == ['DishName']
+    assert 'Блюда' in res['tags'] and res['tags'] == cat.tags()
+    # Категория есть, но поле в другой.
+    res = cat.to_json(q='DishName', tag='Оплата', compact=True)
+    assert res['fields'] == [] and 'tags' not in res
+    assert 'Вне категории «Оплата»' in res['empty_hint'] and res['fields_without_tag']
+    # Название пива — значение поля, а не поле: подсказка про значения.
+    res = cat.to_json(q='Delirium Christmas', tag='Блюда', compact=True)
+    assert res['fields'] == [] and 'fields_without_tag' not in res and 'tags' not in res
+    assert 'analytics_explorer_values' in res['empty_hint']
+    assert 'DishName — блюдо' in res['empty_hint'] and 'Store.Name — бар' in res['empty_hint']
+    # Неизвестная категория без q: только список категорий, каталог целиком не вываливается.
+    res = cat.to_json(tag='Нет такой', compact=True)
+    assert res['tags'] and 'fields_without_tag' not in res
+    # Категория без учёта регистра и пробелов; найденное — без подсказки.
+    res = cat.to_json(q='DishName', tag=' блюда ', compact=True)
+    assert [f['id'] for f in res['fields']] == ['DishName'] and 'empty_hint' not in res
+    assert 'empty_hint' not in cat.to_json(q='списан')
+    # У проводок свои поля с названиями.
+    trans = olap_catalog.get_catalog('TRANSACTIONS').to_json(q='Sport Pilsner')
+    assert 'Product.Name — товар' in trans['empty_hint']
+
+
 def test_catalog_falls_back_to_repo_snapshot_and_errors_without_one():
     _fresh(fail_columns=True)
     cat = olap_catalog.get_catalog('TRANSACTIONS')
@@ -800,6 +832,9 @@ def test_routes_report_values_columns_presets():
     res = client.get('/api/explorer/columns?report_type=TRANSACTIONS&compact=1')
     assert res.status_code == 200 and res.get_json()['field_count'] == 116
     assert client.get('/api/explorer/columns?report_type=OLAP').status_code == 400
+    res = client.get('/api/explorer/columns?report_type=SALES&compact=1&q=DishName&tag=.')
+    assert res.status_code == 200 and res.get_json()['fields'] == []
+    assert res.get_json()['fields_without_tag'][0]['id'] == 'DishName'
     body = dict(SALES_BASE, rows=['Store.Name'], measures=['DishDiscountSumInt', 'UniqOrderId'])
     res = client.post('/api/explorer/report', json=dict(body, format='pivot'))
     assert res.status_code == 200 and res.get_json()['tree']['t'] == [2150, 5]
