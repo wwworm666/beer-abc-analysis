@@ -6,6 +6,20 @@
 
 ---
 
+## Браузерный тест без метки пропуска остановил автодеплой (меню модели на /research)
+
+**Problem:** 2026-12-15 слияние #131 не выкатилось: в CI упал новый тест
+`tests/test_research_page.py::test_model_picker_in_browser` — «Failed to launch chromium because executable
+doesn't exist at /opt/pw-browsers/chromium». В среде разработки тест проходил.
+
+**Cause:** в среде разработки Chromium установлен в `/opt/pw-browsers/chromium`, в CI (GitHub Actions) — нет.
+Прежние браузерные тесты помечены `@browser_only` (пропуск, если нет Playwright или Chromium) — новый тест
+написан без метки. Деплой идёт только после зелёных тестов, поэтому один тест остановил выкладку всего PR.
+
+**Solution:** метка `@browser_only` на тесте (отдельный PR сразу после #131). Правило: каждый тест с `sync_playwright` — с
+`@browser_only` (или своей проверкой браузера); перед слиянием прогонять такие файлы и без браузера:
+`TG_CHART_CHROMIUM=/nonexistent pytest tests/<файл>.py -rs` — браузерные тесты должны быть SKIPPED, не FAILED.
+
 ## Посредник к ИИ-моделям: медленнее, чаще падает, данные у третьих лиц (ClaudeHub)
 
 **Problem:** с 17.11 по 15.12.2026 бот kultura.research ходил к моделям через посредника ClaudeHub (один
@@ -21,7 +35,7 @@
 сменами и зарплатами проходили через чужой сервер без договора и без доказательства, какая модель отвечает.
 
 **Solution:** решение владельца 2026-12-15 — посредник убран, бот на официальном ключе OpenAI
-([archive/kultura-claudehub.md](archive/kultura-claudehub.md), код — `docs/archive/claudehub.zip`). Правило:
+([archive/kultura-claudehub.md](archive/kultura-claudehub.md), код отложен в `docs/archive/claudehub/`). Правило:
 модели — только по официальному ключу их провайдера; «дешевле и все модели сразу» не стоит скорости,
 надёжности и данных сети. Сравнивать скорость — по журналу бота (`common_bot_journal`: секунды на шаг
 модели), а не по ощущению.
