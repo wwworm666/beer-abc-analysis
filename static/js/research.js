@@ -30,6 +30,9 @@
   const root = document.getElementById('rsRoot');
   if (!root) return;
   const $ = id => document.getElementById(id);
+  // Подписи моделей и уровней рассуждения у вопросов ленты (routes/research.py: _model_menu).
+  const parse = text => { try { return JSON.parse(text || '{}'); } catch (_) { return {}; } };
+  const MODEL_NAMES = parse(root.dataset.models), EFFORT_NAMES = parse(root.dataset.efforts);
   const els = {
     side: $('rsSide'), sideClose: $('rsSideClose'), sideToggle: $('rsSideToggle'), scrim: $('rsScrim'),
     threads: $('rsThreads'), threadsEmpty: $('rsThreadsEmpty'), threadsStatus: $('rsThreadsStatus'),
@@ -462,8 +465,8 @@
     const ask = el('div', 'rx-q');
     const who = whoLine(q);
     if (who) ask.append(el('div', 'rx-q-who', who));
-    const modelNames = {'claude-opus-5-5': 'Opus 5.5', 'gpt-6.1-sol': 'Sol', 'claude-fable-5-1': 'Fable 5.1', 'gpt-6-astra': 'Astra'};
-    const tags = [modelNames[q.model] || '', q.mode === 'report' ? 'ИССЛЕДОВАНИЕ' : '', q.fast ? 'БЫСТРО' : ''].filter(Boolean);
+    const model = MODEL_NAMES[q.model] ? MODEL_NAMES[q.model] + (EFFORT_NAMES[q.effort] ? ' · ' + EFFORT_NAMES[q.effort].toLowerCase() : '') : '';
+    const tags = [model, q.mode === 'report' ? 'ИССЛЕДОВАНИЕ' : '', q.fast ? 'БЫСТРО' : ''].filter(Boolean);
     if (tags.length) ask.append(el('div', 'rx-q-meta', tags.join(' · ')));
     ask.append(el('div', 'rx-q-text', q.question));
     if (q.files && q.files.length) ask.append(questionFiles(q.files));
@@ -741,7 +744,7 @@
     syncComposer();
     const requestId = newRequestId();          // новый на каждую отправку; повтор сети ниже шлёт тот же
     const gen = state.threadGen;
-    const body = { question, model: $('rsModel') ? $('rsModel').value : '', mode: state.mode,
+    const body = { question, model: pick.model, effort: pick.effort, mode: state.mode,
       fast: !!(els.fast && els.fast.getAttribute('aria-pressed') === 'true'), request_id: requestId };
     if (state.current) body.thread_id = state.current;
     const attached = typed ? state.files.slice() : [];         // готовый вопрос — без файлов: он о данных сети
@@ -891,41 +894,88 @@
       if (on && noHover && els.fastTip) toast(els.fastTip.textContent.replace(/\s+/g, ' ').trim());
     });
   }
-  const modelSelect = $('rsModel');
-  if (modelSelect) {
-    const picker = $('rsModelPicker'), button = $('rsModelBtn'), menu = $('rsModelMenu');
-    const options = [...menu.querySelectorAll('[data-model]')];
-    function choose(value) {
-      const option = options.find(o => o.dataset.model === value);
-      if (!option) return;
-      modelSelect.value = value;
-      $('rsModelLabel').textContent = option.querySelector('span').textContent;
-      options.forEach(o => o.setAttribute('aria-checked', String(o === option)));
-      try { localStorage.setItem(modelSelect.dataset.storageKey, value); } catch (_) {}
+  /* модель OpenAI и уровень рассуждения (2026-12-15): одно меню, две группы; выбор помнит браузер
+     для этого входа. Уровни — только из списка выбранной модели (data-efforts); не подходит прежний —
+     ближайший ниже по шкале, как providers.fit_effort на сервере бота. */
+  const picker = $('rsModelPicker');
+  const pick = { model: '', effort: '' };
+  if (picker) {
+    const button = $('rsModelBtn'), menu = $('rsModelMenu');
+    const models = [...menu.querySelectorAll('[data-model]')];
+    const efforts = [...menu.querySelectorAll('[data-effort]')];
+    const scale = efforts.map(o => o.dataset.effort);
+    const allowed = id => {
+      const item = models.find(o => o.dataset.model === id);
+      return item && item.dataset.efforts ? item.dataset.efforts.split(' ') : [];
+    };
+    const fit = (id, wanted) => {
+      const list = allowed(id);
+      if (!list.length) return '';
+      if (list.includes(wanted)) return wanted;
+      const lower = list.filter(e => scale.indexOf(e) < scale.indexOf(wanted));
+      return lower.length ? lower[lower.length - 1] : list[0];
+    };
+    const visible = () => [...models, ...efforts].filter(o => !o.hidden);
+    function render() {
+      const model = models.find(o => o.dataset.model === pick.model);
+      const list = allowed(pick.model);
+      models.forEach(o => o.setAttribute('aria-checked', String(o === model)));
+      efforts.forEach(o => {
+        o.hidden = !list.includes(o.dataset.effort);
+        o.setAttribute('aria-checked', String(o.dataset.effort === pick.effort));
+      });
+      $('rsModelEffortHead').hidden = !list.length;
+      const effort = efforts.find(o => o.dataset.effort === pick.effort);
+      $('rsModelLabel').textContent = model.dataset.label + (effort ? ' · ' + effort.dataset.label.toLowerCase() : '');
+    }
+    function choose(model, effort, remember) {
+      if (typeof model !== 'string' || !models.some(o => o.dataset.model === model)) return false;
+      pick.model = model;
+      // Уровень не выбран (был пункт Claude) — уровень из настроек бота, подогнанный под модель.
+      pick.effort = fit(model, effort || pick.effort || picker.dataset.effort || picker.dataset.botEffort);
+      render();
+      place();
+      if (remember) try { localStorage.setItem(picker.dataset.storageKey, JSON.stringify(pick)); } catch (_) {}
+      return true;
     }
     function closeModel(focus = false) {
       menu.hidden = true; button.setAttribute('aria-expanded', 'false');
       if (focus) button.focus();
     }
+    function place() {
+      // Меню длинное: открываем туда, где больше места, и не даём ему уйти за край экрана.
+      // Зовётся и после выбора модели: список уровней меняет высоту меню.
+      if (menu.hidden) return;
+      const r = button.getBoundingClientRect(), below = innerHeight - r.bottom - 16, above = r.top - 16;
+      menu.style.maxHeight = '';
+      const up = menu.offsetHeight > below && above > below;
+      menu.classList.toggle('is-up', up);
+      if (menu.offsetHeight > (up ? above : below)) menu.style.maxHeight = Math.max(160, up ? above : below) + 'px';
+    }
     function openModel() {
       menu.hidden = false; button.setAttribute('aria-expanded', 'true');
-      menu.classList.toggle('is-up', button.getBoundingClientRect().bottom + menu.offsetHeight + 16 > innerHeight);
-      (options.find(o => o.dataset.model === modelSelect.value) || options[0]).focus();
+      place();
+      (models.find(o => o.dataset.model === pick.model) || models[0]).focus();
     }
-    try { choose(localStorage.getItem(modelSelect.dataset.storageKey) || modelSelect.value); } catch (_) {}
-    button.addEventListener('click', () => menu.hidden ? openModel() : closeModel());
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(picker.dataset.storageKey) || 'null'); } catch (_) {}
+    if (!(saved && choose(saved.model, saved.effort))) choose(picker.dataset.model, picker.dataset.effort);
+    button.addEventListener('click', () => (menu.hidden ? openModel() : closeModel()));
     button.addEventListener('keydown', e => {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); openModel(); }
     });
-    options.forEach(o => o.addEventListener('click', () => { choose(o.dataset.model); closeModel(true); }));
+    // Модель — меню остаётся открытым (рядом выбор уровня); уровень — меню закрывается.
+    models.forEach(o => o.addEventListener('click', () => { choose(o.dataset.model, pick.effort, true); o.focus(); }));
+    efforts.forEach(o => o.addEventListener('click', () => { choose(pick.model, o.dataset.effort, true); closeModel(true); }));
     picker.addEventListener('keydown', e => {
       if (e.key === 'Escape') { e.preventDefault(); closeModel(true); }
       if (e.key === 'Tab') closeModel();
       if (!menu.hidden && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key) && e.target !== button) {
         e.preventDefault();
-        const i = options.indexOf(document.activeElement);
-        const next = e.key === 'Home' ? 0 : e.key === 'End' ? options.length - 1 : (i + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
-        options[next].focus();
+        const items = visible(), i = items.indexOf(document.activeElement);
+        const next = e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1
+          : (i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+        items[next].focus();
       }
     });
     document.addEventListener('click', e => { if (!picker.contains(e.target)) closeModel(); });
