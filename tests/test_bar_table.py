@@ -155,6 +155,8 @@ PALETTES = {
     'static/tg_chart/charts.js': ('const COLOR_TOKEN = {', '};'),
     'static/js/schedule/screens.js': ('var BAR_COLORS = {', '};'),
     'static/js/dashboard/modules/monthly_report.js': ('const BAR_COLORS = {', '};'),
+    # «Маркетинг» → «Рост базы»: столбики «Регистрации по шагам» по барам (2026-12-15).
+    'static/js/guests/charts.js': ('var BAR_COLORS = {', '};'),
     'templates/temperature.html': ('const HIST_COLORS = {', '};'),
 }
 
@@ -235,6 +237,7 @@ ALLOWED = {
     'static/tg_chart/charts.js': 'палитра графиков и порядок цветов, проверка выше',
     'static/js/schedule/screens.js': 'палитра графика смен, проверка выше',
     'static/js/dashboard/modules/monthly_report.js': 'палитра месячного отчёта, проверка выше',
+    'static/js/guests/charts.js': 'палитра «Регистраций по шагам» («Маркетинг»), проверка выше',
     'static/js/shared/period/scope.js': 'запасной список, проверка выше',
     'static/js/guest_hub/common.js': 'запасной список, проверка выше',
     'static/js/dashboard/core/bars.js': 'запасной список дашборда, проверка выше',

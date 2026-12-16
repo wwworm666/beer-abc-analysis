@@ -276,7 +276,8 @@ class TestLtvProductsVenues(VenueBase):
         self.assertFalse(s['never']['available'])
         self.assertEqual(s['never']['reason'], 'venue')
         net = ga.summary(self.store, period, ga.build_meta(self.store, period))
-        self.assertIsNone(net['never']['reason'])
+        # По сети причина другая: среза Orderia в этой витрине нет, а не «бар».
+        self.assertEqual(net['never']['reason'], 'no_source')
         self.assertTrue(net['registrations_by_store'])
 
 
@@ -309,7 +310,8 @@ class TestRoutes(VenueBase):
         return response.get_json()
 
     def test_store_reaches_every_report_and_meta(self):
-        for path in ('/api/guests/summary', '/api/guests/base-growth', '/api/guests/churn',
+        for path in ('/api/guests/summary', '/api/guests/base-growth',
+                     '/api/guests/registrations', '/api/guests/churn',
                      '/api/guests/activity', '/api/guests/frequency',
                      '/api/guests/cohorts/lifecycle', '/api/guests/retention',
                      '/api/guests/cohorts/revenue', '/api/guests/rfm', '/api/guests/ltv',

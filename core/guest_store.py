@@ -26,6 +26,7 @@ import threading
 from contextlib import contextmanager
 from datetime import datetime
 
+from core import msk_time
 from core.venues_config import PHYSICAL_VENUES
 
 SCHEMA_VERSION = 2
@@ -477,7 +478,10 @@ class GuestStore:
         от сломанного эндпоинта затрёт срез (см. orderia_client.fetch_never_cards,
         который на ошибке возвращает None, а не []).
         """
-        now = datetime.now().isoformat(timespec='seconds')
+        # Московское время с поясом (+03:00): по дате выгрузки отчёты решают, по какой день
+        # срез полный (guest_analytics._orderia_snapshot_day), а наивное datetime.now() в
+        # прод-образе — UTC (core/msk_time.py): выгрузка в 01:00 МСК датировалась бы вчерашним днём.
+        now = msk_time.now().isoformat(timespec='seconds')
         with self._lock, self._conn() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")

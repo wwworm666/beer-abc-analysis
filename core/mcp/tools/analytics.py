@@ -253,8 +253,9 @@ def _guest_step_prop() -> dict:
 
 _GUEST_META_NOTE = ('Считается по локальной витрине чеков гостей с картой лояльности (ночная '
                     'синхронизация), в iiko не ходит; meta ответа — границы периода, дата среза '
-                    'asof, последний полный день данных data_to, бар (venue; null — вся сеть), '
-                    'покрытие витрины и last_synced_at.')
+                    'asof, последний полный день данных data_to, period_state (complete / partial / '
+                    'future — период начался позже data_to, считать нечего), ytd_start (1 января '
+                    'года asof), бар (venue; null — вся сеть), покрытие витрины и last_synced_at.')
 
 # Бар отчётов «Маркетинга» (routes/guests.py::_ctx, core/guest_analytics.py, докстринг).
 _GUEST_VENUE_NOTE = ('store — бар: отчёт считается так, будто в сети один этот бар (только '
@@ -1412,13 +1413,18 @@ _T_GUESTS = [
         'первым чеком с картой не позже даты среза), active_guests (визит за 30 дней до даты '
         'среза), '
         'activity_segments, registrations и first_orders («Новые гости», за период и YTD), '
-        'conversion_pct, '
+        'conversion_pct (справочно: видны только купившие), '
         'avg_days_to_first_order, avg_frequency (визитов на гостя), avg_check (₽ = выручка / '
         'чеки), revenue_period и orders_period (только чеки с картой), avg_ltv (₽, на дату '
-        'avg_ltv_asof — как analytics_guests_ltv), '
-        'registrations_by_store, never — регистрации без покупок (Orderia) и честная конверсия. '
-        'С store: never.available=false и reason=venue (карта без покупок к бару не привязана), '
-        'registrations_by_store пуст (это сравнение баров). Формулы — guests.md, §14.',
+        'avg_ltv_asof — как analytics_guests_ltv); средние без данных — null. '
+        'registrations_by_store — по бару первой покупки; у не купивших бара нет, поэтому сумма '
+        '+ never.never_period = never.registered_total. never — регистрации и честная конверсия '
+        'по срезу Orderia (те же, что orderia у analytics_guests_base_growth): available=true, '
+        'если срез покрывает период целиком; иначе числа null и reason: no_source, future, '
+        'before_coverage (раньше начала данных Orderia), after_snapshot (позже snapshot_day — '
+        'последнего полного дня среза, срез устарел), venue (с store: карта без покупок к бару не '
+        'привязана). С store registrations_by_store пуст (это сравнение баров). Формулы — '
+        'guests.md, §14.',
         '/api/guests/summary', also_in=('content',),
     ),
     _guests_tool(
@@ -1431,8 +1437,34 @@ _T_GUESTS = [
         'analytics_guests_churn). '
         'С store: first_orders — первый чек гостя именно в этом баре (новые гости бара); '
         'registrations и conversion_pct — гости, чья первая покупка в сети была в этом баре; '
-        'base_size — гости с хотя бы одним чеком в баре.',
+        'base_size — гости с хотя бы одним чеком в баре. orderia (без store; с store — null) — '
+        'регистрации и честная конверсия по срезу Orderia, те же, что never у '
+        'analytics_guests_summary: status, snapshot_day (последний полный день среза), '
+        'never_total; period и ytd — registered_total (купившие + не купившие), bought, never, '
+        'conversion_pct, covered и reason (no_source / future / before_coverage / '
+        'after_snapshot); не покрыт — числа null.',
         '/api/guests/base-growth',
+    ),
+    _guests_tool(
+        'analytics_guests_registrations', 'Гости: динамика регистраций по барам',
+        'Динамика регистраций (вкладка «Рост базы», §1): выбранный период по шагам step. '
+        'series (от старых к новым) — p_start, p_end, label, clipped (шаг обрезан границей '
+        'периода), state (complete; partial — считано по asof; future — числа null), by_bar '
+        '(регистраций по бару ПЕРВОЙ ПОКУПКИ гостя: ключ бара, у закрытого бара — название склада '
+        'iiko, пустой ключ — склад не указан), total (сумма by_bar), never (не купившие из '
+        'среза Orderia, бар неизвестен). never есть только без store и только если срез Orderia '
+        'покрывает весь период — иначе null, причина в orderia.reason (как у '
+        'analytics_guests_base_growth). totals — то же за весь период: total = registrations, '
+        'total + never = orderia.period.registered_total у analytics_guests_base_growth. bars — '
+        'бары ряда (key, name, short; бар, открытый позже периода, не входит); steps_allowed — '
+        'шаги, дающие на этом периоде от 2 до ' + str(GUEST_SERIES_STEPS_MAX) + ' точек. '
+        'Источник видит регистрацию только у купивших: прошлые шаги дорастают, когда гость '
+        'покупает впервые. available=false — в источнике нет дат регистрации, ряд пуст. С store — '
+        'только этот бар, never null.',
+        '/api/guests/registrations',
+        extra_props={'step': _guest_step_prop()},
+        extra_query=('step',),
+        examples=({'date_from': '2026-09-01', 'date_to': '2026-11-30', 'step': 'month'},),
     ),
     _guests_tool(
         'analytics_guests_churn', 'Гости: отток и баланс базы',
@@ -1531,7 +1563,8 @@ _T_GUESTS = [
     _guests_tool(
         'analytics_guests_frequency', 'Гости: частота визитов',
         'Частота посещений за период и YTD (§4): guests_with_visits, total_visits, '
-        'avg_visits_per_guest (визиты / гости с визитом), сегменты 1 / 2–3 / 4–8 / 9+ визитов '
+        'avg_visits_per_guest (визиты / гости с визитом; null без визитов), сегменты 1 / 2–3 / '
+        '4–8 / 9+ визитов '
         'с долями. Визит — уникальная пара (гость, день).',
         '/api/guests/frequency',
     ),
@@ -1608,7 +1641,8 @@ _T_GUESTS = [
         'analytics_guests_ltv', 'Гости: LTV на дату',
         'LTV на дату (§8): asof = min(конец периода, последний полный день данных), все суммы '
         '— по чекам не позже asof (прошлый период не видит более поздней выручки). lifetime — '
-        'guests (первый визит до asof), revenue, avg_ltv = revenue / guests (₽), checks, '
+        'guests (первый визит до asof), revenue, avg_ltv = revenue / guests (₽; null без '
+        'гостей), checks, '
         'avg_check (₽) и checks_per_guest (2 знака): avg_ltv = avg_check × checks_per_guest. '
         'series — то же на конец каждого шага step выбранного периода (state complete / partial '
         '/ future; обрезанный границей шаг — clipped) и изменение к предыдущей точке: delta (₽) '
@@ -1660,10 +1694,13 @@ _T_GUESTS = [
         'покупки, сверенные с чеками витрины. totals — reported, confirmed (в чеках iiko гостя '
         'нет), junk (мусорные записи), false_positives (на деле покупал: same_card / other_card, '
         'fp_revenue ₽), reachable_telegram; period — registered_total, bought, never и '
-        'conversion_pct (регистрация → покупка; null для периодов до 2024-02, начала данных '
-        "Orderia); by_month, by_balance. export='csv' — список подтверждённых для реактивации "
-        '(карта, имя, телефон, Telegram, дата регистрации, баланс); срез Orderia обновляется '
-        'ночью. На бары не делится (карта без покупок к бару не привязана) — всегда вся сеть.',
+        'conversion_pct (регистрация → покупка), covered и reason: срез не покрывает период — '
+        'числа null, reason before_coverage (раньше начала данных Orderia, 2024-02), '
+        'after_snapshot (позже source.snapshot_day — последнего полного дня среза, день перед '
+        "выгрузкой), future или no_source; by_month, by_balance. export='csv' — список "
+        'подтверждённых для реактивации (карта, имя, телефон, Telegram, дата регистрации, '
+        'баланс); срез Orderia обновляется ночью. На бары не делится (карта без покупок к бару '
+        'не привязана) — всегда вся сеть.',
         '/api/guests/never',
         extra_props={'export': {'type': 'string', 'enum': ['csv'],
                                 'description': "'csv' — выгрузка подтверждённых карт."}},

@@ -7,7 +7,8 @@
 
 Временная логика ТЗ (обязательная для всех разделов):
 - Primary Period: неделя (ISO пн-вс) / календарный месяц / квартал / год;
-- YTD: с 1 января года даты окончания периода по дату среза;
+- YTD: с 1 января года даты среза по дату среза (год среза, а не конца периода: у
+  периода, начатого после последнего полного дня данных, YTD иначе был бы пустым);
 - Lifetime: вся загруженная история (покрытие витрины — в meta каждого ответа).
 
 Дата среза (meta['asof']) одна на все отчёты раздела: min(конец периода, последний
@@ -43,7 +44,7 @@
 Разбивка по барам (параметр venue, с 2026-09-29) — «бар как отдельное
 заведение»: берутся только чеки выбранного бара. Гость бара — тот, у кого есть
 хоть один чек в нём; первый заказ, последний визит, визиты, чеки, выручка и
-активность — только по этому бару. Поэтому сумма по четырём барам больше сети:
+активность — только по этому бару. Поэтому сумма по барам больше сети:
 гость двух баров посчитан в обоих (так же считал RFM по точке и прежний RFM
 на /discounts). Исключение — регистрация: карта одна на всю сеть, бара
 регистрации iiko не хранит, поэтому регистрация закрепляется за баром ПЕРВОЙ
@@ -61,7 +62,7 @@ from datetime import date, datetime, timedelta
 
 from core import msk_time, periods
 from core.guest_store import get_store
-from core.venues_config import PHYSICAL_VENUES, VENUES
+from core.venues_config import PHYSICAL_VENUES, SITE_BARS, VENUES
 
 # --- Константы метрик (все пороги объяснены, магических чисел в коде нет) ---
 
@@ -272,7 +273,16 @@ def build_meta(store, period, venue=None):
         'p_end': p_end.isoformat(),
         'asof': asof,
         'data_to': last_full,
-        'ytd_start': date(p_end.year, 1, 1).isoformat(),
+        # Сколько периода есть в данных — те же слова, что core/periods.period_state у полосы
+        # сайта: 'future' — период начался позже последнего полного дня (отчёты из одних нулей,
+        # UI вместо них пишет «считать пока нечего»), 'partial' — данные по дату среза внутри
+        # периода, 'complete' — период целиком.
+        'period_state': ('future' if period['p_start'].isoformat() > cut
+                         else 'complete' if p_end.isoformat() <= cut else 'partial'),
+        # YTD — с 1 января года ДАТЫ СРЕЗА: срез бывает раньше конца периода (период ещё
+        # идёт или начался после последнего полного дня), и при старте от года конца периода
+        # «1 января 2027 .. 31.12.2026» был пустым отрезком — YTD показывал нули.
+        'ytd_start': date(int(asof[:4]), 1, 1).isoformat(),
         'venue': venue,
         'venue_name': VENUES.get(venue, {}).get('name') if venue else None,
         'coverage_from': cov['date_from'],
@@ -546,6 +556,11 @@ def base_growth(store, period, meta, venue=None):
     Период и размер базы — по дату среза (meta['asof'], последний полный день данных):
     «новые гости» те же, что у оттока, а размер базы прошлого периода не растёт от
     гостей, пришедших позже (2026-10-29).
+
+    orderia — регистрации и честная конверсия по срезу Orderia (§15, _orderia_block): там
+    знаменатель полон — купившие плюс не купившие. Те же числа берёт «Сводка», поэтому
+    «Конверсия в заказ» на обеих вкладках одна величина. С баром — None: карта без
+    покупок к бару не привязана.
     """
     p_start, p_end = period['p_start'].isoformat(), meta['asof']
     ytd_start = meta['ytd_start']
@@ -553,6 +568,7 @@ def base_growth(store, period, meta, venue=None):
     venue = resolve_venue(venue)
     first_sql, first_params = _first_order_sql(venue)
     reg_sql, reg_params = _venue_cond(venue, 'first_order_store')
+    snap = None if venue else _never_snapshot(store)
 
     def slice_metrics(conn, d_from, d_to):
         regs = conv = avg_days = None
@@ -597,7 +613,143 @@ def base_growth(store, period, meta, venue=None):
             'period': slice_metrics(conn, p_start, p_end),
             'ytd': slice_metrics(conn, ytd_start, p_end),
             'lifetime': {'base_size': base_size},
+            'orderia': (_orderia_block(conn, snap, p_start, ytd_start, p_end)
+                        if snap is not None else None),
         }
+    return out
+
+
+def steps_allowed(period, scope_from=None):
+    """Шаги ряда, дающие на периоде от 2 до SERIES_STEPS_MAX точек, — кнопки шага на странице.
+
+    Одна точка ничего не показывает в динамике, больше SERIES_STEPS_MAX — ошибка 400
+    (range_steps). Шаг по длине периода (series_step) входит всегда, даже с одной точкой:
+    у одного дня другого шага нет. Порядок — от мелкого к крупному (SERIES_STEPS).
+    """
+    auto = series_step(period)
+    out = []
+    for step in SERIES_STEPS:
+        try:
+            points = len(range_steps(period, step, scope_from))
+        except ParamError:
+            continue
+        if step == auto or points >= 2:
+            out.append(step)
+    return out
+
+
+def registrations_series(store, period, meta, venue=None, step=None):
+    """Динамика регистраций (§1, «Рост базы»): выбранный период по шагам, по барам.
+
+    Регистрация закрепляется за баром ПЕРВОЙ ПОКУПКИ гостя (guests.first_order_store): iiko
+    бара регистрации не хранит. Так же считают «Регистраций на точку» «Сводки» и registrations
+    «Роста базы» с баром, поэтому бары в сумме дают сеть, а totals.total равен registrations
+    «Роста базы» за период.
+
+    - Шаг — series_step: по длине периода (до 7 дней — дни, до 92 — недели, до 5 лет —
+      месяцы, дальше годы) или заданный ?step. Крайние шаги обрезаны границами периода
+      (clipped). Шаги, кончившиеся до первой известной регистрации (у бара — его гостя),
+      отброшены (range_steps). Больше SERIES_STEPS_MAX точек — ParamError (400).
+    - Состояние шага — как у «Оттока»: future (начался позже последнего полного дня
+      данных; числа None), partial (идёт: считан по последний полный день, asof),
+      complete. Регистрации считаются по дату регистрации в iiko, а она у купивших с
+      2024 года на деле равна дню первой покупки.
+    - by_bar — {ключ бара: регистраций}. Ключ — guests.first_order_store: бар сайта,
+      название склада iiko у закрытого бара, '' — склад не указан («Без бара»). total —
+      сумма by_bar.
+    - never — подтверждённые некупившие из среза Orderia (_never_in, бар неизвестен).
+      Только по всей сети и только если срез покрывает ВЕСЬ период по дату среза
+      (_orderia_slice): тогда сумма шага с never — честные регистрации, как карточка
+      «Регистрации за период». Покрыта часть периода — never у всех шагов None: столбики
+      с некупившими и без них рядом читались бы как рост или падение.
+    - bars — бары ряда в порядке таблицы баров сайта; бар, открытый позже конца периода и
+      без регистраций, не входит. Склады вне таблицы — в конце, по убыванию регистраций.
+    - steps_allowed — шаги с 2..SERIES_STEPS_MAX точками на этом периоде (steps_allowed()).
+    - available = False — источник без дат регистрации (fallback_mode, регистрация =
+      первая покупка): ряд пуст, total None.
+
+    -> {'available', 'step', 'steps_allowed', 'data_to', 'scope_from', 'bars', 'series',
+        'totals': {'by_bar', 'total', 'never'}, 'orderia'}; orderia — None с баром, иначе
+       {'covered', 'reason', 'status', 'snapshot_day', 'coverage_month_start'}.
+    """
+    venue = resolve_venue(venue)
+    step = series_step(period, step)
+    last_full = data_to(meta)
+    p_start, p_end = period['p_start'].isoformat(), period['p_end'].isoformat()
+    venue_sql, venue_params = _venue_cond(venue, 'first_order_store')
+    snap = None if venue else _never_snapshot(store)
+    out = {'available': not meta['fallback_mode'], 'step': step, 'steps_allowed': [step],
+           'data_to': last_full, 'scope_from': None, 'bars': [], 'series': [],
+           'totals': {'by_bar': {}, 'total': None if meta['fallback_mode'] else 0,
+                      'never': None},
+           'orderia': None}
+    with store.conn() as conn:
+        scope_from = conn.execute(
+            "SELECT MIN(registration_date) d FROM guests WHERE registration_source='iiko' "
+            "AND registration_date IS NOT NULL AND registration_date != ''" + venue_sql,
+            venue_params).fetchone()['d']
+        out['scope_from'] = scope_from
+        if snap is not None:
+            whole = _orderia_slice(conn, snap, p_start, meta['asof'])
+            out['orderia'] = {'covered': whole['covered'], 'reason': whole['reason'],
+                              'status': snap['src']['status'],
+                              'snapshot_day': snap['snapshot_day'],
+                              'coverage_month_start': snap['coverage_month_start']}
+        if meta['fallback_mode'] or not last_full or not scope_from:
+            return out
+        windows = range_steps(period, step, scope_from)
+        out['steps_allowed'] = steps_allowed(period, scope_from)
+        rows = conn.execute(
+            "SELECT registration_date d, first_order_store s, COUNT(*) n FROM guests "
+            "WHERE registration_source='iiko' AND registration_date >= ? "
+            "AND registration_date <= ?" + venue_sql +
+            " GROUP BY registration_date, first_order_store",
+            [p_start, min(p_end, last_full)] + venue_params).fetchall()
+
+    covered = bool(out['orderia'] and out['orderia']['covered'])
+    series, starts = [], []
+    for w in windows:
+        s, e = w['p_start'].isoformat(), w['p_end'].isoformat()
+        row = {'p_start': s, 'p_end': e, 'label': w['label'], 'clipped': w['clipped']}
+        if s > last_full:
+            row.update({'state': 'future', 'asof': None, 'by_bar': None, 'total': None,
+                        'never': None})
+        else:
+            asof = min(e, last_full)
+            row.update({'state': 'complete' if e <= last_full else 'partial', 'asof': asof,
+                        'by_bar': {}, 'total': 0,
+                        'never': _never_in(snap, s, asof) if covered else None})
+        series.append(row)
+        starts.append(s)
+    totals = {}
+    for r in rows:
+        # Шаги идут подряд и покрывают период целиком: шаг даты — последний начавшийся не позже неё.
+        i = bisect_right(starts, r['d']) - 1
+        if i < 0 or series[i]['state'] == 'future':
+            continue
+        key = r['s'] or ''
+        series[i]['by_bar'][key] = series[i]['by_bar'].get(key, 0) + r['n']
+        series[i]['total'] += r['n']
+        totals[key] = totals.get(key, 0) + r['n']
+
+    bars = []
+    for b in SITE_BARS:
+        if venue and b['key'] != venue:
+            continue
+        if b['key'] in totals or not b['opened'] or b['opened'] <= p_end:
+            bars.append({'key': b['key'], 'name': b['name'], 'short': b['short']})
+    for key in sorted((k for k in totals if k not in PHYSICAL_VENUES),
+                      key=lambda k: (-totals[k], k)):
+        # Пустой склад — «Без бара», как в таблице «Регистраций на точку»; «бар неизвестен»
+        # там и здесь — только у некупивших из Orderia.
+        bars.append({'key': key, 'name': key or 'Без бара', 'short': key or 'Без бара'})
+    out.update({
+        'series': series,
+        'bars': bars,
+        'totals': {'by_bar': totals, 'total': sum(totals.values()),
+                   'never': (sum(r['never'] for r in series if r['never'] is not None)
+                             if covered else None)},
+    })
     return out
 
 
@@ -677,7 +829,8 @@ def frequency(store, period, meta, venue=None):
         return {
             'guests_with_visits': n_guests,
             'total_visits': total_visits,
-            'avg_visits_per_guest': round(total_visits / n_guests, 1) if n_guests else 0.0,
+            # Нет гостей с визитом — среднего нет (None, в UI прочерк), а не «0 визитов на гостя».
+            'avg_visits_per_guest': round(total_visits / n_guests, 1) if n_guests else None,
             'segments': [
                 {'segment': label, 'count': seg_counts[label],
                  'share_pct': _pct(seg_counts[label], n_guests)}
@@ -919,7 +1072,7 @@ def rfm(store, period, meta, include_guests=True, venue=None):
     venue — ключ точки из PHYSICAL_VENUES или None (вся сеть). При фильтре по
     точке R/F/M считаются ТОЛЬКО по чекам этой точки: это ответ на вопрос «как
     гость ведёт себя в этом баре», а не «как он ведёт себя вообще, но был здесь».
-    Поэтому сумма гостей по четырём барам БОЛЬШЕ сетевого числа — гость, ходящий
+    Поэтому сумма гостей по барам БОЛЬШЕ сетевого числа — гость, ходящий
     в два бара, попадает в оба среза. Так же считал прежний RFM на /discounts,
     где фильтр по бару шёл в OLAP-запрос.
     """
@@ -1191,7 +1344,8 @@ def ltv(store, period, meta, venue=None, step=None, series=True):
         'lifetime': {
             'guests': guests,
             'revenue': round(revenue),
-            'avg_ltv': round(revenue / guests) if guests else 0,
+            # Без гостей среднего нет (None, в UI прочерк): «0 ₽» читалось бы как «гости не платят».
+            'avg_ltv': round(revenue / guests) if guests else None,
             'checks': checks,
             'avg_check': round(avg_check) if avg_check is not None else None,
             'checks_per_guest': round(per_guest, 2) if per_guest is not None else None,
@@ -1200,7 +1354,7 @@ def ltv(store, period, meta, venue=None, step=None, series=True):
             'guests': ytd_row['n'],
             'revenue': round(ytd_row['rev'] or 0),
             'avg_revenue_per_guest': (round((ytd_row['rev'] or 0) / ytd_row['n'])
-                                      if ytd_row['n'] else 0),
+                                      if ytd_row['n'] else None),
         },
         'by_venue': venues_out,
         'step': step,
@@ -2172,36 +2326,48 @@ def _classify_never_card(row, guest_ids, card_to_guest, totals, ambiguous_cards)
             else 'other_card'), gid
 
 
-def never_buyers(store, period, meta, months=24, include_list=False):
-    """Зарегистрировались и ни разу не купили (§15, источник — Orderia).
+def _orderia_snapshot_day(fetched_at):
+    """Последний день, который срез Orderia покрывает целиком (ISO), или None — выгрузки не было.
 
-    Закрывает дыру, о которой сказано в §1: OLAP iiko видит гостя только с
-    первой покупкой, поэтому слой «карта выдана, покупок нет» витрине не
-    виден в принципе. Orderia отдаёт его эндпоинтом never.php.
-
-    Каждая карта сверяется с витриной (см. _classify_never_card) — в отчёт как
-    «подтверждённые» идут только те, кого в чеках iiko действительно нет.
-
-    Конверсия периода считается честно, потому что теперь есть знаменатель:
-    зарегистрировались(P) = купившие с датой регистрации в P + подтверждённые
-    некупившие с датой регистрации в P. Считается только если период целиком
-    внутри покрытия Orderia — на более ранних периодах некупивших в источнике
-    нет, и конверсия ложно вышла бы 100%. Период — по дату среза (meta['asof']),
-    как регистрации на «Росте базы».
+    Срез — список карт без покупок на момент выгрузки (never_sync.fetched_at). День выгрузки
+    покрыт не целиком: кто зарегистрировался после неё, в срез не попал. Поэтому полные дни —
+    по день ПЕРЕД выгрузкой. Ночная выгрузка (08:10 МСК) даёт вчерашний день — тот же, что
+    последний полный день витрины. Дата выгрузки — московская (guest_store.replace_never_cards
+    пишет её с поясом +03:00); выгрузки до 2026-12-15 записаны по UTC прод-образа, и их дата
+    бывает на день раньше московской — граница от этого только осторожнее.
     """
-    p_start, p_end = period['p_start'].isoformat(), meta['asof']
-    src = store.never_sync_state()
+    if not fetched_at:
+        return None
+    try:
+        day = date.fromisoformat(str(fetched_at)[:10])
+    except ValueError:
+        return None
+    return (day - timedelta(days=1)).isoformat()
 
+
+def _never_snapshot(store):
+    """Срез Orderia, сверенный с витриной, — общий для §15, «Роста базы» и «Сводки».
+
+    Каждая карта сверяется с витриной (_classify_never_card): «подтверждённые» — те, кого в
+    чеках iiko действительно нет; мусорные записи (_is_junk_never_card) отбрасываются.
+
+    -> dict:
+    - src — состояние выгрузки (never_sync_state: fetched_at, total, status, error);
+    - rows — все строки среза; real — подтверждённые без мусора; junk — мусорные;
+    - false_pos — ложные срабатывания (строки таблицы §15); fp_revenue_by_guest — их выручка
+      по гостю;
+    - coverage_from / coverage_to — самая ранняя и самая поздняя дата регистрации в срезе;
+    - coverage_month_start — первое число месяца самой ранней карты (нижняя граница
+      честной конверсии, _orderia_slice);
+    - snapshot_day — последний полный день среза (верхняя граница, _orderia_snapshot_day).
+    """
+    src = store.never_sync_state()
     with store.conn() as conn:
         rows = [dict(r) for r in conn.execute(
             "SELECT source_id, card_number, name, lastname, phone_raw, "
             "phone_canon, telegram, balance, registered_at, phone_valid "
             "FROM never_cards")]
         guest_ids, card_to_guest, totals = _buyer_index(conn)
-        bought_in_period = conn.execute(
-            "SELECT COUNT(*) n FROM guests WHERE registration_source='iiko' "
-            "AND registration_date >= ? AND registration_date <= ?",
-            (p_start, p_end)).fetchone()['n']
 
     # Номера карт, встречающиеся в срезе Orderia больше одного раза: по ним
     # нельзя привязываться к гостю (см. _classify_never_card).
@@ -2242,7 +2408,128 @@ def never_buyers(store, period, meta, months=24, include_list=False):
 
     reg_dates = [r['registered_at'] for r in rows if r['registered_at']]
     cov_from = min(reg_dates) if reg_dates else None
-    cov_to = max(reg_dates) if reg_dates else None
+    return {
+        'src': src, 'rows': rows, 'real': real, 'junk': junk, 'false_pos': false_pos,
+        'fp_revenue_by_guest': fp_revenue_by_guest,
+        'coverage_from': cov_from,
+        'coverage_to': max(reg_dates) if reg_dates else None,
+        'coverage_month_start': f"{cov_from[:7]}-01" if cov_from else None,
+        'snapshot_day': _orderia_snapshot_day(src['fetched_at']),
+    }
+
+
+def _never_in(snap, d_from, d_to):
+    """Подтверждённых некупивших среза с датой регистрации в Orderia внутри [d_from..d_to] (ISO).
+
+    Одно правило для карточек (_orderia_slice) и шагов «Динамики регистраций»
+    (registrations_series): шаги в сумме дают ровно число карточки. Покрытие отрезка срезом
+    проверяет вызывающий.
+    """
+    return sum(1 for r in snap['real'] if d_from <= (r['registered_at'] or '') <= d_to)
+
+
+def _orderia_slice(conn, snap, d_from, d_to):
+    """Регистрации и честная конверсия за [d_from..d_to] (ISO, включительно) по срезу Orderia.
+
+    зарегистрировались = купившие (дата регистрации в iiko внутри отрезка) + подтверждённые
+    некупившие (дата регистрации в Orderia внутри отрезка); конверсия = купившие /
+    зарегистрировались, %, 1 знак. Знаменатель полон по построению: зарегистрировавшийся
+    либо купил (и лежит в guests), либо нет (и лежит в срезе), — но только там, где срез
+    покрывает отрезок целиком (covered). Иначе reason:
+    - 'no_source'       — среза нет: интеграция не настроена, ни разу не ответила или
+                          отдала пустой список;
+    - 'future'          — отрезок начинается позже даты среза отчёта: считать нечего;
+    - 'before_coverage' — отрезок начинается раньше месяца самой ранней карты среза:
+                          некупивших того времени в источнике нет, конверсия ложно вышла бы 100%;
+    - 'after_snapshot'  — отрезок кончается позже последнего полного дня среза
+                          (_orderia_snapshot_day): кто зарегистрировался после выгрузки, в срез
+                          не попал, и конверсия ложно росла бы к 100%. Так было на проде: выгрузка
+                          перестала проходить после 11.08.2026, и сентябрь-декабрь показывали
+                          «100%, не купили 0».
+    У непокрытого отрезка registered_total, never и conversion_pct — None: часть некупивших
+    неизвестна, любое число было бы занижено. bought — всегда (это витрина). Покрыт, но
+    регистраций нет — registered_total = 0 и never = 0, conversion_pct = None (делить не на что).
+
+    Нижний порог — по МЕСЯЦУ самой ранней карты: внутри месяца период стартует раньше
+    конкретной даты, и посуточное сравнение отключало бы конверсию на первом же валидном
+    месяце. Сам порог эвристический: срез — это те, кто НЕ купил до сих пор, и по нему нельзя
+    отличить «до 2024-02 система не вела карты» от «все, кто регистрировался раньше, в итоге
+    что-то купили».
+
+    Оговорка о датах (docs/guests.md, «Честная конверсия»): купивший попадает в отрезок по
+    дате регистрации в iiko, а она с 2024 года на деле равна дню первой покупки; некупивший —
+    по дате регистрации в Orderia. Гость, купивший через месяцы после регистрации, уходит из
+    некупивших месяца регистрации и встаёт в купившие месяца покупки, поэтому прошлые месяцы
+    со временем меняются. Точнее не посчитать: Orderia отдаёт даты регистрации только у тех,
+    кто ещё не купил.
+    """
+    bought = conn.execute(
+        "SELECT COUNT(*) n FROM guests WHERE registration_source='iiko' "
+        "AND registration_date >= ? AND registration_date <= ?",
+        (d_from, d_to)).fetchone()['n']
+    if not (snap['rows'] and snap['coverage_month_start'] and snap['snapshot_day']):
+        reason = 'no_source'
+    elif d_from > d_to:
+        reason = 'future'
+    elif d_from < snap['coverage_month_start']:
+        reason = 'before_coverage'
+    elif d_to > snap['snapshot_day']:
+        reason = 'after_snapshot'
+    else:
+        reason = None
+    if reason:
+        return {'registered_total': None, 'bought': bought, 'never': None,
+                'conversion_pct': None, 'conversion_available': False,
+                'covered': False, 'reason': reason}
+    never = _never_in(snap, d_from, d_to)
+    total = bought + never
+    conversion = _pct(bought, total) if total else None
+    return {'registered_total': total, 'bought': bought, 'never': never,
+            'conversion_pct': conversion, 'conversion_available': conversion is not None,
+            'covered': True, 'reason': None}
+
+
+def _orderia_block(conn, snap, p_start, ytd_start, asof):
+    """Блок orderia «Роста базы» и «Сводки»: состояние среза и честные регистрации P и YTD.
+
+    never_total — подтверждённых некупивших во всём срезе (за все даты регистрации), None —
+    среза нет. period / ytd — _orderia_slice по дату среза отчёта.
+    """
+    src = snap['src']
+    return {
+        'status': src['status'],
+        'error': src['error'],
+        'fetched_at': src['fetched_at'],
+        'snapshot_day': snap['snapshot_day'],
+        'coverage_from': snap['coverage_from'],
+        'never_total': len(snap['real']) if snap['rows'] else None,
+        'period': _orderia_slice(conn, snap, p_start, asof),
+        'ytd': _orderia_slice(conn, snap, ytd_start, asof),
+    }
+
+
+def never_buyers(store, period, meta, months=24, include_list=False):
+    """Зарегистрировались и ни разу не купили (§15, источник — Orderia).
+
+    Закрывает дыру, о которой сказано в §1: OLAP iiko видит гостя только с
+    первой покупкой, поэтому слой «карта выдана, покупок нет» витрине не
+    виден в принципе. Orderia отдаёт его эндпоинтом never.php.
+
+    Срез и его сверка с витриной — _never_snapshot: в отчёт как «подтверждённые» идут
+    только те, кого в чеках iiko действительно нет.
+
+    Конверсия периода — честная (_orderia_slice): зарегистрировались(P) = купившие с датой
+    регистрации в P + подтверждённые некупившие с датой регистрации в P. Считается, только
+    если срез покрывает период целиком — снизу (месяц самой ранней карты) и сверху
+    (последний полный день среза, source.snapshot_day); иначе period.reason говорит, почему
+    нет. Период — по дату среза (meta['asof']), как регистрации на «Росте базы».
+    """
+    snap = _never_snapshot(store)
+    src, rows, real, junk, false_pos = (snap['src'], snap['rows'], snap['real'],
+                                        snap['junk'], snap['false_pos'])
+    fp_revenue_by_guest = snap['fp_revenue_by_guest']
+    with store.conn() as conn:
+        period_slice = _orderia_slice(conn, snap, period['p_start'].isoformat(), meta['asof'])
 
     # Помесячная динамика подтверждённых (без мусора), от свежих к старым.
     by_month = {}
@@ -2258,37 +2545,16 @@ def never_buyers(store, period, meta, months=24, include_list=False):
     for r in real:
         by_balance[r['balance']] = by_balance.get(r['balance'], 0) + 1
 
-    in_period = [r for r in real if p_start <= (r['registered_at'] or '') <= p_end]
-    registered_total = bought_in_period + len(in_period)
-
-    # Знаменатель корректен по построению: зарегистрировавшийся либо в итоге
-    # купил (и лежит в guests с датой регистрации), либо не купил и лежит в
-    # never_cards. Третьего не дано, поэтому сумма — это все регистрации периода.
-    #
-    # Но только внутри покрытия Orderia. Самая ранняя карта в списке —
-    # 2024-02-29 на проде, а регистрации в витрине начинаются с 2017 года: для
-    # старых периодов некупивших в источнике просто нет, и конверсия ложно
-    # вышла бы 100%. Порог берём по МЕСЯЦУ самой ранней карты: внутри месяца
-    # период стартует раньше конкретной даты, и посуточное сравнение отключало
-    # бы конверсию на первом же валидном месяце.
-    #
-    # Оговорка: сам порог эвристический. Список Orderia — снимок тех, кто НЕ
-    # купил до сих пор; по нему нельзя отличить «до 2024-02 система не вела
-    # карты» от «все, кто регистрировался раньше, в итоге что-то купили».
-    coverage_month_start = f"{cov_from[:7]}-01" if cov_from else None
-    conversion = (_pct(bought_in_period, registered_total)
-                  if coverage_month_start and p_start >= coverage_month_start
-                  and registered_total else None)
-
     out = {
         'source': {
             'configured': src['status'] != 'never_run' or bool(rows),
             'status': src['status'],
             'fetched_at': src['fetched_at'],
+            'snapshot_day': snap['snapshot_day'],
             'error': src['error'],
             'reported': src['total'] if src['total'] is not None else len(rows),
         },
-        'coverage': {'from': cov_from, 'to': cov_to},
+        'coverage': {'from': snap['coverage_from'], 'to': snap['coverage_to']},
         'totals': {
             'reported': len(rows),
             'confirmed': len(real),
@@ -2300,13 +2566,7 @@ def never_buyers(store, period, meta, months=24, include_list=False):
             'fp_revenue': sum(fp_revenue_by_guest.values()),
             'reachable_telegram': sum(1 for r in real if (r['telegram'] or '').strip()),
         },
-        'period': {
-            'registered_total': registered_total,
-            'bought': bought_in_period,
-            'never': len(in_period),
-            'conversion_pct': conversion,
-            'conversion_available': conversion is not None,
-        },
+        'period': period_slice,
         'by_month': months_rows,
         'by_balance': [{'balance': b, 'count': n}
                        for b, n in sorted(by_balance.items(),
@@ -2326,38 +2586,54 @@ def never_buyers(store, period, meta, months=24, include_list=False):
 
 # ---------------------------------------------------------------- §14 Сводка
 
-def _summary_never(never):
-    """Блок never сводки из §15; never=None — выбран бар, Orderia его не знает.
+def _summary_never(orderia):
+    """Блок never сводки из блока orderia «Роста базы»; orderia=None — выбран бар.
 
     Карта без покупок к бару не привязана (Orderia бара не передаёт, а чека,
     по которому его можно было бы определить, у такой карты нет), поэтому с
     баром блок недоступен с причиной reason='venue', и сводка берёт регистрации
     и конверсию из витрины, как без Orderia.
+
+    available — срез покрывает период целиком (_orderia_slice): числа честные, в том
+    числе нули — за день без регистраций 0 и 0, а конверсии нет (делить не на что).
+    Иначе reason из _orderia_slice, числа периода — None, и UI пишет причину.
     """
-    if never is None:
+    if orderia is None:
         return {'available': False, 'reason': 'venue', 'source_status': None,
-                'registered_total': None, 'bought': None, 'never_period': None,
-                'never_total': None, 'conversion_pct': None}
+                'snapshot_day': None, 'registered_total': None, 'bought': None,
+                'never_period': None, 'never_total': None, 'conversion_pct': None}
+    p = orderia['period']
     return {
-        # available = срез Orderia есть и период внутри его покрытия
-        'available': never['period']['conversion_available'],
-        'reason': None,
-        'source_status': never['source']['status'],
-        'registered_total': never['period']['registered_total'],
-        'bought': never['period']['bought'],
-        'never_period': never['period']['never'],
-        'never_total': never['totals']['confirmed'],
-        'conversion_pct': never['period']['conversion_pct'],
+        'available': p['covered'],
+        'reason': p['reason'],
+        'source_status': orderia['status'],
+        'snapshot_day': orderia['snapshot_day'],
+        'registered_total': p['registered_total'],
+        'bought': p['bought'] if p['covered'] else None,
+        'never_period': p['never'],
+        'never_total': orderia['never_total'],
+        'conversion_pct': p['conversion_pct'],
     }
+
+
+def _avg_money(total, count):
+    """Среднее в рублях (до рубля) или None, если делить не на что: «0 ₽» у периода без
+    чеков читалось бы как «гости ничего не платят», в UI — прочерк."""
+    return round((total or 0) / count) if count else None
 
 
 def summary(store, period, meta, venue=None):
     """Дашборд маркетолога (ТЗ §14): сводные показатели из готовых функций.
 
-    Регистрации и конверсия берутся из §15, если данные Orderia есть: только там
-    известен полный знаменатель. Без Orderia остаётся прежнее поведение — виден
-    лишь тот, кто купил, и конверсия обречена быть около 100% (показывается
-    справочно). Признак `never.available` говорит UI, какой из двух случаев.
+    Регистрации и конверсия берутся из среза Orderia (блок orderia «Роста базы», §15), если
+    он покрывает период: только там известен полный знаменатель. Иначе остаётся прежнее
+    поведение — виден лишь тот, кто купил, и конверсия обречена быть около 100%
+    (показывается справочно). Признак `never.available` говорит UI, какой из двух случаев,
+    `never.reason` — почему срез период не покрывает.
+
+    Средние (чек, частота, LTV) у пустого множества — None, а не 0. Период, начатый после
+    последнего полного дня данных, — meta['period_state'] == 'future': UI показывает
+    «считать пока нечего» вместо нулей.
 
     С баром (venue) все показатели — по этому бару (правила — в докстрингах
     частей). На бар не делятся: §15 (never.available=False, reason='venue') и
@@ -2369,7 +2645,6 @@ def summary(store, period, meta, venue=None):
     act = activity(store, period, meta, venue)
     freq = frequency(store, period, meta, venue)
     ltv_block = ltv(store, period, meta, venue, series=False)   # сводке ряд не нужен
-    never = None if venue else never_buyers(store, period, meta)
     store_sql, store_params = _venue_cond(venue)
     with store.conn() as conn:
         chk = conn.execute(
@@ -2380,12 +2655,13 @@ def summary(store, period, meta, venue=None):
             "SELECT COUNT(*) orders, SUM(revenue) rev FROM receipts "
             "WHERE open_date >= ? AND open_date <= ?" + store_sql,
             [meta['ytd_start'], p_end] + store_params).fetchone()
+        # Равные числа — по ключу бара: порядок строк не зависит от того, как SQLite их отдал.
         regs_by_store = [] if venue else conn.execute(
             """
             SELECT first_order_store store, COUNT(*) n FROM guests
             WHERE registration_source='iiko'
               AND registration_date >= ? AND registration_date <= ?
-            GROUP BY first_order_store ORDER BY n DESC
+            GROUP BY first_order_store ORDER BY n DESC, first_order_store
             """, (p_start, p_end)).fetchall()
     active_seg = next(s for s in act['segments'] if s['segment'] == 'active')
     return {
@@ -2400,10 +2676,8 @@ def summary(store, period, meta, venue=None):
         'conversion_ytd_pct': growth['ytd']['conversion_pct'],
         'avg_days_to_first_order': growth['period']['avg_days_to_first_order'],
         'avg_frequency': freq['period']['avg_visits_per_guest'],
-        'avg_check': (round((chk['rev'] or 0) / chk['orders'])
-                      if chk['orders'] else 0),
-        'avg_check_ytd': (round((chk_ytd['rev'] or 0) / chk_ytd['orders'])
-                          if chk_ytd['orders'] else 0),
+        'avg_check': _avg_money(chk['rev'], chk['orders']),
+        'avg_check_ytd': _avg_money(chk_ytd['rev'], chk_ytd['orders']),
         'revenue_period': round(chk['rev'] or 0),
         'orders_period': chk['orders'],
         'avg_ltv': ltv_block['lifetime']['avg_ltv'],
@@ -2412,5 +2686,5 @@ def summary(store, period, meta, venue=None):
             {'store': r['store'],
              'store_name': VENUES.get(r['store'], {}).get('name', r['store']),
              'count': r['n']} for r in regs_by_store],
-        'never': _summary_never(never),
+        'never': _summary_never(growth['orderia']),
     }

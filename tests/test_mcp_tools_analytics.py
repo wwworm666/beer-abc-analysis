@@ -642,7 +642,8 @@ def test_bar_ids_match_code():
                     'analytics_guests_sync_status'}
     guest_tools = [spec for spec in analytics.TOOLS if spec.path.startswith('/api/guests/')]
     # 19 с 2026-10-30: гости плиток «Оттока» поимённо (analytics_guests_churn_guests).
-    assert len(guest_tools) == 19, len(guest_tools)
+    # 20 с 2026-12-15: динамика регистраций по барам (analytics_guests_registrations).
+    assert len(guest_tools) == 20, len(guest_tools)
     for spec in guest_tools:
         props = spec.input_schema.get('properties', {})
         if spec.name in network_only:

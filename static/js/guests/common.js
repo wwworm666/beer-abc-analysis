@@ -46,6 +46,11 @@ window.Guests = (function () {
         if (n === null || n === undefined) return '—';
         return (Math.round(n * 10) / 10).toString().replace('.', ',') + '%';
     }
+    // Одна цифра после запятой, как в ответе (частота, дни): 2 -> «2,0»; null — прочерк, среднего нет.
+    function fmtDec1(n) {
+        if (n === null || n === undefined) return '—';
+        return (Math.round(n * 10) / 10).toFixed(1).replace('.', ',');
+    }
     function fmtDate(iso) {
         if (!iso) return '—';
         var p = iso.split('-');
@@ -209,6 +214,39 @@ window.Guests = (function () {
         }).join('');
         return '<details class="how-block"><summary>Как считается</summary>' + items + '</details>';
     }
+    // Почему честной конверсии (срез Orderia, §15) за период нет — короткая подпись под числом.
+    // reason — из ответа (core/guest_analytics._orderia_slice; 'venue' — выбран бар), status —
+    // состояние выгрузки Orderia, snapshotDay — последний полный день среза. Срез период покрывает,
+    // но регистраций нет (reason = null) — «нет регистраций за период».
+    function orderiaNote(reason, status, snapshotDay) {
+        if (reason === 'venue') return 'по барам не делится';
+        if (reason === 'future') return 'период ещё без данных';
+        if (reason === 'before_coverage') return 'период старше данных Orderia';
+        if (reason === 'after_snapshot') {
+            return 'срез Orderia по ' + fmtDate(snapshotDay) +
+                (status === 'error' ? ' — обновление не проходит' : '');
+        }
+        if (reason === 'no_source') {
+            return status === 'never_run' ? 'интеграция с Orderia не настроена' : 'данные Orderia недоступны';
+        }
+        return 'нет регистраций за период';
+    }
+    // Период начался позже последнего полного дня данных (meta.period_state = 'future'): вместо
+    // отчёта из нулей — подпись и кнопка «Открыть последний период с данными», как на «Оттоке».
+    // Кнопку оживляет bindPeriodJumps(pane) после вставки разметки.
+    function futureNote(meta) {
+        return '<div class="gcard"><div class="note-line">Период начался позже последнего полного ' +
+            'дня данных' + (meta.data_to ? ' (' + fmtDate(meta.data_to) + ')' : '') +
+            ' — считать пока нечего.</div>' +
+            (meta.data_to ? '<button type="button" class="sync-btn period-jump" data-day="' +
+                esc(meta.data_to) + '">Открыть последний период с данными</button>' : '') +
+            '</div>';
+    }
+    function bindPeriodJumps(pane) {
+        pane.querySelectorAll('.period-jump').forEach(function (b) {
+            b.addEventListener('click', function () { showPeriodOf(b.dataset.day); });
+        });
+    }
     function metricCard(key, label, value, sub) {
         return '<div class="gmetric">' +
             '<div class="gmetric-label">' + esc(label) + helpIcon(key) + '</div>' +
@@ -337,10 +375,11 @@ window.Guests = (function () {
         bars: bars,
         showPeriodOf: showPeriodOf,
         periodQuery: periodQuery,
-        fmtNum: fmtNum, fmtMoney: fmtMoney, fmtPct: fmtPct,
+        fmtNum: fmtNum, fmtMoney: fmtMoney, fmtPct: fmtPct, fmtDec1: fmtDec1,
         fmtDate: fmtDate, fmtMonth: fmtMonth, periodShort: periodShort, rangeLabel: rangeLabel,
         esc: esc,
         helpIcon: helpIcon, howBlock: howBlock, metricCard: metricCard,
-        scopeNote: scopeNote
+        scopeNote: scopeNote, orderiaNote: orderiaNote,
+        futureNote: futureNote, bindPeriodJumps: bindPeriodJumps
     };
 })();
