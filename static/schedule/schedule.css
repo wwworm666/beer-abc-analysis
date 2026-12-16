@@ -1472,6 +1472,13 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
 .el-cell.is-wknd { background: rgba(0, 0, 0, .012); }
 .el-cell:hover { background: var(--el-hover, rgba(0, 0, 0, .045)); }
 .el-blk { width: 26px; border-radius: 5px; }
+/* Несколько смен человека в один день — плашки столбиком: дневная, под ней вечерняя. */
+.el-cell.is-multi { flex-direction: column; gap: 3px; }
+/* Снятый с графика (галочка «Активен» выключена), но со сменами в этом месяце:
+   строка остаётся, имя приглушено и подписано «снят». */
+.el-row.is-hidden-emp .el-ini, .el-row.is-hidden-emp .el-nm { opacity: .55; }
+.el-tag { flex: none; font-size: 0.55rem; font-weight: 600; color: var(--text-tertiary);
+    border: 1px solid var(--border-color); border-radius: 4px; padding: 0 4px; line-height: 1.5; }
 .el-off { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px;
     border-radius: 2px; border: 1.5px dashed #c6a070; }
 .el-gauge-h { width: 104px; flex: none; padding: 11px 10px; text-align: right;
@@ -1511,7 +1518,7 @@ body.eraser-mode .chip-person { cursor: not-allowed; }
         box-shadow: 1px 0 0 var(--border-color);
     }
     .el-foot .el-name { background: var(--bg-tertiary); }
-    .el-nm { display: none; }                       /* только бейдж-инициалы */
+    .el-nm, .el-tag { display: none; }              /* только бейдж-инициалы */
     .el-head .el-name, .el-foot .el-name {          /* «СОТРУДНИК»/«Покрытие точек» — скрыть подпись */
         font-size: 0; padding-left: 4px; padding-right: 4px;
     }

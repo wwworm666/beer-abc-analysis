@@ -167,6 +167,48 @@
             return byId ? s.employee_id === byId : s.employee_name === emp.name;
         });
     }
+    // Строки сетки месяца: [{ emp, shifts }]. Сначала активные сотрудники реестра,
+    // за ними — все, у кого в загруженном месяце есть смены, но кого среди активных
+    // нет (сняли галочку «Активен»: уволили, перевели). У таких emp.hidden = true.
+    // Галочка значит «не показывать в новых месяцах», а не «стереть из истории»
+    // (решение владельца 2026-12-16: «увольняем человека, убираю его со следующего
+    // месяца, а он пропадает за всё время»). Раньше снятый пропадал из сетки во всех
+    // месяцах вместе со сменами, а «Покрытие точек» эти смены считало: дыры нет, но и
+    // человека не видно. Каждая строка несёт ровно свои смены — клик по клетке берёт их же.
+    function gridRows() {
+        var claimed = {};
+        var rows = (S.state.employees || []).map(function (emp) {
+            var mine = shiftsOf(emp);
+            mine.forEach(function (s) { claimed[s.id] = true; });
+            return { emp: emp, shifts: mine };
+        });
+        var extra = {}, keys = [];
+        (S.state.shifts || []).forEach(function (s) {
+            if (claimed[s.id]) return;
+            var key = s.employee_id ? 'id:' + s.employee_id : 'nm:' + s.employee_name;
+            if (!extra[key]) {
+                extra[key] = { emp: { id: s.employee_id || null, name: s.employee_name, hidden: true },
+                               shifts: [] };
+                keys.push(key);
+            }
+            extra[key].shifts.push(s);
+        });
+        keys.sort(function (a, b) {
+            return String(extra[a].emp.name).localeCompare(String(extra[b].emp.name), 'ru');
+        });
+        return rows.concat(keys.map(function (k) { return extra[k]; }));
+    }
+    // Смены одной клетки (человек × день) по порядку: дневные, потом вечерние; внутри
+    // слота — по времени начала и id. Первая — та, что открывается кликом мимо плашек.
+    function cellOrder(list) {
+        return list.slice().sort(function (a, b) {
+            var ea = isEvening(a) ? 1 : 0, eb = isEvening(b) ? 1 : 0;
+            if (ea !== eb) return ea - eb;
+            var ta = a.start_time || '', tb = b.start_time || '';
+            if (ta !== tb) return ta < tb ? -1 : 1;
+            return (a.id || 0) - (b.id || 0);
+        });
+    }
     function daysInMonth() { return new Date(S.state.year, S.state.month, 0).getDate(); }
     // Точка выбранного в полосе бара (ответ владельца Р9): график держит ВСЕ точки — это
     // планирование, — а выбранную выделяет, остальные приглушает. null — «Все бары».
@@ -425,13 +467,16 @@
         opts = opts || {};
         var today = S.todayStr();
         var year = S.state.year, month = S.state.month;
-        // найти сотрудника: по iiko_id (привязка аккаунта) или по имени
+        // найти сотрудника: по iiko_id (привязка аккаунта) или по имени. Ищем среди
+        // строк сетки (gridRows): снятый с графика человек видит свои смены в тех
+        // месяцах, где они есть, — как и в сетке.
         var emp = null;
+        var people = gridRows().map(function (r) { return r.emp; });
         if (opts.employeeIikoId) {
-            emp = S.state.employees.filter(function (e) { return e.id === opts.employeeIikoId; })[0];
+            emp = people.filter(function (e) { return e.id === opts.employeeIikoId; })[0];
         }
         if (!emp && opts.employeeName) {
-            emp = S.state.employees.filter(function (e) { return e.name === opts.employeeName; })[0];
+            emp = people.filter(function (e) { return e.name === opts.employeeName; })[0];
         }
         if (!emp) {
             host.innerHTML = '<div class="ms-note">Аккаунт не привязан к сотруднику — личный график недоступен.</div>';
@@ -728,7 +773,7 @@
         var sts = item(cell(TH.fillAhead, ''), 'предстоит', 'ярко')
             + item(cell(TH.fillPast, '', false, true), 'отработана', 'бледнее, обводка цветом точки')
             + item(cell(TH.fillPast, 'nofact'), 'ждёт факт', 'прошла без часов')
-            + item(cell(TH.fillAhead, 'conflict'), 'конфликт', 'просил выходной')
+            + item(cell(TH.fillAhead, 'conflict'), 'конфликт', 'просил выходной или стоит на двух точках')
             + item(cell(TH.fillAhead, '', true), 'сегодня', 'столбец дня выделен');
 
         // Дыра в «Покрытии точек» — метка подвала сетки (holeMark), пунктом под точками
@@ -785,54 +830,87 @@
             }).join('')
             + '</div><div class="el-gauge-h">ПЛАН/ФАКТ</div></div>';
 
-        // строки сотрудников
-        var rows = S.state.employees.map(function (emp) {
+        // Строки — gridRows(): активные сотрудники и все, у кого есть смены в этом
+        // месяце (снятые с графика — после активных, приглушённые). rowByKey — для клика.
+        var rowByKey = {};
+        var rows = gridRows().map(function (row) {
+            var emp = row.emp, key = String(emp.id || emp.name);
+            rowByKey[key] = row;
+            var dataEmp = esc(key);
             var byDate = {};
-            shiftsOf(emp).forEach(function (s) {
-                // для клетки показываем дневную смену в приоритете над вечерней
-                if (!byDate[s.date] || (isEvening(byDate[s.date]) && !isEvening(s))) byDate[s.date] = s;
-            });
-            var maxRun = 0, run = 0, factMin = 0, shifts = 0;
+            row.shifts.forEach(function (s) { (byDate[s.date] = byDate[s.date] || []).push(s); });
+            // Шкала справа считает все смены месяца и все введённые часы — как «Мои
+            // смены» (renderMyShifts). Серия «подряд» — дни, в которые есть хоть одна смена.
+            var factMin = 0;
+            row.shifts.forEach(function (s) { if (s.fact_minutes != null) factMin += s.fact_minutes; });
+            var maxRun = 0, run = 0;
             var cells = days.map(function (x) {
-                var s = byDate[x.ds];
+                var list = cellOrder(byDate[x.ds] || []);
                 var off = S.getDayOffEmployees(x.ds).indexOf(emp.name) !== -1;
-                if (s) { run++; if (run > maxRun) maxRun = run; shifts++; if (s.fact_minutes != null) factMin += s.fact_minutes; }
-                else { run = 0; }
-                var dataEmp = esc(emp.id || emp.name);
-                if (!s) {
+                if (list.length) { run++; if (run > maxRun) maxRun = run; } else { run = 0; }
+                if (!list.length) {
                     // обязательный выходной — серый блок (явная пометка, не пусто)
                     return '<div class="el-cell' + dayCls(x) + '" data-emp="' + dataEmp + '" data-ds="' + x.ds
                         + '" data-day="' + x.d + '">'
                         + (off ? '<span class="el-dayoff-blk" title="обязательный выходной"></span>' : '') + '</div>';
                 }
-                var col = colorById(s.location_id), eve = isEvening(s), past = x.ds < today;
-                var dimmed = focus != null && s.location_id !== focus;
-                // ждёт факт: прошедшая смена без введённого факта часов (как в легенде)
-                var nofact = past && s.fact_minutes == null;
-                // Статус — формой рамки (statusBorder): конфликт с выходным — красная,
-                // ждёт факт — пунктир. Сегодня у смены рамки нет: день выделен столбцом.
-                // Отработанная (прошла, факт есть) — обводка полным цветом точки (pastEdge).
-                var bd = statusBorder(off ? 'conflict' : (nofact ? 'nofact' : ''))
-                    || (past ? pastEdge(col, dimmed) : EDGE);
-                var loc = locById(s.location_id);
-                var tip = (loc ? (loc.short_name || loc.name) : '') + ' · ' + (eve ? 'вечер' : 'день')
-                    + (s.start_time ? ' · ' + s.start_time : '')
-                    + (nofact ? ' · ждёт факт' : '') + (off ? ' · конфликт с выходным' : '');
-                // Яркость = время: предстоящее и сегодня — ярко, прошедшее (отработана/ждёт
-                // факт) — бледнее. Прозрачность — токены темы (fillAlpha), как у легенды.
-                var blk = '<span class="el-blk" style="height:' + (eve ? '9px' : '16px')
-                    + ';background:' + rgba(col, fillAlpha(x.ds, today) * (dimmed ? DIM : 1))
-                    + ';border:' + bd + '"></span>';
-                return '<div class="el-cell' + dayCls(x) + (dimmed ? ' is-dim' : (focus != null ? ' is-focus' : ''))
+                // В клетке — ВСЕ смены дня, столбиком: дневная, под ней вечерняя. Раньше
+                // рисовалась одна (дневная в приоритете), и вторая смена человека в тот же
+                // день пропадала из вида, хотя «Покрытие точек» её считало.
+                // Две смены одного слота (две дневные или две вечерние) — человек на двух
+                // точках сразу: обе плашки в красной рамке конфликта.
+                var perSlot = { day: 0, evening: 0 };
+                list.forEach(function (s) { perSlot[isEvening(s) ? 'evening' : 'day']++; });
+                var past = x.ds < today, multi = list.length > 1, tight = list.length > 2;
+                var tips = [];
+                var blks = list.map(function (s) {
+                    var col = colorById(s.location_id), eve = isEvening(s);
+                    var dimmed = focus != null && s.location_id !== focus;
+                    var twice = perSlot[eve ? 'evening' : 'day'] > 1;
+                    // ждёт факт: прошедшая смена без введённого факта часов (как в легенде)
+                    var nofact = past && s.fact_minutes == null;
+                    // Статус — формой рамки (statusBorder): конфликт (выходной или две смены
+                    // одного слота) — красная, ждёт факт — пунктир. Сегодня у смены рамки
+                    // нет: день выделен столбцом. Отработанная (прошла, факт есть) — обводка
+                    // полным цветом точки (pastEdge).
+                    var bd = statusBorder(off || twice ? 'conflict' : (nofact ? 'nofact' : ''))
+                        || (past ? pastEdge(col, dimmed) : EDGE);
+                    var loc = locById(s.location_id);
+                    var tip = (loc ? (loc.short_name || loc.name) : '') + ' · ' + (eve ? 'вечер' : 'день')
+                        + (s.start_time ? ' · ' + s.start_time : '')
+                        + (nofact ? ' · ждёт факт' : '') + (off ? ' · конфликт с выходным' : '')
+                        + (twice ? ' · ' + (eve ? 'две вечерние' : 'две дневные') + ' смены в один день' : '');
+                    tips.push(tip);
+                    // Высота = слот: день 16px, вечер 9px; три и больше смен — ниже, чтобы
+                    // уместиться в клетку. Яркость = время (fillAlpha), как у легенды.
+                    var h = eve ? (tight ? 7 : 9) : (tight ? 11 : 16);
+                    return '<span class="el-blk" style="height:' + h + 'px'
+                        + ';background:' + rgba(col, fillAlpha(x.ds, today) * (dimmed ? DIM : 1))
+                        + ';border:' + bd + '"'
+                        + (multi ? ' data-shift-id="' + esc(s.id) + '" title="' + esc(tip) + '"' : '')
+                        + '></span>';
+                }).join('');
+                var allDim = focus != null && list.every(function (s) { return s.location_id !== focus; });
+                return '<div class="el-cell' + dayCls(x) + (allDim ? ' is-dim' : (focus != null ? ' is-focus' : ''))
+                    + (multi ? ' is-multi' : '')
                     + '" data-emp="' + dataEmp + '" data-ds="' + x.ds
-                    + '" data-day="' + x.d + '" data-shift-id="' + esc(s.id) + '" title="' + esc(tip) + '">' + blk + '</div>';
+                    + '" data-day="' + x.d + '" data-shift-id="' + esc(list[0].id) + '" title="'
+                    + esc(tips.join('\n')) + '">' + blks + '</div>';
             }).join('');
 
+            var shifts = row.shifts.length;
             var hours = Math.round(factMin / 60);
             var sColor = shifts > NORM_SHIFTS ? TH.nofact : (shifts < 10 ? '#a89e90' : '#5e8c4a');
             var flag = maxRun >= 6 ? '<span class="el-flag" title="' + maxRun + ' смен подряд">!</span>' : '';
-            return '<div class="el-row"><div class="el-name"><span class="el-ini">' + esc(S.employeeLabel(emp.name))
-                + '</span><span class="el-nm">' + esc(S.employeeShortName(emp.name)) + '</span>' + flag + '</div>'
+            // Снятый с графика (emp.hidden) — строка приглушена и подписана «снят»: он
+            // здесь только потому, что в этом месяце у него есть смены.
+            var hiddenTip = 'Снят с графика (блок «Сотрудники», галочка «Активен»). Строка видна, '
+                + 'потому что в этом месяце у него есть смены; в месяцах без смен её нет.';
+            return '<div class="el-row' + (emp.hidden ? ' is-hidden-emp' : '') + '">'
+                + '<div class="el-name"' + (emp.hidden ? ' title="' + esc(hiddenTip) + '"' : '') + '>'
+                + '<span class="el-ini">' + esc(S.employeeLabel(emp.name))
+                + '</span><span class="el-nm">' + esc(S.employeeShortName(emp.name)) + '</span>'
+                + (emp.hidden ? '<span class="el-tag">снят</span>' : '') + flag + '</div>'
                 + '<div class="el-cells">' + cells + '</div>'
                 + '<div class="el-gauge"><span class="el-g1">' + NORM_SHIFTS + '/<b style="color:' + sColor + '">' + shifts + '</b> см</span>'
                 + '<span class="el-g2">' + NORM_HOURS + '/<b>' + hours + '</b> ч</span></div></div>';
@@ -891,17 +969,21 @@
         // клик по клетке — кисть/ластик (логика на странице)
         if (opts.onCell) {
             host.querySelectorAll('.el-cell[data-emp]').forEach(function (el) {
-                el.addEventListener('click', function () {
-                    var k = el.dataset.emp, ds = el.dataset.ds, day = +el.dataset.day;
-                    var emp = S.state.employees.filter(function (e) { return String(e.id || e.name) === k; })[0];
-                    if (!emp) return;
-                    var existing = S.state.shifts.filter(function (s) {
-                        var m = emp.id ? s.employee_id === emp.id : s.employee_name === emp.name;
-                        return m && s.date === ds;
-                    });
+                el.addEventListener('click', function (ev) {
+                    var row = rowByKey[el.dataset.emp];
+                    if (!row) return;
+                    var ds = el.dataset.ds, day = +el.dataset.day;
+                    var existing = cellOrder(row.shifts.filter(function (s) { return s.date === ds; }));
+                    // Клик по одной из плашек клетки с несколькими сменами — именно эта
+                    // смена (picked): её откроет просмотр и снимет ластик.
+                    var hit = ev && ev.target && ev.target.closest
+                        ? ev.target.closest('.el-blk[data-shift-id]') : null;
+                    var picked = hit ? existing.filter(function (s) {
+                        return String(s.id) === hit.getAttribute('data-shift-id');
+                    })[0] || null : null;
                     // Передаём ВСЕ смены клетки: страница сама выберет слот (день/вечер)
                     // под кисть, иначе перекраска вечером удаляла бы дневную смену.
-                    opts.onCell(emp, day, ds, existing);
+                    opts.onCell(row.emp, day, ds, existing, picked);
                 });
             });
         }
@@ -913,6 +995,7 @@
     S.renderMyShifts = renderMyShifts;
     S.renderLegend = renderLegend;
     S.renderEditLanes = renderEditLanes;
+    S.gridRows = gridRows;
     // помощники для редактора (та же ДНК)
     S.isEvening = isEvening;
     S.venueColor = locColor;

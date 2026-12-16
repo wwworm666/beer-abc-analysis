@@ -178,8 +178,9 @@
         return employeeLabel(shiftDisplayName(shift));
     }
 
-    /* Журнал: 'YYYY-MM-DDTHH:MM:SS' -> 'DD.MM HH:MM'. Серверное время как есть,
-       без пересчёта таймзоны (ts уже записан в серверном времени). */
+    /* Журнал: 'YYYY-MM-DDTHH:MM:SS+03:00' -> 'DD.MM HH:MM'. Сервер отдаёт ts уже по
+       Москве (core/shifts_manager.audit_ts_msk, в том числе у старых записей, сделанных
+       по UTC), поэтому здесь время берётся как есть, без пересчёта по часам устройства. */
     function formatAuditTs(ts) {
         if (!ts) return '';
         var m = String(ts).match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
@@ -759,14 +760,16 @@
 
     // ==================== UI-мелочи ====================
 
-    function showToast(msg, isError) {
+    // ms — сколько держать сообщение (по умолчанию 2,5 с); длинным предупреждениям
+    // нужно больше, иначе их не успеть прочитать.
+    function showToast(msg, isError, ms) {
         var toast = document.getElementById('toast');
         if (!toast) return;
         toast.textContent = msg;
         toast.classList.toggle('error', !!isError);
         toast.classList.add('show');
         clearTimeout(toast._timer);
-        toast._timer = setTimeout(function () { toast.classList.remove('show'); }, 2500);
+        toast._timer = setTimeout(function () { toast.classList.remove('show'); }, ms || 2500);
     }
 
     /* text — что грузится («Загружаю график на ноябрь 2026…»), если у страницы есть место

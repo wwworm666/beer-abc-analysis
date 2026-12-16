@@ -7,7 +7,7 @@
 import sqlite3
 import threading
 import os
-from datetime import datetime, date, timedelta
+from datetime import datetime, date, timedelta, timezone
 from typing import List, Dict, Optional
 from contextlib import contextmanager
 
@@ -26,6 +26,28 @@ LOCATION_VENUE_KEYS = {b['name']: b['key'] for b in SITE_BARS}
 _SEED_LOCATION_NAMES = ('Варшавская', 'Большой пр. В.О', 'Кременчугская', 'Лиговский')
 
 
+
+
+def audit_ts_msk(ts):
+    """Время записи журнала графика -> московское 'YYYY-MM-DDTHH:MM:SS+03:00'.
+
+    С 2026-12-16 log_audit пишет время уже по Москве и со смещением. Старые записи —
+    наивное datetime.now() сервера. На проде (Render, затем Docker на VPS) это UTC:
+    в образе нет системного tzdata, TZ=Europe/Moscow не действует (core/msk_time.py,
+    docs/lessons.md «TZ в контейнере задан, а время всё равно UTC»). Поэтому время
+    без смещения читаем как UTC. Раньше его показывали как есть — лента «Последние
+    изменения» и агенты видели время на 3 часа меньше московского, а около полуночи
+    и другую дату. Строку, которая не разбирается, возвращаем как есть.
+    """
+    if not ts:
+        return ts
+    try:
+        dt = datetime.fromisoformat(str(ts))
+    except ValueError:
+        return ts
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(msk_time.MOSCOW_TZ).isoformat(timespec='seconds')
 
 
 class HandoverPenaltyConflict(Exception):
@@ -917,6 +939,59 @@ class ShiftsManager:
                 conn.commit()
                 return cursor.rowcount > 0
 
+    def find_slot_clash(self, date_str: str, employee_id: Optional[str],
+                        employee_name: str, role_id: int, start_time: Optional[str],
+                        exclude_id: Optional[int] = None) -> Optional[Dict]:
+        """Смена того же человека в тот же день и в том же слоте (день/вечер).
+
+        Один человек не стоит в один слот на двух точках, а две одинаковые смены —
+        дубль. Сетка /schedule до 2026-12-16 рисовала одну смену на клетку, и вторая
+        пропадала из вида, а «Покрытие точек» считало её закрытой дырой. Роуты
+        создания и правки смены отвечают на такой случай 409. День и вечер в один
+        день — допустимы (кисть «Вечер» добавляет вторую смену к дневной).
+
+        Человек — по employee_id; у старых смен без id — по имени. Слот — правило
+        core.cash_register.is_evening (зеркало S.isEvening страниц графика).
+        exclude_id — сама редактируемая смена. Возвращает смену-конфликт
+        (get_shift) или None.
+        """
+        from core.cash_register import is_evening
+        with self._lock:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                row = cursor.execute('SELECT name FROM roles WHERE id = ?', (role_id,)).fetchone()
+                if row is None:
+                    return None   # роли нет — ответит проверка FK при записи
+                evening = is_evening(row['name'], start_time)
+                if employee_id:
+                    who, params = ('(s.employee_id = ? OR (s.employee_id IS NULL '
+                                   'AND s.employee_name = ?))'), [employee_id, employee_name]
+                else:
+                    who, params = 's.employee_name = ?', [employee_name]
+                cursor.execute(f'''
+                    SELECT s.id, s.start_time, r.name AS role_name
+                    FROM shifts s JOIN roles r ON s.role_id = r.id
+                    WHERE s.date = ? AND {who} AND s.id <> ?
+                    ORDER BY s.id
+                ''', [date_str] + params + [exclude_id if exclude_id is not None else -1])
+                same = [r['id'] for r in cursor.fetchall()
+                        if is_evening(r['role_name'], r['start_time']) == evening]
+        return self.get_shift(same[0]) if same else None
+
+    def count_upcoming_shifts(self, employee_id: str, from_date: str) -> Dict:
+        """Смены сотрудника с from_date включительно: {'count', 'next_date'}.
+
+        Для ответа на «Активен: нет» в реестре: снятый с графика остаётся в сетке
+        в тех месяцах, где у него есть смены, — страница называет, сколько их
+        впереди и с какого дня, чтобы владелец снял или передал их.
+        """
+        with self._lock:
+            with self._get_connection() as conn:
+                row = conn.execute(
+                    'SELECT COUNT(*) AS c, MIN(date) AS d FROM shifts '
+                    'WHERE employee_id = ? AND date >= ?', (employee_id, from_date)).fetchone()
+        return {'count': row['c'] or 0, 'next_date': row['d']}
+
     # ==================== DAY OFF REQUESTS ====================
 
     def get_day_off_requests(self, employee_name: str = None,
@@ -954,16 +1029,37 @@ class ShiftsManager:
                 row = cursor.fetchone()
                 return dict(row) if row else None
 
+    @staticmethod
+    def _employee_id_for_name(cursor, name: str) -> Optional[str]:
+        """Стабильный iiko_id по текущему имени: реестр графика, иначе смены с этим
+        именем. None — человек не привязан (запись останется только по имени)."""
+        row = cursor.execute(
+            'SELECT iiko_id FROM schedule_employees WHERE name = ? AND iiko_id IS NOT NULL',
+            (name,)).fetchone()
+        if row is None:
+            row = cursor.execute(
+                'SELECT employee_id AS iiko_id FROM shifts '
+                'WHERE employee_name = ? AND employee_id IS NOT NULL LIMIT 1', (name,)).fetchone()
+        return row['iiko_id'] if row else None
+
     def create_day_off_request(self, employee_name: str, date_from: str,
                                 date_to: str, reason: str = None) -> int:
-        """Создать пожелание выходного."""
+        """Создать пожелание выходного.
+
+        employee_id проставляется по реестру (с 2026-12-16): по нему sync_employees
+        переносит на заявку новое имя после переименования в iiko. Раньше заявка
+        жила только по имени и после переименования отваливалась от человека —
+        серый выходной и красный конфликт в сетке пропадали.
+        """
         with self._lock:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('''
-                    INSERT INTO day_off_requests (employee_name, date_from, date_to, reason)
-                    VALUES (?, ?, ?, ?)
-                ''', (employee_name, date_from, date_to, reason))
+                    INSERT INTO day_off_requests (employee_name, date_from, date_to, reason,
+                                                  employee_id)
+                    VALUES (?, ?, ?, ?, ?)
+                ''', (employee_name, date_from, date_to, reason,
+                      self._employee_id_for_name(cursor, employee_name)))
                 conn.commit()
                 return cursor.lastrowid
 
@@ -1064,17 +1160,23 @@ class ShiftsManager:
                 return [dict(row) for row in cursor.fetchall()]
 
     def save_wish(self, employee_name: str, text: str) -> bool:
-        """Сохранить или обновить пожелание сотрудника."""
+        """Сохранить или обновить пожелание сотрудника.
+
+        employee_id — по реестру, как у заявок на выходной: по нему sync_employees
+        переносит новое имя из iiko (с 2026-12-16). Уже проставленный id не стирается.
+        """
         with self._lock:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute('''
-                    INSERT INTO wishes (employee_name, text, updated_at)
-                    VALUES (?, ?, ?)
+                    INSERT INTO wishes (employee_name, text, updated_at, employee_id)
+                    VALUES (?, ?, ?, ?)
                     ON CONFLICT(employee_name) DO UPDATE SET
                         text = excluded.text,
-                        updated_at = excluded.updated_at
-                ''', (employee_name, text, datetime.now().isoformat()))
+                        updated_at = excluded.updated_at,
+                        employee_id = COALESCE(wishes.employee_id, excluded.employee_id)
+                ''', (employee_name, text, datetime.now().isoformat(),
+                      self._employee_id_for_name(cursor, employee_name)))
                 conn.commit()
                 return True
 
@@ -1127,6 +1229,8 @@ class ShiftsManager:
           1) upsert реестра по iiko_id (имя обновляется на текущее; legacy-строка с
              тем же именем «усыновляется» — получает id, сохраняя метку/порядок);
           2) распространение переименований: shifts.employee_name по employee_id;
+             с 2026-12-16 — и на заявки на выходной и пожелания (строкам без id
+             id даётся по реестру до переименования или по имени);
           3) бэкофилл shifts.employee_id у смен без него (override → точное имя →
              однозначная перестановка слов); имя смены при этом канонизируется;
           4) удаление осиротевших legacy-строк реестра (без id и без смен по имени).
@@ -1155,7 +1259,7 @@ class ShiftsManager:
                 return next(iter(ids))
             return None
 
-        added = updated = refreshed = backfilled = removed = 0
+        added = updated = refreshed = backfilled = removed = other_refreshed = 0
         unmatched = []
         with self._lock:
             with self._get_connection() as conn:
@@ -1171,6 +1275,34 @@ class ShiftsManager:
                     cur.execute(
                         'UPDATE handover_cash_penalties SET employee_name = ? '
                         'WHERE employee_id = ? AND employee_name <> ?', (n, i, n))
+                # 1б) то же для заявок на выходной и пожеланий (2026-12-16). Страница
+                #     ищет их по имени, поэтому после переименования в iiko они
+                #     отваливались от человека: пропадали серые выходные и красные
+                #     конфликты, пожелание «исчезало». Сначала даём id строкам без него —
+                #     по реестру ДО переименования (имя там ещё старое) или тем же
+                #     resolve, что у смен, — потом переносим новое имя по id.
+                registry = {r['name']: r['iiko_id'] for r in cur.execute(
+                    'SELECT name, iiko_id FROM schedule_employees WHERE iiko_id IS NOT NULL')}
+                for table in ('day_off_requests', 'wishes'):
+                    loose = [r['employee_name'] for r in cur.execute(
+                        f'SELECT DISTINCT employee_name FROM {table} WHERE employee_id IS NULL')]
+                    for nm in loose:
+                        eid = registry.get(nm) or resolve(nm)
+                        if eid:
+                            cur.execute(
+                                f'UPDATE {table} SET employee_id = ? '
+                                f'WHERE employee_name = ? AND employee_id IS NULL', (eid, nm))
+                for i, n in pairs:
+                    cur.execute(
+                        'UPDATE day_off_requests SET employee_name = ? '
+                        'WHERE employee_id = ? AND employee_name <> ?', (n, i, n))
+                    other_refreshed += cur.rowcount
+                    # имя — ключ таблицы пожеланий: если под новым именем пожелание уже
+                    # есть, старое не трогаем (OR IGNORE), а не роняем всю синхронизацию
+                    cur.execute(
+                        'UPDATE OR IGNORE wishes SET employee_name = ? '
+                        'WHERE employee_id = ? AND employee_name <> ?', (n, i, n))
+                    other_refreshed += cur.rowcount
                 # 2) бэкофилл employee_id у смен без него (+ канонизация имени)
                 rows = cur.execute(
                     'SELECT employee_name, COUNT(*) c FROM shifts '
@@ -1221,6 +1353,7 @@ class ShiftsManager:
                 removed = cur.rowcount
                 conn.commit()
         return {'added': added, 'updated': updated, 'names_refreshed': refreshed,
+                'dayoff_wish_names_refreshed': other_refreshed,
                 'shifts_backfilled': backfilled, 'legacy_removed': removed,
                 'unmatched': unmatched}
 
@@ -1385,8 +1518,9 @@ class ShiftsManager:
         попасть в историю текущего месяца. actor_name — снимок display_name автора
         (журнал читается, даже если аккаунт потом переименуют/удалят).
         entity_date — дата, к которой относится изменение (фильтр истории по
-        месяцу). ts — локальное серверное время, как created_at/updated_at в
-        остальных таблицах (не UTC-дефолт SQLite).
+        месяцу). ts — московское время со смещением ('2026-12-16T17:32:05+03:00'),
+        а не наивное серверное: в прод-контейнере наивное время — UTC. Читать журнал
+        — через get_audit: он приводит к Москве и старые записи (audit_ts_msk).
         """
         with self._lock:
             with self._get_connection() as conn:
@@ -1395,8 +1529,8 @@ class ShiftsManager:
                     INSERT INTO schedule_audit
                         (ts, actor_login, actor_name, action, entity_date, employee_name, summary)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
-                ''', (datetime.now().isoformat(), actor_login, actor_name, action,
-                      entity_date, employee_name, summary))
+                ''', (msk_time.now().isoformat(timespec='seconds'), actor_login,
+                      actor_name, action, entity_date, employee_name, summary))
                 conn.commit()
                 return cursor.lastrowid
 
@@ -1406,6 +1540,8 @@ class ShiftsManager:
         того месяца (по entity_date); иначе последние `limit` записей.
 
         Порядок по id DESC (монотонен вставке) — стабилен при равных ts.
+        ts в ответе — всегда московское время со смещением (audit_ts_msk), в том
+        числе у старых записей, сделанных до 2026-12-16 по UTC.
         """
         limit = max(1, min(int(limit), 1000))
         with self._lock:
@@ -1429,7 +1565,10 @@ class ShiftsManager:
                         ORDER BY id DESC
                         LIMIT ?
                     ''', (limit,))
-                return [dict(row) for row in cursor.fetchall()]
+                rows = [dict(row) for row in cursor.fetchall()]
+        for row in rows:
+            row['ts'] = audit_ts_msk(row['ts'])
+        return rows
 
 
 # Singleton instance
