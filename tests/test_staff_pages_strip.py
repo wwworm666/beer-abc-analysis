@@ -189,8 +189,26 @@ class SchedulePageTest(PageRender):
     def test_strip_monthly_with_future(self):
         html = self.render('schedule.html')
         cfg = self.strip_config(html)
-        self.assertEqual((cfg['mode'], cfg['step'], cfg['barMode']), ('monthly', 'month', 'all'))
+        # Бар не выбирается (решение владельца 2026-12-20): в полосе всегда «Все бары», серым.
+        self.assertEqual((cfg['mode'], cfg['step'], cfg['barMode']), ('monthly', 'month', 'none'))
         self.assertTrue(cfg['allowFuture'], 'график планируют вперёд')
+        self.assertIn('id="ks-bar-name">Все бары<', html)
+        self.assertIn('id="ks-bar-hint">вся сеть<', html)
+        trigger = html[html.index('id="ks-bar-trigger"'):html.index('id="ks-bar-name"')]
+        self.assertIn('disabled', trigger, 'отдельную точку выбрать нельзя')
+
+    def test_bar_chosen_elsewhere_is_ignored(self):
+        # Бар, выбранный на другой странице (здесь — ссылкой), в полосе графика не виден:
+        # кнопка бара — «Все бары», выключена. Скрытый список баров общий шаблон полосы
+        # оставляет, но в режиме none его не открыть (scope_strip.js не вешает обработчики).
+        with self.app.test_request_context('/schedule?bar=ligovskiy'):
+            html = render_template('schedule.html')
+        start = html.index('id="ks-bar-trigger"')
+        trigger = html[start:html.index('</button>', start)]
+        self.assertIn('disabled', trigger)
+        self.assertIn('id="ks-bar-name">Все бары<', trigger)
+        self.assertNotIn('Лиговский', trigger)
+        self.assertNotIn('fb-caret', trigger, 'без стрелки списка')
 
     def test_no_month_buttons(self):
         html = self.render('schedule.html')
@@ -214,14 +232,18 @@ class SchedulePageTest(PageRender):
         css = _read('static/schedule/schedule.css')
         self.assertNotIn('new Date().getMonth()', common, 'месяц — не с часов устройства')
         self.assertIn('function syncMonthFromStrip()', common)
-        self.assertIn("state.locations[i].venue_key === bar", common, 'точка бара — по venue_key')
+        screens = _read('static/js/schedule/screens.js')
+        for src in (common, view, screens):
+            self.assertNotIn('focusLocationId', src, 'бар полосы график не читает (2026-12-20)')
+        self.assertNotIn('strip.get().bar', common + view + screens)
         self.assertIn('strip.onChange(onStripChange)', view)
         self.assertIn('monthLoader = KStripRunner.create(', view)
         self.assertIn('monthLoader.schedule();', view)
         self.assertNotIn('shiftMonth', view + common)
-        self.assertIn('все точки — выбранный бар выделен', view)
+        self.assertIn("if (e.type !== 'period') return;", view, 'событий бара у страницы нет')
         self.assertNotIn('.month-nav', css)
-        self.assertIn('.tb-card.is-focus', css)
+        for gone in ('.tb-card.is-focus', '.tb-card.is-dim', 'pf-focus'):
+            self.assertNotIn(gone, css)
 
 
 class MePageTest(PageRender):

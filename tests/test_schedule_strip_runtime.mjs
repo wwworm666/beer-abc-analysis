@@ -1,6 +1,7 @@
 /**
- * График на полосе «Бар и период»: месяц — из полосы, без полосы — месяц рабочего дня бара,
- * выбранный бар выделен, а все точки остаются (ответ владельца Р9).
+ * График на полосе «Бар и период»: месяц — из полосы, без полосы — месяц рабочего дня бара.
+ * Бар в полосе графика не выбирается (решение владельца 2026-12-20, вместо прежнего Р9 «все
+ * точки, выбранная выделена»): бар, выбранный на других страницах, график не читает.
  *
  *     node tests/test_schedule_strip_runtime.mjs
  *
@@ -103,17 +104,7 @@ test('смена месяца в полосе — syncMonthFromStrip сообщ�
     assert.equal(`${S.state.year}-${S.state.month}`, '2026-9');
 });
 
-// ---------------------------------------------------------------- бар (Р9)
-
-test('точка бара — по locations.venue_key; «Все бары» и чужой ключ — null', () => {
-    const strip = fakeStrip(month('2026-10-01', '2026-10-31'), 'ligovskiy');
-    const { S } = boot({ strip });
-    assert.equal(S.focusLocationId(), 4);
-    strip._st.bar = '';
-    assert.equal(S.focusLocationId(), null);
-    strip._st.bar = 'bar9';
-    assert.equal(S.focusLocationId(), null);
-});
+// ---------------------------------------------------------------- бар (2026-12-20)
 
 function withShifts(S) {
     S.todayStr = () => '2026-10-15';
@@ -125,51 +116,43 @@ function withShifts(S) {
         { id: 1, date: '2026-10-20', location_id: 1, employee_id: 'e1', employee_name: 'Иван Петров', role_name: 'бармен', fact_minutes: null },
         { id: 2, date: '2026-10-21', location_id: 4, employee_id: 'e1', employee_name: 'Иван Петров', role_name: 'бармен', fact_minutes: null }
     ];
-}
-
-test('полосы по людям: все точки на месте, чужие приглушены, выбранная — как есть', () => {
-    const strip = fakeStrip(month('2026-10-01', '2026-10-31'), 'ligovskiy');
-    const { S } = boot({ strip });
-    withShifts(S);
-    const h = host();
-    S.renderEditLanes(h, {});
-    const cell = (ds) => new RegExp(`<div class="el-cell([^"]*)"[^>]*data-ds="${ds}"[^>]*data-shift-id`).exec(h.innerHTML);
-    const varCell = cell('2026-10-20');
-    const ligCell = cell('2026-10-21');
-    assert.ok(varCell && ligCell, 'обе смены нарисованы — сетка не сужается до бара');
-    assert.match(varCell[1], /is-dim/);
-    assert.match(ligCell[1], /is-focus/);
-    // Заливка чужой точки — доля яркости, рамка статуса (сегодня/ждёт факт) не меняется.
-    assert.match(h.innerHTML, /rgba\(111,147,166,0\.315\)/, 'Вар: 0.9 x 0.35');
-    assert.match(h.innerHTML, /rgba\(125,155,107,0\.9\)/, 'Лиг: полная яркость');
-});
-
-test('«Все бары» — без приглушения', () => {
-    const { S } = boot({ strip: fakeStrip(month('2026-10-01', '2026-10-31'), '') });
-    withShifts(S);
-    const h = host();
-    S.renderEditLanes(h, {});
-    assert.doesNotMatch(h.innerHTML, /is-dim|is-focus/);
-});
-
-test('«Что сейчас»: карточка выбранной точки выделена, остальные приглушены', () => {
-    const { S } = boot({ strip: fakeStrip(month('2026-10-01', '2026-10-31'), 'varshavskaya') });
-    withShifts(S);
-    const h = host();
-    S.renderTodayBoard(h);
-    assert.equal((h.innerHTML.match(/tb-card is-focus/g) || []).length, 1);
-    assert.equal((h.innerHTML.match(/tb-card is-dim/g) || []).length, 3);
-});
-
-test('«План / Факт»: колонка выбранной точки выделена', () => {
-    const { S } = boot({ strip: fakeStrip(month('2026-10-01', '2026-10-31'), 'bolshoy') });
-    withShifts(S);
     S.state.plans = { days: { '2026-10-20': { plan_total: 100, fact_total: 90,
         locations: { 1: { plan: 50, fact: 40 }, 2: { plan: 50, fact: 50 } } } } };
-    const h = host();
-    S.renderPlanFact(h);
-    assert.match(h.innerHTML, /<th class="pf-tt pf-focus" title="Большой">/);
-    assert.equal((h.innerHTML.match(/<th class="pf-tt pf-focus"/g) || []).length, 1);
+}
+
+// Сетка, «Что сейчас» и «План / Факт» при баре в полосе (выбран на другой странице).
+function screensWith(bar) {
+    const { S } = boot({ strip: fakeStrip(month('2026-10-01', '2026-10-31'), bar) });
+    withShifts(S);
+    const lanes = host(), board = host(), pf = host();
+    S.renderEditLanes(lanes, {});
+    S.renderTodayBoard(board);
+    S.renderPlanFact(pf);
+    return { S, lanes: lanes.innerHTML, board: board.innerHTML, pf: pf.innerHTML };
+}
+
+test('бар из полосы графику не нужен: помощника выделения точки нет', () => {
+    const { S } = screensWith('ligovskiy');
+    assert.equal(S.focusLocationId, undefined, 'S.focusLocationId убран вместе с выделением');
+});
+
+test('бар, выбранный на другой странице, ничего не меняет: всё как при «Все бары»', () => {
+    const all = screensWith('');
+    for (const bar of ['ligovskiy', 'varshavskaya', 'bolshoy']) {
+        const one = screensWith(bar);
+        assert.equal(one.lanes, all.lanes, 'сетка — ' + bar);
+        assert.equal(one.board, all.board, '«Что сейчас» — ' + bar);
+        assert.equal(one.pf, all.pf, '«План / Факт» — ' + bar);
+    }
+});
+
+test('все точки одинаково яркие: ни выделения, ни приглушения', () => {
+    const { lanes, board, pf } = screensWith('ligovskiy');
+    assert.doesNotMatch(lanes + board + pf, /is-dim|is-focus|pf-focus/);
+    // Обе смены впереди: заливка 0,9 у обеих точек (раньше Вар при выбранном Лиговском — 0,315).
+    assert.match(lanes, /rgba\(111,147,166,0\.9\)/, 'Вар: полная яркость');
+    assert.match(lanes, /rgba\(125,155,107,0\.9\)/, 'Лиг: полная яркость');
+    assert.match(pf, /<th class="pf-tt" title="Большой">/);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

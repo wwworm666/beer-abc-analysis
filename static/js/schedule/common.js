@@ -251,18 +251,10 @@
         return changed;
     }
 
-    /* Точка графика выбранного в полосе бара: locations.venue_key = ключ бара сайта
-       (bolshoy…). «Все бары» или полосы нет — null. График показывает ВСЕ точки
-       (планирование) и выделяет эту (ответ владельца Р9). */
-    function focusLocationId() {
-        var strip = window.KStrip;
-        var bar = strip && strip.get ? strip.get().bar : '';
-        if (!bar) return null;
-        for (var i = 0; i < state.locations.length; i++) {
-            if (state.locations[i].venue_key === bar) return state.locations[i].id;
-        }
-        return null;
-    }
+    /* Бар из полосы график не читает: в полосе всегда «Все бары» (bar_mode='none' в
+       templates/schedule.html), сетка, «Что сейчас» и «План / Факт» — по всем точкам без
+       выделения. Решение владельца 2026-12-20; до него выбранная точка выделялась, а другие
+       приглушались — бледность путалась с бледностью прошедших смен (docs/schedule.md). */
 
     function getDayOffEmployees(ds) {
         return state.dayOffs
@@ -606,20 +598,19 @@
         };
         var shiftsByDay = {};
         state.shifts.forEach(function (s) { (shiftsByDay[s.date] = shiftsByDay[s.date] || []).push(s); });
-        var focus = focusLocationId();   // выбранный в полосе бар — его колонка выделена (Р9)
 
         // Ячейка точки в ОДНУ строку: слева факт «/» план, сразу за ними — бармены
         // (сокращение + часы, если факт есть). Числа и бармен сгруппированы слева,
         // поэтому бармен вплотную к СВОИМ суммам, а не к соседней точке. Цветом
         // выделяем ТОЛЬКО перевыполнение (факт >= план) — зелёным (--success); недобор
         // нейтральный (решение владельца). peopleHtml — для строки «Итого» не передаётся.
-        function ttCell(plan, fact, name, isTotal, peopleHtml, locId) {
+        function ttCell(plan, fact, name, isTotal, peopleHtml) {
             var pct = (plan != null && plan > 0 && fact != null) ? Math.round(fact / plan * 100) : null;
             var over = pct != null && pct >= 100;
             var title = name + ': факт ' + (fact != null ? formatMoney(fact) : '—')
                 + ' / план ' + (plan != null ? formatMoney(plan) : '—') + (pct != null ? ' (' + pct + '%)' : '');
             return '<td class="pf-tt' + (isTotal ? ' pf-tt-total' : '')
-                + (focus != null && locId === focus ? ' pf-focus' : '') + '" title="' + escapeHtml(title) + '">'
+                + '" title="' + escapeHtml(title) + '">'
                 + '<span class="pf-nums"><span class="pf-tt-f' + (over ? ' pf-over' : '') + '">' + formatK(fact) + '</span>'
                 + '<span class="pf-tt-p">/' + formatK(plan) + '</span></span>'
                 + (peopleHtml || '')
@@ -658,7 +649,7 @@
                 var pplHtml = dayShifts.filter(function (s) { return s.location_id === L.id; })
                     .sort(function (a, b) { return (isEve(a) ? 1 : 0) - (isEve(b) ? 1 : 0); })
                     .map(function (s) { return pfCellPerson(s); }).join('');
-                return ttCell(p, f, L.short_name || L.name, false, pplHtml, L.id);
+                return ttCell(p, f, L.short_name || L.name, false, pplHtml);
             }).join('');
 
             body.push(
@@ -687,13 +678,12 @@
         }
 
         var headTt = locs.map(function (L) {
-            return '<th class="pf-tt' + (focus != null && L.id === focus ? ' pf-focus' : '')
-                + '" title="' + escapeHtml(L.name) + '">'
+            return '<th class="pf-tt" title="' + escapeHtml(L.name) + '">'
                 + escapeHtml(L.short_name || L.name) + '</th>';
         }).join('');
         var totalTt = locs.map(function (L) {
             var t = ttSum[L.id];
-            return ttCell(t.hasP ? t.p : null, t.hasF ? t.f : null, L.short_name || L.name, true, '', L.id);
+            return ttCell(t.hasP ? t.p : null, t.hasF ? t.f : null, L.short_name || L.name, true, '');
         }).join('');
         var totalRow = '<tr class="pf-total"><td>Итого</td>' + totalTt
             + ttCell(anyPlan ? sumPlan : null, anyFact ? sumFact : null, 'Итого месяц', true)
@@ -816,7 +806,6 @@
         fetchMonthData: fetchMonthData,
         stripMonth: stripMonth,
         syncMonthFromStrip: syncMonthFromStrip,
-        focusLocationId: focusLocationId,
         getDayOffEmployees: getDayOffEmployees,
         renderGrid: renderGrid,
         showToast: showToast,

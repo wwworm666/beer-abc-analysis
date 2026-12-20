@@ -79,13 +79,8 @@ body.schedule-page > .container { padding-bottom: 0; }
 body.schedule-page > .container .filter-bar { margin-bottom: 0; }
 a.fb-ghost { text-decoration: none; }
 
-/* Выбран бар (ответ владельца Р9): график держит все точки, выбранная выделена, остальные
-   приглушены. Полосы по людям приглушают заливку смен в screens.js (рамки статусов не
-   трогаются), здесь — карточки «Что сейчас», колонка «План / Факт» и точка покрытия. */
-.tb-card.is-focus { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
-.tb-card.is-dim { opacity: .55; }
-.pf-table th.pf-focus { color: var(--accent); }
-.pf-table td.pf-focus { background: var(--accent-light); }
+/* Бар в полосе графика не выбирается (bar_mode='none', решение владельца 2026-12-20): все
+   точки рисуются одинаково, выделения выбранной точки и приглушения остальных больше нет. */
 
 /* ==================== Двухколоночная раскладка ==================== */
 /* Широкий экран: сетка слева, справочный рейл (нагрузка + сводка) справа —

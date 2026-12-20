@@ -130,9 +130,9 @@
     // Бледная заливка значит «прошла», обводка показывает, чья это точка. Без неё
     // бледный тёмный цвет похож на яркий чужой: бледный фиолетовый «Марата»
     // читался как яркий ВО (2026-12-13). У «ждёт факт» и конфликта рамка статуса
-    // важнее. dimmed — выбран другой бар: обводка приглушается вместе с заливкой.
-    function pastEdge(col, dimmed) {
-        return '1.5px solid ' + rgba(col, dimmed ? DIM : 1);
+    // важнее.
+    function pastEdge(col) {
+        return '1.5px solid ' + rgba(col, 1);
     }
     // Яркость = время: сегодня и впереди — ярко, прошедшая смена — бледнее
     // (прозрачность заливки — токены темы --sh-fill-ahead / --sh-fill-past).
@@ -146,14 +146,13 @@
     // Метка дыры в «Покрытии точек» (подвал сетки и легенда): капсула размера смены в
     // красной обводке, внутри — цвета точек без дневной смены равными долями. Размер
     // один при любом числе точек — строка ровная; рисуются только дыры, а не всё
-    // покрытие, иначе сигнал тонет среди закрытых точек. dims[i] — доля приглушена
-    // (выбран другой бар).
-    function holeMark(cols, dims) {
-        return '<span class="el-hcap">' + cols.map(function (c, i) {
+    // покрытие, иначе сигнал тонет среди закрытых точек.
+    function holeMark(cols) {
+        return '<span class="el-hcap">' + cols.map(function (c) {
             // штриховка цветом точки — «пустое место этой точки», как штриховка выходного;
             // сплошная заливка в красной рамке читалась бы как смена-конфликт
             return '<span style="background:repeating-linear-gradient(135deg,' + c + ' 0 2.5px,'
-                + rgba(c, 0.22) + ' 2.5px 5px)' + (dims && dims[i] ? ';opacity:' + DIM : '') + '"></span>';
+                + rgba(c, 0.22) + ' 2.5px 5px)"></span>';
         }).join('') + '</span>';
     }
 
@@ -210,12 +209,10 @@
         });
     }
     function daysInMonth() { return new Date(S.state.year, S.state.month, 0).getDate(); }
-    // Точка выбранного в полосе бара (ответ владельца Р9): график держит ВСЕ точки — это
-    // планирование, — а выбранную выделяет, остальные приглушает. null — «Все бары».
-    function focusLoc() { return S.focusLocationId ? S.focusLocationId() : null; }
-    // Доля яркости заливки смен других точек, когда выбран бар. Рамка статуса (сегодня, ждёт
-    // факт, конфликт) остаётся полной: приглушаем точку, а не предупреждение.
-    var DIM = 0.35;
+    // Выбранного бара у графика нет: в полосе всегда «Все бары» (решение владельца
+    // 2026-12-20), все точки рисуются одинаково. Приглушение других точек (до 2026-12-20,
+    // ответ Р9) делало чужую будущую смену бледнее своей прошедшей: яркость в сетке уже
+    // значит время.
     function dows(dow) { return ['Вс', 'Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб'][dow]; }
     function isWeekend(dow) { return dow === 5 || dow === 6; } // пт/сб
 
@@ -356,10 +353,8 @@
             + tag + '<span class="tb-os" data-kultura-logo="wordmark">'
             + '<svg class="kultura-logo-svg" role="img" aria-label="kultura.os"></svg></span></div>';
 
-        var focus = focusLoc();
         var cards = S.state.locations.map(function (loc, i) {
             var col = locColor(loc, i);
-            var focusCls = focus == null ? '' : (loc.id === focus ? ' is-focus' : ' is-dim');
             var dayList = S.state.shifts.filter(function (s) {
                 return s.date === ds && s.location_id === loc.id;
             });
@@ -395,7 +390,7 @@
                     + (cell.fact != null ? S.formatMoney(cell.fact) : '—') + '</b> / план '
                     + (cell.plan != null ? S.formatMoney(cell.plan) : '—') + ' ₽</div>';
             }
-            return '<div class="tb-card' + focusCls + '">'
+            return '<div class="tb-card">'
                 + '<div class="tb-bar"><span class="tb-sq" style="background:' + col + '"></span>'
                 + '<span class="tb-bn">' + esc(loc.short_name || loc.name) + '</span></div>'
                 + peopleLine()
@@ -813,7 +808,6 @@
         var today = S.todayStr();
         var year = S.state.year, month = S.state.month, dim = daysInMonth();
         var locs = S.state.locations;
-        var focus = focusLoc();
 
         var days = [];
         for (var d = 1; d <= dim; d++) {
@@ -865,7 +859,6 @@
                 var tips = [];
                 var blks = list.map(function (s) {
                     var col = colorById(s.location_id), eve = isEvening(s);
-                    var dimmed = focus != null && s.location_id !== focus;
                     var twice = perSlot[eve ? 'evening' : 'day'] > 1;
                     // ждёт факт: прошедшая смена без введённого факта часов (как в легенде)
                     var nofact = past && s.fact_minutes == null;
@@ -874,7 +867,7 @@
                     // нет: день выделен столбцом. Отработанная (прошла, факт есть) — обводка
                     // полным цветом точки (pastEdge).
                     var bd = statusBorder(off || twice ? 'conflict' : (nofact ? 'nofact' : ''))
-                        || (past ? pastEdge(col, dimmed) : EDGE);
+                        || (past ? pastEdge(col) : EDGE);
                     var loc = locById(s.location_id);
                     var tip = (loc ? (loc.short_name || loc.name) : '') + ' · ' + (eve ? 'вечер' : 'день')
                         + (s.start_time ? ' · ' + s.start_time : '')
@@ -885,14 +878,12 @@
                     // уместиться в клетку. Яркость = время (fillAlpha), как у легенды.
                     var h = eve ? (tight ? 7 : 9) : (tight ? 11 : 16);
                     return '<span class="el-blk" style="height:' + h + 'px'
-                        + ';background:' + rgba(col, fillAlpha(x.ds, today) * (dimmed ? DIM : 1))
+                        + ';background:' + rgba(col, fillAlpha(x.ds, today))
                         + ';border:' + bd + '"'
                         + (multi ? ' data-shift-id="' + esc(s.id) + '" title="' + esc(tip) + '"' : '')
                         + '></span>';
                 }).join('');
-                var allDim = focus != null && list.every(function (s) { return s.location_id !== focus; });
-                return '<div class="el-cell' + dayCls(x) + (allDim ? ' is-dim' : (focus != null ? ' is-focus' : ''))
-                    + (multi ? ' is-multi' : '')
+                return '<div class="el-cell' + dayCls(x) + (multi ? ' is-multi' : '')
                     + '" data-emp="' + dataEmp + '" data-ds="' + x.ds
                     + '" data-day="' + x.d + '" data-shift-id="' + esc(list[0].id) + '" title="'
                     + esc(tips.join('\n')) + '">' + blks + '</div>';
@@ -943,8 +934,7 @@
             var tip = dd + ' · нет дневной смены: '
                 + miss.map(function (m) { return m.loc.short_name || m.loc.name; }).join(', ');
             return '<div class="' + cls + '" title="' + esc(tip) + '">'
-                + holeMark(miss.map(function (m) { return m.col; }),
-                    miss.map(function (m) { return focus != null && m.loc.id !== focus; }))
+                + holeMark(miss.map(function (m) { return m.col; }))
                 + '</div>';
         }).join('');
         var footer = '<div class="el-row el-foot"><div class="el-name">Покрытие точек'

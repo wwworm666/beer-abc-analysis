@@ -47,41 +47,22 @@
     // ==================== Полоса «Бар и период» ====================
     // Месяц — из полосы (помесячный режим: у недели — месяц её четверга), будущие месяцы
     // можно — график планируют вперёд. Без выбора — месяц РАБОЧЕГО дня бара с сервера (в ночь
-    // на 1-е до 06:00 — ещё прошлый). Бар не сужает график: все точки остаются (планирование),
-    // выбранная выделена, остальные приглушены (ответ владельца Р9) — S.focusLocationId.
+    // на 1-е до 06:00 — ещё прошлый). Бар в полосе не выбирается (bar_mode='none', решение
+    // владельца 2026-12-20): график всегда по всем точкам, бар других страниц не читается.
     var strip = window.KStrip || null;
-    // Подпись сервера в полосе («по месяцам — показан октябрь 2026») до первой смены периода.
-    var periodNote = strip && strip.config ? (strip.config.note || '') : '';
 
     function monthPhrase() {
         return S.MONTH_NAMES[S.state.month - 1].toLowerCase() + ' ' + S.state.year;
     }
 
-    // Страница показывает больше выбранного бара — это подписано в полосе (Р9).
-    function setFocusNote() {
-        if (!strip) return;
-        var focus = S.focusLocationId() != null ? 'все точки — выбранный бар выделен' : '';
-        strip.setNote([periodNote, focus].filter(Boolean).join(' · '));
-    }
-
     function onStripChange(e) {
-        if (e.type === 'period') {
-            periodNote = '';
-            setFocusNote();
-            if (S.syncMonthFromStrip()) {
-                closeDayPanel();
-                monthLoader.schedule();
-            }
-            return;
+        if (e.type !== 'period') return;   // бара у страницы нет — событий бара не бывает
+        // Подпись сервера («по месяцам — показан октябрь 2026») относилась к прежнему выбору.
+        if (strip) strip.setNote('');
+        if (S.syncMonthFromStrip()) {
+            closeDayPanel();
+            monthLoader.schedule();
         }
-        // Бар: тот же месяц, другая выделенная точка — без нового запроса. Кисть редактора
-        // встаёт на точку бара: выбрали Лиговский — назначаем смены Лиговскому.
-        var focus = S.focusLocationId();
-        if (focus != null) brushPoint = focus;
-        setFocusNote();
-        renderToolbar();
-        updateHint();
-        renderAll();
     }
 
     document.addEventListener('DOMContentLoaded', function () {
@@ -178,9 +159,6 @@
                 }
             })
             .then(function () {
-                var focus = S.focusLocationId();   // точки уже загружены — бар полосы известен
-                if (focus != null) brushPoint = focus;
-                setFocusNote();
                 renderToolbar();
                 renderEditMode();
                 updateHint();
@@ -762,10 +740,7 @@
     function renderToolbar() {
         var pc = document.getElementById('pointChips');
         pc.innerHTML = '';
-        if (!brushPoint && S.state.locations.length) {
-            var focus = S.focusLocationId();
-            brushPoint = focus != null ? focus : S.state.locations[0].id;
-        }
+        if (!brushPoint && S.state.locations.length) brushPoint = S.state.locations[0].id;
         S.state.locations.forEach(function (loc, i) {
             var active = brushMode === 'point' && brushPoint === loc.id;
             var color = S.venueColor(loc, i);

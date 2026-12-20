@@ -181,9 +181,11 @@ test('отработанная смена: заливка бледная, обв
     assert.equal(borderOf(B['1'].style), '1.5px solid rgba(111,147,166,1)', 'обводка цветом Вар');
     assert.match(B['1'].style, /background:rgba\(111,147,166,0\.5\)/, 'заливка по-прежнему бледная');
     assert.match(borderOf(B['2'].style), /^2px dashed /, 'ждёт факт: рамка статуса важнее обводки');
-    const dimmed = blocks(lanes('kremenchugskaya'));
-    assert.equal(borderOf(dimmed['1'].style), '1.5px solid rgba(111,147,166,0.35)',
-        'выбран другой бар — обводка приглушена вместе с заливкой');
+    // Бар в полосе (выбран на другой странице) график не читает — 2026-12-20.
+    const withBar = blocks(lanes('kremenchugskaya'));
+    assert.equal(borderOf(withBar['1'].style), '1.5px solid rgba(111,147,166,1)',
+        'бар из полосы не приглушает обводку');
+    assert.match(withBar['1'].style, /background:rgba\(111,147,166,0\.5\)/, 'и заливку');
 });
 
 test('цвет точки по теме: токен --sh-bar-<venue_key>, без токена — BAR_COLORS', () => {
@@ -246,13 +248,10 @@ test('покрытие: у всех точек есть дневная смен�
     assert.equal(badge(full), null, 'счётчика «0» не рисуем');
 });
 
-test('покрытие: выбран бар — доли других точек приглушены, капсулы на своих местах', () => {
+test('покрытие: бар в полосе ничего не меняет — те же капсулы, без приглушения (2026-12-20)', () => {
     const c = covCells(lanes('kremenchugskaya'));
-    assert.deepEqual(c[11].segs.map((s) => s.dim), [true, false, true, true], '12-е: доля Крем — ярко');
-    assert.ok(c[14].segs.every((s) => s.dim), '15-е: у Крем смена есть — вся капсула приглушена');
-    assert.deepEqual(c.map((x) => x.segs && x.segs.length), cov().map((x) => x.segs && x.segs.length),
-        'выбор бара не меняет, где и сколько дыр');
-    assert.ok(cov().every((x) => !x.segs || x.segs.every((s) => !s.dim)), '«Все бары» — без приглушения');
+    assert.deepEqual(c, cov(), 'как при «Все бары»: где и сколько дыр, цвета долей');
+    assert.ok(c.every((x) => !x.segs || x.segs.every((s) => !s.dim)), 'ни одной приглушённой доли');
 });
 
 // ---------------------------------------------------------------- легенда
