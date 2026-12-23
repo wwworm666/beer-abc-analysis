@@ -306,6 +306,14 @@ def person_key(actor: Optional[Dict[str, Any]]) -> str:
     return str(actor.get('tg_user_id') or '')
 
 
+def unlimited(actor: Optional[Dict[str, Any]]) -> bool:
+    """Главный админ без пределов расхода (settings.UNLIMITED_LOGINS, решение владельца 2026-12-23):
+    администратор сайта с этим логином — в Telegram и на странице сайта. Человек по нику Telegram (без id
+    администратора) — нет, даже если ник совпал с логином."""
+    actor = actor or {}
+    return actor.get('user_id') not in (None, '') and str(actor.get('login') or '') in settings.UNLIMITED_LOGINS
+
+
 WEB_FILE_KINDS = ('image', 'pdf', 'table', 'text')
 WEB_IMAGE_MIMES = ('image/jpeg', 'image/png', 'image/webp', 'image/gif')
 
@@ -1678,7 +1686,9 @@ class Service:
                web: bool = False) -> str:
         now = msk_now()
         limit = settings.REPORT_BUDGET_USD if limit is None else limit
-        report = f' · режим: отчёт — страница common_report_send, предел ${limit:.2f}' if mode == 'report' else ''
+        # Предел 0 — главный админ без пределов (service.unlimited): «предел $0.00» модель поняла бы наоборот.
+        cap = f', предел ${limit:.2f}' if limit else ''
+        report = f' · режим: отчёт — страница common_report_send{cap}' if mode == 'report' else ''
         view = ' · оформление: богатое сообщение' if rich_view else ''
         # Вопрос со страницы сайта (2026-11-09): ответ, графики и отчёт показывает страница, а не Telegram.
         where = ' · спрашивают со страницы сайта kultura.research: графики и отчёт — на ней' if web else ''
@@ -1800,7 +1810,7 @@ class Service:
         if ctx.report_unknown:
             return result, 'unknown'
         if (not ctx.report_only and 'refusal' not in result.notes and not (ctx.spend and ctx.spend.at_limit())
-                and self._daily_budget_left(ctx.user)):
+                and self._daily_budget_left(ctx.user, ctx.unlimited)):
             ctx.report_only = True
             log.warning('[BOT] отчёт: модель ответила текстом — прошу оформить его страницей')
             try:
@@ -1834,15 +1844,18 @@ class Service:
             return result, reason.strip()[:300] or 'сайт не ответил'
         return dataclasses.replace(result, text=''), 'auto'
 
-    def question_limit(self, report_mode: bool, user: str = '') -> float:
+    def question_limit(self, report_mode: bool, user: str = '', unlimited: bool = False) -> float:
         """Предел расхода на этот вопрос: обычный или отчёта, но не больше остатка дня этого человека
         (USER_DAILY_BUDGET_USD) и всех (DAILY_BUDGET_USD, если задан) минус DAILY_RESERVE_USD — вопрос
-        завершается ответом (страницей) раньше дневной остановки."""
-        limit = settings.REPORT_BUDGET_USD if report_mode else settings.QUESTION_BUDGET_USD
+        завершается ответом (страницей) раньше дневной остановки. 0 — без предела.
+
+        unlimited — главный админ (settings.UNLIMITED_LOGINS): предела вопроса, отчёта и дня человека нет;
+        остаётся только остаток общего стоп-крана DAILY_BUDGET_USD, если он задан."""
+        limit = 0.0 if unlimited else (settings.REPORT_BUDGET_USD if report_mode else settings.QUESTION_BUDGET_USD)
         rests = []
         if settings.DAILY_BUDGET_USD:
             rests.append(settings.DAILY_BUDGET_USD - self.store.spent_on())
-        if settings.USER_DAILY_BUDGET_USD and user:
+        if settings.USER_DAILY_BUDGET_USD and user and not unlimited:
             rests.append(settings.USER_DAILY_BUDGET_USD - self.store.spent_by(user))
         for rest in rests:
             # Остаток дня не меньше цента: 0 значил бы «без предела».
@@ -1850,10 +1863,10 @@ class Service:
             limit = min(limit, left) if limit else left
         return limit
 
-    def _daily_budget_left(self, user: str = '') -> bool:
+    def _daily_budget_left(self, user: str = '', unlimited: bool = False) -> bool:
         """Дневной предел (человека и общий) ещё не исчерпан (просьба — это запрос к Claude)."""
         try:
-            agent.check_budget(self.store, user)
+            agent.check_budget(self.store, user, unlimited)
         except agent.BudgetExceeded:
             return False
         return True
@@ -1872,7 +1885,7 @@ class Service:
         """Finalize the work already paid for. A failure of the writer must preserve the original checkpoint."""
         agent.check_stop(ctx)
         evidence = report_text.evidence_messages(current)
-        if evidence and self._daily_budget_left(ctx.user):
+        if evidence and self._daily_budget_left(ctx.user, ctx.unlimited):
             try:
                 written = self.write_from_evidence(client, ctx, evidence, failure.messages)
             except agent.Stopped:
@@ -1954,13 +1967,14 @@ class Service:
         mode = 'report' if report_mode else 'answer'
         asker = person_key(actor) or person_key(job['actor'])
         writing = False                            # ответ дописан по сохранённым данным (лимит вопроса исчерпан)
-        limit = self.question_limit(report_mode, asker)
+        free = unlimited(actor)                    # главный админ: без пределов расхода (settings.UNLIMITED_LOGINS)
+        limit = self.question_limit(report_mode, asker, unlimited=free)
         spend = agent.Spend(limit=limit)
         rich_view = False if web else self.chat_rich(destination)
         stop = threading.Event()                   # «Остановить»: у черновика Telegram или на странице сайта
         fast = bool(job.get('fast')) and settings.FAST_MODE      # «/fast …» — этот вопрос и его агенты
         ctx = tools.ToolContext(site=self.site, chat_id=destination, allowed=catalog.bot.toolset.names, spend=spend,
-                                report_mode=report_mode, stop=stop, user=asker, fast=fast,
+                                report_mode=report_mode, stop=stop, user=asker, unlimited=free, fast=fast,
                                 web_question=job['web_id'] if web else '')
         stop_notice: Dict[str, Any] = {}
         if native:

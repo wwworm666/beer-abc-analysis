@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from kultura_bot import settings
-from kultura_bot.engine import agent, astra, providers, service, tools
+from kultura_bot.engine import agent, astra, config, providers, service, tools
 from test_kultura_bot import (FakeClient, FakeTelegram, OWNER_TG, bot, ctx_for, env, resp, text, turn, use)  # noqa: F401
 
 
@@ -65,15 +65,27 @@ class FakeResponses:
         return self
 
 
+def functions_of(exported):
+    """Функции запроса Responses: верхнего уровня и внутри групп (namespace)."""
+    for item in exported:
+        if item.get('type') == 'namespace':
+            yield from item['tools']
+        elif item.get('type') == 'function':
+            yield item
+
+
 def test_catalog_export_preserves_optional_arguments_and_hidden_tools(env):
     catalog = tools.load_catalog(env.site)
     fingerprint = catalog.bot.fingerprint
     exported = astra.tool_defs(catalog.bot.toolset.defs)
     assert exported[0]['type'] == 'tool_search' and exported[0]['execution'] == 'server'
     assert tools.load_catalog(env.site).bot.fingerprint == fingerprint
-    assert not any(t.get('name') in settings.HIDDEN_TOOLS for t in exported)
-    assert next(t for t in exported if t.get('name') == 'analytics_sales')['defer_loading']
+    functions = list(functions_of(exported))
+    assert not any(t['name'] in settings.HIDDEN_TOOLS for t in functions)
+    assert next(t for t in functions if t['name'] == 'analytics_sales')['defer_loading']
+    assert not any(t.get('name') == 'analytics_sales' for t in exported), 'отложенная — только внутри группы'
     assert not next(t for t in exported if t.get('name') == tools.REPORT_TOOL).get('defer_loading')
+    assert not any('title' in t for t in functions), 'title — для описания группы, не поле функции'
     definition = astra.tool_defs([{'name': 'x', 'input_schema': {'type': 'object', 'properties': {
         'optional': {'type': 'string'}}}}])[0]
     assert definition['strict'] is False and 'required' not in definition['parameters']
@@ -321,6 +333,39 @@ def test_fast_falls_back_without_replaying_actions(env):
     assert len(env.site.calls) == 1
 
 
+def bad_request(message):
+    import httpx2
+    import openai
+    return openai.BadRequestError(message, body={}, response=httpx2.Response(
+        400, request=httpx2.Request('POST', 'https://api.openai.com/v1/responses')))
+
+
+def test_rejected_groups_fall_back_to_flat_tools_until_restart(env, monkeypatch):
+    """OpenAI отверг группы (400 про namespace/tools) — тот же шаг без групп, и дальше без них: дороже,
+    но бот отвечает. Другая ошибка 400 не повторяется."""
+    monkeypatch.setitem(astra._groups, 'off', '')
+    defs = tools.load_catalog(env.site).bot.toolset.defs
+    client = FakeResponses(bad_request("Invalid value for 'tools[9].type': namespace is not supported"),
+                           response(output_text('Ответ')), response(output_text('Снова')))
+    assert turn(env, client, tool_list=defs).text == 'Ответ'
+    assert any(t['type'] == 'namespace' for t in client.calls[0]['tools'])
+    assert not any(t['type'] == 'namespace' for t in client.calls[1]['tools'])
+    assert any(t.get('defer_loading') for t in client.calls[1]['tools']), 'отложенные — как до групп'
+    assert 'группы (namespace)' not in client.calls[1]['instructions']
+    assert turn(env, client, tool_list=defs).text == 'Снова' and astra.groups_off()
+    assert not any(t['type'] == 'namespace' for t in client.calls[2]['tools']), 'до перезапуска — без групп'
+
+    monkeypatch.setitem(astra._groups, 'off', '')
+    with pytest.raises(Exception, match='context length'):
+        turn(env, FakeResponses(bad_request('context length exceeded')), tool_list=defs)
+    assert not astra.groups_off(), 'ошибка не про инструменты — группы остаются'
+    broken = FakeResponses(bad_request("Invalid schema for function 'x' in tools[12]"),
+                           bad_request("Invalid schema for function 'x' in tools[40]"))
+    with pytest.raises(Exception, match='Invalid schema'):
+        turn(env, broken, tool_list=defs)
+    assert len(broken.calls) == 2 and not astra.groups_off(), 'без групп тоже 400 — дело не в группах, группы вернулись'
+
+
 def test_selection_is_immutable_and_old_config_still_works():
     from dataclasses import FrozenInstanceError
     assert providers.selection({}).provider == 'anthropic'
@@ -405,12 +450,103 @@ def test_astra_xhigh_default_and_full_role_catalog(env):
         params = agent.request_params(model=selected.model, effort=selected.effort,
                                       system_text=persona.system, tool_list=persona.toolset.defs, messages=[])
         request = astra.request_params(params)
-        expected = {t['name'] for t in astra.tool_defs(persona.toolset.defs)
-                    if t.get('type') == 'function' and t['name'] not in settings.HIDDEN_TOOLS}
-        assert {t['name'] for t in request['tools'] if t['type'] == 'function'} == expected
+        expected = {t['name'] for t in persona.toolset.defs
+                    if t.get('name') and t['name'] not in settings.HIDDEN_TOOLS and 'type' not in t}
+        assert {t['name'] for t in functions_of(request['tools'])} == expected
         assert request['tools'][0] == {'type': 'tool_search', 'execution': 'server'}
         assert request['reasoning']['effort'] == 'xhigh'
-        assert any(t.get('defer_loading') for t in request['tools'])
+        groups = [t for t in request['tools'] if t['type'] == 'namespace']
+        assert groups and all(f['defer_loading'] for g in groups for f in g['tools'])
+        assert not any(t.get('defer_loading') for t in request['tools']), 'отложенные — только в группах'
+
+
+def deferred_def(name, title):
+    return tools.claude_tool({'name': name, 'title': title, 'description': 'Описание ' + name,
+                              'inputSchema': {'type': 'object', 'properties': {}}}, deferred=True)
+
+
+def test_deferred_tools_are_grouped_by_area_with_titles():
+    """Отложенные инструменты — группами (namespace) по разделу и области имени: в начале запроса модель
+    видит группу и названия её инструментов, а не ~250 описаний (2026-12-23: $5.89 за два запроса)."""
+    defs = [dict(tools.SEARCH_TOOL),
+            tools.claude_tool({'name': 'common_whoami', 'title': 'Кто я и где', 'description': 'd'}, deferred=False)]
+    defs += [deferred_def(name, title) for name, title in [
+        ('analytics_compare_periods', 'Сравнение двух периодов'), ('analytics_guest_card', 'Гости: карточка гостя'),
+        ('analytics_guests_search', 'Гости: поиск'), ('analytics_guests_summary', 'Гости: сводка маркетолога'),
+        ('analytics_revenue', 'Выручка: факт, план периода'),
+        ('staff_schedule_month', 'График месяца'), ('staff_schedule_shift_create', 'Назначить смену'),
+        ('staff_schedule_shift_delete', 'Удалить смену'), ('common_bot_journal', 'Журнал вопросов бота')]]
+    exported = astra.tool_defs(defs)
+    assert exported[0] == {'type': 'tool_search', 'execution': 'server'}
+    assert exported[1]['type'] == 'function' and exported[1]['name'] == 'common_whoami'
+    assert 'defer_loading' not in exported[1], 'видимые сразу — вне групп'
+    groups = {t['name']: t for t in exported if t['type'] == 'namespace'}
+    assert list(groups) == ['analytics', 'analytics_guests', 'staff_schedule'], 'порядок — как в каталоге'
+    members = {name: [f['name'] for f in group['tools']] for name, group in groups.items()}
+    assert members['analytics_guests'] == ['analytics_guest_card', 'analytics_guests_search',
+                                           'analytics_guests_summary'], 'guest и guests — одна область'
+    assert members['analytics'] == ['analytics_compare_periods', 'analytics_revenue'], 'мелкие — в группу раздела'
+    assert 'common_bot_journal' not in str(exported), 'скрытый инструмент не уходит и в группе'
+    assert groups['analytics_guests']['description'] == ('Продажи, планы и гости. Гости: карточка гостя; поиск; '
+                                                          'сводка маркетолога')
+    assert groups['analytics']['description'].startswith('Продажи, планы и гости, разное. Сравнение двух периодов; ')
+    assert groups['staff_schedule']['description'] == ('Сотрудники, график и зарплаты. График месяца; '
+                                                        'Назначить смену; Удалить смену')
+    assert all(f['defer_loading'] and f['strict'] is False and f['description'].startswith('Описание ')
+               for g in groups.values() for f in g['tools'])
+    assert astra.group_names(['stocks_tap_history', 'stocks_taps_bars', 'stocks_taps_feed']) == dict.fromkeys(
+        ['stocks_tap_history', 'stocks_taps_bars', 'stocks_taps_feed'], 'stocks_taps')
+    assert astra.tool_defs(defs) == exported, 'тот же каталог — тот же запрос (кэш OpenAI)'
+    clash = [tools.claude_tool({'name': 'common_whoami', 'title': 'Кто я'}, deferred=False)] + [
+        deferred_def(f'common_whoami_{n}', f'Кто {n}') for n in ('a', 'b', 'c')]
+    assert [t['name'] for t in astra.tool_defs(clash)] == ['common_whoami', 'common_whoami_group'], \
+        'группа не называется как видимая сразу функция'
+
+
+def test_group_domains_follow_site_domains():
+    from core.mcp.spec import COMMON_DOMAIN, DOMAINS
+    assert set(astra.DOMAIN_TITLES) == set(DOMAINS) | {COMMON_DOMAIN}
+    assert all(astra.DOMAIN_TITLES[key] == domain.title for key, domain in DOMAINS.items())
+
+
+def test_site_catalog_starts_with_groups_not_hundreds_of_descriptions():
+    """Весь каталог сайта: в начале запроса — несколько десятков групп; их описания в десятки раз короче
+    описаний инструментов, которые раньше модель читала в каждом запросе."""
+    from core.mcp import protocol, registry
+    toolset = tools.build_toolset([protocol.tool_json(spec) for spec in registry.all_tools()], with_agents=True)
+    exported = astra.tool_defs(toolset.defs)
+    groups = [t for t in exported if t['type'] == 'namespace']
+    top = [t for t in exported if t['type'] == 'function']
+    assert {t['name'] for t in top} <= set(settings.ALWAYS_LOADED_TOOLS) | {tools.ASK_AGENT}
+    deferred = [d['name'] for d in toolset.defs if d.get('defer_loading')]
+    assert sorted(f['name'] for g in groups for f in g['tools']) == sorted(deferred)
+    assert len({g['name'] for g in groups}) == len(groups) and 15 <= len(groups) <= 60
+    assert all(len(g['tools']) >= astra.GROUP_MIN_TOOLS or g['name'] in astra.DOMAIN_TITLES for g in groups)
+    upfront = sum(len(g['name']) + len(g['description']) for g in groups)
+    described = sum(len(f['description']) for g in groups for f in g['tools'])
+    assert upfront * 10 < described, (upfront, described)
+    guests = next(g for g in groups if g['name'] == 'analytics_guests')
+    assert {'analytics_guests_search', 'analytics_guest_card'} <= {f['name'] for f in guests['tools']}, \
+        'поиск гостя и карточка с визитами — одна группа'
+    params = agent.request_params(model=settings.OPENAI_MODEL, effort='xhigh', system_text=config.bot_system_text(''),
+                                  tool_list=toolset.defs, messages=[])
+    instructions = astra.request_params(params)['instructions']
+    for named in ('analytics_guests', 'staff_schedule', 'stocks_orders'):
+        assert named in instructions and named in {g['name'] for g in groups}, f'инструкция называет группу {named}'
+
+
+def test_claude_history_call_gets_its_group_for_openai(env):
+    history = [{'role': 'assistant', 'content': [use('analytics_sales', {}, 'old_call')]},
+               {'role': 'user', 'content': [tools.tool_result('old_call', 'Выручка: 1234')]},
+               {'role': 'assistant', 'content': [text('Получилось 1234')]}]
+    assert 'namespace' not in astra.input_items(history)[0]
+    catalog = tools.load_catalog(env.site)
+    params = agent.request_params(model=settings.OPENAI_MODEL, effort='xhigh', system_text=catalog.bot.system,
+                                  tool_list=catalog.bot.toolset.defs, messages=history)
+    request = astra.request_params(params)
+    group = next(t['name'] for t in request['tools'] if t['type'] == 'namespace'
+                 and any(f['name'] == 'analytics_sales' for f in t['tools']))
+    assert request['input'][0]['type'] == 'function_call' and request['input'][0]['namespace'] == group
 
 
 def test_unexpected_client_search_does_not_execute_tools(env):

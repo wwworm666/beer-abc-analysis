@@ -165,14 +165,14 @@
                                     data-mode="answer" data-label="Ответ">
                                 <span class="rx-bars" data-level="1" aria-hidden="true"><i></i><i></i><i></i></span>
                                 <span class="rx-effort-text"><b>Ответ</b><small>Коротко, по данным сети
-                                    · порог ${{ '%g'|format(question_budget) }}</small></span>
+                                    · {% if unlimited %}без порога{% else %}порог ${{ '%g'|format(question_budget) }}{% endif %}</small></span>
                                 <svg class="rx-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
                             </button>
                             <button type="button" role="menuitemradio" aria-checked="false" tabindex="-1"
                                     data-mode="report" data-label="Исследование">
                                 <span class="rx-bars" data-level="3" aria-hidden="true"><i></i><i></i><i></i></span>
                                 <span class="rx-effort-text"><b>Исследование</b><small>Полный разбор: выводы, графики,
-                                    таблицы · несколько минут · порог ${{ '%g'|format(report_budget) }}</small></span>
+                                    таблицы · несколько минут · {% if unlimited %}без порога{% else %}порог ${{ '%g'|format(report_budget) }}{% endif %}</small></span>
                                 <svg class="rx-check" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
                             </button>
                         </div>
@@ -232,8 +232,15 @@
         <p><b>Файлы</b> (скрепка слева в поле, перетаскивание или вставка картинки) — картинки, PDF, Excel (.xlsx),
            CSV и текст: до {{ files_max }} к вопросу, каждый до {{ file_max_mb }} МБ, все вместе до
            {{ files_total_mb }} МБ. Бот читает их вместе с вопросом; большой PDF расходует предел быстрее.</p>
+        {% if unlimited %}
+        <p>У вас пределов расхода нет — ни порога на вопрос и исследование, ни дневного предела (главный
+           администратор, UNLIMITED_LOGINS в kultura_bot/settings.py). Остаётся только число шагов на вопрос — защита
+           от зацикливания. У остальных — пороги выше и дневной предел ${{ '%.2f'|format(user_budget) }} на человека,
+           общий с Telegram. Под каждым ответом — во что он обошёлся.</p>
+        {% else %}
         <p>Дневной предел — ${{ '%.2f'|format(user_budget) }} на человека, общий с Telegram. Под каждым ответом —
            во что он обошёлся.</p>
+        {% endif %}
         <p>Отвечает сервер бота в Амстердаме: сайт только принимает вопрос и хранит ответ. Беседа помнит прошлые
            вопросы; после перерыва дольше {{ idle_minutes }} минут бот перечитывает беседу кратко.</p>
         <p><b>Общий список</b> — исследовательские беседы сайта и Telegram. «Мои» оставляет только ваши.

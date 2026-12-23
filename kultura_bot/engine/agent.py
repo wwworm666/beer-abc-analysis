@@ -89,10 +89,16 @@ BETA_FALLBACK = 'server-side-fallback-2026-07-01'
 # (fallbacks), и запрос с speed="fast" должен быть верным и для них.
 BETA_FAST = 'fast-mode-2026-02-01'
 MAX_PAUSE_RESUMES = 5            # подряд pause_turn без нового содержания — хватит
+SPEND_REQUESTS_MAX = 60          # запросов к модели в журнале вопроса (остальные — только в итоге токенов)
 QUESTION_BUDGET_NOTE = ('Предел расхода на этот вопрос (${limit:.2f}) исчерпан: больше не вызывай инструменты — '
                         'ответь тем, что уже знаешь. Не успел посчитать то, о чём спросили, — скажи это в первой '
-                        'строке ответа (что не посчитано и как получить: «отчёт: …», период короче, один бар), '
-                        'а не в конце.')
+                        'строке ответа (что не посчитано и как получить: период короче, один бар; полный разбор — '
+                        '{report}), а не в конце. Готовую фразу «напишите «…»» не предлагай: её копируют целиком.')
+# Как попросить полный разбор (режим отчёта): на сайте слово «отчёт:» в тексте режим не включает —
+# только меню «Глубина ответа» (2026-12-23: бот советовал на сайте «напишите «отчёт: …»», человек
+# прислал эту фразу целиком и получил её же в ответ). Выбор — report_hint.
+REPORT_HINT_WEB = 'на странице режим «Исследование» в меню «Глубина ответа» у поля вопроса'
+REPORT_HINT_TELEGRAM = f'«/{settings.REPORT_COMMAND}» перед вопросом'
 REPORT_FINISH_OVER = ('Шаги на отправку отчёта кончились: ответь текстом в виде отчёта (заголовок-вывод, выжимка, '
                       'разделы) — бот сам соберёт из него страницу.')
 FAST_WORDS = ('speed', 'fast mode', 'fast-mode', 'fast_mode')     # отказ именно в быстром режиме
@@ -160,6 +166,11 @@ class Spend:
     fast_steps: int = 0                        # из них прошли в быстром режиме (usage.speed = "fast")
     limit: Optional[float] = None              # предел на вопрос; None — settings.QUESTION_BUDGET_USD
                                                # (у отчёта — settings.REPORT_BUDGET_USD)
+    # Токены вопроса (2026-12-23, «почему два запроса стоили $5.89»): итог и каждый запрос к модели —
+    # в журнал (journal.finish -> tokens, requests). Категории не пересекаются: input — вход без кэша,
+    # cached — прочитано из кэша, written — записано в кэш, output — выход (с рассуждениями).
+    tokens: Dict[str, int] = field(default_factory=dict)
+    requests: List[Dict[str, Any]] = field(default_factory=list)   # до SPEND_REQUESTS_MAX первых
 
     def budget(self) -> float:
         return settings.QUESTION_BUDGET_USD if self.limit is None else self.limit
@@ -167,6 +178,25 @@ class Spend:
     def at_limit(self) -> bool:
         limit = self.budget()
         return bool(limit and self.usd >= limit)
+
+    def record(self, model: str, usage: Dict[str, int], cost: float, *, speed: Optional[str] = None,
+               searches: int = 0, agent: bool = False) -> None:
+        """Запрос к модели -> итог токенов и строка запроса (модель, токены, цена; searches — сколько
+        серверных поисков инструментов прошло внутри ответа OpenAI: у каждого свой проход модели)."""
+        row = {'model': str(model or ''), 'input': int(usage.get('input_tokens', 0)),
+               'cached': int(usage.get('cache_read_input_tokens', 0)),
+               'written': int(usage.get('cache_creation_input_tokens', 0)),
+               'output': int(usage.get('output_tokens', 0)), 'usd': round(float(cost), 6)}
+        for key in ('input', 'cached', 'written', 'output'):
+            self.tokens[key] = self.tokens.get(key, 0) + row[key]
+        if speed == 'fast':
+            row['fast'] = True
+        if searches:
+            row['searches'] = int(searches)
+        if agent:
+            row['agent'] = True
+        if len(self.requests) < SPEND_REQUESTS_MAX:
+            self.requests.append(row)
 
 
 @dataclass
@@ -257,6 +287,8 @@ def send(client: Any, params: Dict[str, Any]):
             if blocks:
                 messages.append(dict(message, content=blocks))
         params = dict(params, messages=messages)
+    if params.get('tools'):
+        params = dict(params, tools=tools.claude_defs(params['tools']))
     with client.beta.messages.stream(**params) as stream:
         return stream.get_final_message()
 
@@ -284,6 +316,16 @@ def create_message(client: Any, build: Callable[[], Dict[str, Any]]):
                 raise
             _disabled.add(feature)
             log.warning('[BOT] Anthropic отверг %s — дальше без него: %s', feature, exc)
+
+
+def _hosted_searches(content: Any) -> int:
+    """Серверные поиски инструментов в ответе OpenAI (tool_search_call в provider_state)."""
+    count = 0
+    for block in content or []:
+        if isinstance(block, dict) and block.get('type') == 'provider_state':
+            count += sum(1 for item in block.get('output') or []
+                         if isinstance(item, dict) and item.get('type') == 'tool_search_call')
+    return count
 
 
 def _usage_dict(usage: Any) -> Dict[str, int]:
@@ -323,9 +365,11 @@ def _texts(content: List[Dict[str, Any]]) -> str:
                        (b.get('text') or '').strip())
 
 
-def check_budget(store, user: str = '') -> None:
+def check_budget(store, user: str = '', unlimited: bool = False) -> None:
     """Предел на сутки МСК: на человека (USER_DAILY_BUDGET_USD — вопросы этого человека, бот и агенты
-    вместе) и общий (DAILY_BUDGET_USD, если задан). Исчерпан — BudgetExceeded с текстом для чата."""
+    вместе) и общий (DAILY_BUDGET_USD, если задан). Исчерпан — BudgetExceeded с текстом для чата.
+    unlimited — главный админ (settings.UNLIMITED_LOGINS, service.unlimited): предела на человека нет,
+    общий стоп-кран действует на всех."""
     limit = settings.DAILY_BUDGET_USD
     if limit:
         spent = store.spent_on()
@@ -333,7 +377,7 @@ def check_budget(store, user: str = '') -> None:
             raise BudgetExceeded(f'Общий дневной предел расхода на ИИ исчерпан: {spent:.2f} $ из {limit:.2f} $ '
                                  f'(DAILY_BUDGET_USD в kultura_bot/settings.py). Бот снова ответит после полуночи МСК.')
     personal = settings.USER_DAILY_BUDGET_USD
-    if personal and user:
+    if personal and user and not unlimited:
         spent = store.spent_by(user)
         if spent >= personal:
             raise BudgetExceeded(f'Ваш дневной предел расхода исчерпан: {spent:.2f} $ из {personal:.2f} $ на человека '
@@ -342,6 +386,11 @@ def check_budget(store, user: str = '') -> None:
 
 
 UsageHook = Callable[[str, Dict[str, int], float], None]
+
+
+def report_hint(ctx: tools.ToolContext) -> str:
+    """Подсказка, как получить полный разбор, для канала вопроса (страница сайта или Telegram)."""
+    return REPORT_HINT_WEB if getattr(ctx, 'web_question', '') else REPORT_HINT_TELEGRAM
 
 
 def _finishing_report(ctx: tools.ToolContext) -> bool:
@@ -372,7 +421,7 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
     while True:
         check_stop(ctx)
         try:
-            check_budget(store, ctx.user)
+            check_budget(store, ctx.user, ctx.unlimited)
         except BudgetExceeded as exc:
             if result.rounds and not ctx.is_agent and spend.at_limit():
                 raise InterruptedBudgetTurn(exc, messages) from exc
@@ -399,6 +448,8 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
         spend.steps += 1
         if speed == 'fast':
             spend.fast_steps += 1
+        spend.record(served_by, usage, cost, speed=speed, searches=_hosted_searches(response.content),
+                     agent=ctx.is_agent)
         try:
             store.add_usage(served_by, usage, cost)
             if ctx.user:
@@ -497,7 +548,7 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
             exhausted = 'question_budget' if limit and spend.usd >= limit else ''
             if not exhausted:
                 try:
-                    check_budget(store, ctx.user)
+                    check_budget(store, ctx.user, ctx.unlimited)
                 except BudgetExceeded:
                     exhausted = 'daily_budget'
             if exhausted and exhausted not in result.notes:
@@ -516,7 +567,8 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
             else:
                 # Вопрос разросся: следующий запрос — без инструментов, ответ тем, что уже есть.
                 # Текст — в том же сообщении после результатов (история только дописывается).
-                results.append({'type': 'text', 'text': QUESTION_BUDGET_NOTE.format(limit=limit)})
+                note = QUESTION_BUDGET_NOTE.format(limit=limit, report=report_hint(ctx))
+                results.append({'type': 'text', 'text': note})
                 final = True
         messages.append({'role': 'user', 'content': results})
 
@@ -535,7 +587,7 @@ def run_agent(client: Any, persona: tools.Persona, task: str, *, parent: tools.T
                             is_agent=True, charts_sent=parent.charts_sent, reports_sent=parent.reports_sent,
                             spend=parent.spend, report_mode=parent.report_mode, progress=parent.progress,
                             stop=parent.stop, calls=parent.calls, cards=parent.cards, user=parent.user,
-                            fast=parent.fast, web_question=parent.web_question, allow_delivery=parent.allow_delivery)
+                            unlimited=parent.unlimited, fast=parent.fast, web_question=parent.web_question, allow_delivery=parent.allow_delivery)
     text = (header + '\n' if header else '') + task
     result = run_turn(client, system_text=persona.system, tool_list=persona.toolset.defs, history=[],
                       user_content=[{'type': 'text', 'text': text}], ctx=ctx, store=store,

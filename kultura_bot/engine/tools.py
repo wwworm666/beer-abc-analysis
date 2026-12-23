@@ -8,7 +8,9 @@
   вызовов (клиент — имя ключа сервера бота). Сразу видны только
   settings.ALWAYS_LOADED_TOOLS; остальные помечены defer_loading и находятся поиском
   (tool_search_tool_regex — серверный инструмент Anthropic): описания всех уходят в
-  запрос, но в контекст модели попадают только найденные.
+  запрос, но в контекст модели попадают только найденные. У OpenAI отложенная функция
+  видна модели именем и описанием в каждом запросе, поэтому astra.tool_defs собирает их в
+  группы (namespace): в начале видны только группы, инструменты — после поиска (2026-12-23).
 - **common_chart_send** — график картинкой с кнопкой «Открыть интерактивно» (рисует и
   отправляет сайт); chat_id подставляет бот — чат разговора, что бы ни прислала модель.
 - **common_report_send** — отчёт: страница с разделами на сайте и выжимка в чат с кнопкой
@@ -81,14 +83,30 @@ class Catalog:
     titles: Dict[str, str] = field(default_factory=dict)    # имя инструмента -> русское название (прогресс)
 
 
+# Поля определения, которых нет в API Claude: agent.send убирает их перед запросом к Anthropic.
+# title — русское название инструмента (MCP title): из названий OpenAI-адаптер собирает описание
+# группы инструментов (astra.tool_defs, решение 2026-12-23).
+OPENAI_ONLY_KEYS = ('title',)
+
+
 def claude_tool(tool: Dict[str, Any], deferred: bool) -> Dict[str, Any]:
-    """Инструмент MCP -> определение инструмента Claude."""
+    """Инструмент MCP -> определение инструмента Claude (плюс title для группы OpenAI)."""
     definition = {'name': tool['name'],
                   'description': str(tool.get('description') or tool.get('title') or tool['name']),
                   'input_schema': tool.get('inputSchema') or {'type': 'object', 'properties': {}}}
     if deferred:
         definition['defer_loading'] = True
+    title = str(tool.get('title') or (tool.get('annotations') or {}).get('title') or '').strip()
+    if title:
+        definition['title'] = title
     return definition
+
+
+def claude_defs(definitions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Определения без полей, которых нет в API Claude (OPENAI_ONLY_KEYS)."""
+    if not any(key in d for d in definitions for key in OPENAI_ONLY_KEYS):
+        return definitions
+    return [{k: v for k, v in d.items() if k not in OPENAI_ONLY_KEYS} for d in definitions]
 
 
 def ask_agent_def() -> Dict[str, Any]:
@@ -178,6 +196,7 @@ class ToolContext:
     progress: Any = None                                     # engine/progress.Tracker: что идёт сейчас (прогресс в чате)
     stop: Any = None                                         # threading.Event: нажали «Остановить» (agent.check_stop)
     user: str = ''                                           # кто спросил (service.person_key): предел на человека
+    unlimited: bool = False                                  # главный админ (settings.UNLIMITED_LOGINS): без пределов
     web_question: str = ''                                   # вопрос со страницы сайта: графики и отчёт — туда
     allow_delivery: Optional[Callable[[], bool]] = None
     calls: List[Dict[str, Any]] = field(default_factory=list)    # журнал: вызовы инструментов (общий с агентами)

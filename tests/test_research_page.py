@@ -296,6 +296,20 @@ def test_failed_table_keeps_answer_and_next_table(monkeypatch):
     assert '&lt;Юг&gt; | 10' in out and 'Текст доступен.' in out and '<td>Север</td>' in out
 
 
+def test_main_admin_sees_no_thresholds(web_app, monkeypatch):
+    """Главный админ без пределов (settings.UNLIMITED_LOGINS, 2026-12-23): в меню глубины — «без порога»,
+    в «Как работает» — что пределов нет и что осталось; остальные видят пороги, как прежде."""
+    from kultura_bot import settings
+    monkeypatch.setattr(settings, 'UNLIMITED_LOGINS', ('owner',))
+    body = web_app.client.get('/research').get_data(as_text=True)
+    assert body.count('без порога') == 2 and 'порог $5<' not in body and 'порог $10<' not in body
+    assert 'У вас пределов расхода нет' in body and 'число шагов' in body
+    web_app.user['value'] = dict(ANNA)
+    other = web_app.client.get('/research').get_data(as_text=True)
+    assert 'порог $5<' in other and 'порог $10<' in other and 'без порога' not in other
+    assert 'Дневной предел — $15.00 на человека' in other
+
+
 def test_page_and_api_are_for_admins_and_json_only(web_app):
     c = web_app.client
     page = c.get('/research')
@@ -303,7 +317,7 @@ def test_page_and_api_are_for_admins_and_json_only(web_app):
     body = page.get_data(as_text=True)
     assert 'kultura.research' in body and 'id="rsInput"' in body and '/static/js/research.js?v=test' in body
     assert '$5.00 на вопрос' in body and '$10.00' in body and 'порог $5<' in body and 'порог $10<' in body
-    assert 'сверх порога' in body
+    assert 'сверх порога' in body and 'без порога' not in body and 'У вас пределов расхода нет' not in body
     # Снимок владельца (2026-11-09, второй): глубина ответа — оба названия по-русски, меню справа, как выбор
     # усилия у моделей; молния — «до 2,5 раза быстрее, в 2 раза дороже» (FAST_SPEEDUP_UP_TO,
     # FAST_PRICE_MULTIPLIER; владелец написал наоборот — цифры из прайса Anthropic).

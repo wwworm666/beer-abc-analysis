@@ -187,13 +187,14 @@ def normalize(raw: Any) -> Dict[str, Any]:
     text = json.dumps(payload, ensure_ascii=False)
     if len(text) > PAYLOAD_MAX:
         payload['calls'] = payload.get('calls', [])[:20] if isinstance(payload.get('calls'), list) else []
+        payload['requests'] = payload.get('requests', [])[:20] if isinstance(payload.get('requests'), list) else []
         payload['cards'] = []
         payload['trimmed'] = True
         text = json.dumps(payload, ensure_ascii=False)[:PAYLOAD_MAX]
         try:
             json.loads(text)
         except ValueError:
-            text = json.dumps({k: payload[k] for k in payload if k not in ('calls', 'cards', 'answer')} |
+            text = json.dumps({k: payload[k] for k in payload if k not in ('calls', 'cards', 'answer', 'requests')} |
                               {'answer': answer[:5000], 'trimmed': True}, ensure_ascii=False)
     messages = [m for m in raw.get('messages') or [] if isinstance(m, int) and not isinstance(m, bool) and m > 0]
     return {

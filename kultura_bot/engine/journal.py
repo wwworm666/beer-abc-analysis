@@ -25,6 +25,11 @@
     status, error        done | error | stopped | budget; причина (до ERROR_MAX)
     notes                пометки разговора: max_rounds, question_budget, refusal, …
     cost_usd, steps, tool_calls   расход (бот и агенты вместе), запросов к модели, вызовов инструментов
+    tokens               токены вопроса (2026-12-23): input (вход без кэша), cached (из кэша), written (в
+                         кэш), output (выход с рассуждениями) — бот и агенты вместе
+    requests             каждый запрос к модели (до agent.SPEND_REQUESTS_MAX): model, input, cached,
+                         written, output, usd; fast — быстрый режим, searches — серверных поисков
+                         инструментов внутри ответа OpenAI, agent — запрос агента
     calls                вызовы инструментов по порядку: имя, аргументы (до ARGS_MAX), секунды, ok,
                          начало ошибки, agent — вызов агента (до CALLS_MAX)
     model                модель из настроек
@@ -129,6 +134,8 @@ def finish(entry: Dict[str, Any], *, status: str, error: str = '', shown: str = 
         'cost_usd': round(float(getattr(spend, 'usd', 0.0) or 0.0), 4),
         'steps': int(getattr(spend, 'steps', 0) or 0),
         'fast_steps': int(getattr(spend, 'fast_steps', 0) or 0),
+        'tokens': dict(getattr(spend, 'tokens', None) or {}),
+        'requests': [dict(r) for r in (getattr(spend, 'requests', None) or [])],
         'tool_calls': int(getattr(tracker, 'tool_calls', 0) or 0),
         'calls': list(getattr(ctx, 'calls', None) or [])[:CALLS_MAX],
         'model': entry.get('model') or settings.MODEL,
