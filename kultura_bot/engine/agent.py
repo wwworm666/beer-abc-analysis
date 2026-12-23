@@ -365,9 +365,11 @@ def _texts(content: List[Dict[str, Any]]) -> str:
                        (b.get('text') or '').strip())
 
 
-def check_budget(store, user: str = '') -> None:
+def check_budget(store, user: str = '', unlimited: bool = False) -> None:
     """Предел на сутки МСК: на человека (USER_DAILY_BUDGET_USD — вопросы этого человека, бот и агенты
-    вместе) и общий (DAILY_BUDGET_USD, если задан). Исчерпан — BudgetExceeded с текстом для чата."""
+    вместе) и общий (DAILY_BUDGET_USD, если задан). Исчерпан — BudgetExceeded с текстом для чата.
+    unlimited — главный админ (settings.UNLIMITED_LOGINS, service.unlimited): предела на человека нет,
+    общий стоп-кран действует на всех."""
     limit = settings.DAILY_BUDGET_USD
     if limit:
         spent = store.spent_on()
@@ -375,7 +377,7 @@ def check_budget(store, user: str = '') -> None:
             raise BudgetExceeded(f'Общий дневной предел расхода на ИИ исчерпан: {spent:.2f} $ из {limit:.2f} $ '
                                  f'(DAILY_BUDGET_USD в kultura_bot/settings.py). Бот снова ответит после полуночи МСК.')
     personal = settings.USER_DAILY_BUDGET_USD
-    if personal and user:
+    if personal and user and not unlimited:
         spent = store.spent_by(user)
         if spent >= personal:
             raise BudgetExceeded(f'Ваш дневной предел расхода исчерпан: {spent:.2f} $ из {personal:.2f} $ на человека '
@@ -419,7 +421,7 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
     while True:
         check_stop(ctx)
         try:
-            check_budget(store, ctx.user)
+            check_budget(store, ctx.user, ctx.unlimited)
         except BudgetExceeded as exc:
             if result.rounds and not ctx.is_agent and spend.at_limit():
                 raise InterruptedBudgetTurn(exc, messages) from exc
@@ -546,7 +548,7 @@ def run_turn(client: Any, *, system_text: str, tool_list: List[Dict[str, Any]], 
             exhausted = 'question_budget' if limit and spend.usd >= limit else ''
             if not exhausted:
                 try:
-                    check_budget(store, ctx.user)
+                    check_budget(store, ctx.user, ctx.unlimited)
                 except BudgetExceeded:
                     exhausted = 'daily_budget'
             if exhausted and exhausted not in result.notes:
@@ -585,7 +587,7 @@ def run_agent(client: Any, persona: tools.Persona, task: str, *, parent: tools.T
                             is_agent=True, charts_sent=parent.charts_sent, reports_sent=parent.reports_sent,
                             spend=parent.spend, report_mode=parent.report_mode, progress=parent.progress,
                             stop=parent.stop, calls=parent.calls, cards=parent.cards, user=parent.user,
-                            fast=parent.fast, web_question=parent.web_question, allow_delivery=parent.allow_delivery)
+                            unlimited=parent.unlimited, fast=parent.fast, web_question=parent.web_question, allow_delivery=parent.allow_delivery)
     text = (header + '\n' if header else '') + task
     result = run_turn(client, system_text=persona.system, tool_list=persona.toolset.defs, history=[],
                       user_content=[{'type': 'text', 'text': text}], ctx=ctx, store=store,

@@ -2342,6 +2342,93 @@ def test_person_over_limit_is_stopped_others_are_answered(bot):
     assert bot.env.site.journal_records[0]['status'] == 'budget'
 
 
+def test_main_admin_has_no_limits_others_keep_them(bot):
+    """Решение владельца 2026-12-23: «убери лимиты у Артема, у остальных оставь, Артем главный админ без
+    лимитов». Главный админ (settings.UNLIMITED_LOGINS) спрашивает, хотя за день уже потратил больше
+    предела на человека, и вопрос идёт дальше $5 — инструменты не отнимаются, подсказки о пределе нет;
+    расход его вопросов считается, как у всех. У другого администратора пределы прежние."""
+    mp = bot.env.monkeypatch
+    mp.setattr(settings, 'DAILY_BUDGET_USD', 0)
+    mp.setattr(settings, 'USER_DAILY_BUDGET_USD', 15.0)
+    mp.setattr(settings, 'QUESTION_BUDGET_USD', 5.0)
+    mp.setattr(settings, 'UNLIMITED_LOGINS', ('owner',))
+    mp.setattr(settings, 'SHOW_COST', False)        # строка цены — только у вопроса, упёршегося в предел
+    bot.env.site.links['777'] = {'tg_user_id': '777', 'user_id': 2, 'login': 'anna', 'display_name': 'Анна'}
+    bot.env.store.add_user_usage('user:1', 20.0)
+    bot.env.store.add_user_usage('user:2', 15.0)
+    bot.client.script += [resp(use('common_whoami', {}, 't1'), stop='tool_use', usage=USD_4_90),
+                          resp(use('common_whoami', {}, 't2'), stop='tool_use', usage=USD_0_30),
+                          resp(use('common_whoami', {}, 't3'), stop='tool_use', usage=USD_0_30),
+                          resp(text('Ответ владельцу.'), usage=USD_0_30)]
+    bot.svc.handle_update(message('вопрос', user_id=OWNER_TG))
+    assert len(bot.client.calls) == 4 and all('tool_choice' not in call for call in bot.client.calls), \
+        '$5.20 после второго шага — инструменты остаются'
+    assert not any('Предел расхода' in json.dumps(call['messages'], ensure_ascii=False) for call in bot.client.calls)
+    expected = _opus_cost(USD_4_90) + 3 * _opus_cost(USD_0_30)
+    assert bot.tg.sent[-1][1] == 'Ответ владельцу.', 'предела не было — строки «остановился на пределе» нет'
+    assert 'остановился на пределе' not in service.cost_line(agent.Spend(usd=expected, steps=4, limit=0.0))
+    assert bot.env.store.spent_by('user:1') == pytest.approx(20.0 + expected), 'расход считается, как у всех'
+    record = bot.env.site.journal_records[-1]
+    assert record['status'] == 'done' and 'question_budget' not in record['notes'] and record['login'] == 'owner'
+    bot.svc.handle_update(message('вопрос', chat_id='777', user_id='777'))
+    assert bot.tg.sent[-1][1].startswith('Ваш дневной предел расхода исчерпан: 15.00 $ из 15.00 $ на человека'), \
+        'у остальных предел прежний'
+    assert len(bot.client.calls) == 4, 'модель за Анну не спрашивали'
+
+
+def test_unlimited_is_a_site_admin_by_exact_login(env):
+    assert 'Artem' in settings.UNLIMITED_LOGINS, 'решение владельца 2026-12-23: Артем — главный админ без лимитов'
+    assert service.unlimited({'tg_user_id': '1', 'user_id': 7, 'login': 'Artem', 'display_name': 'Артем'})
+    assert service.unlimited({'user_id': 7, 'login': 'Artem', 'display_name': 'Артем'}), 'и со страницы сайта'
+    assert not service.unlimited({'tg_user_id': '1', 'user_id': 2, 'login': 'anna'})
+    assert not service.unlimited({'tg_user_id': '9', 'user_id': None, 'login': 'Artem'}), \
+        'человек по нику Telegram — не администратор сайта'
+    assert not service.unlimited({'user_id': 7, 'login': 'artem'}), 'логин — с учётом регистра'
+    assert not service.unlimited(None)
+    mp = env.monkeypatch
+    mp.setattr(settings, 'DAILY_BUDGET_USD', 0)
+    mp.setattr(settings, 'USER_DAILY_BUDGET_USD', 15.0)
+    svc = service.Service(env.site, env.store, io_factory=lambda token: FakeTelegram(),
+                          check_key=lambda key: ('ok', ''))
+    env.store.add_user_usage('user:7', 100.0)
+    assert svc.question_limit(False, 'user:7', unlimited=True) == 0.0
+    assert svc.question_limit(True, 'user:7', unlimited=True) == 0.0, 'и у исследования'
+    assert agent.Spend(usd=100.0, limit=0.0).at_limit() is False, '0 — без предела'
+    agent.check_budget(env.store, 'user:7', unlimited=True)                 # $100 за день — можно
+    with pytest.raises(agent.BudgetExceeded, match='Ваш дневной предел'):
+        agent.check_budget(env.store, 'user:7')
+    mp.setattr(settings, 'DAILY_BUDGET_USD', 50.0)
+    env.store.add_usage('m', {}, 60.0)
+    with pytest.raises(agent.BudgetExceeded, match='Общий дневной предел'):
+        agent.check_budget(env.store, 'user:7', unlimited=True)            # общий стоп-кран — на всех
+    actor = {'user_id': 7, 'login': 'Artem', 'display_name': 'Артем'}
+    assert 'предел' not in svc.header(actor, 'report', 0.0), 'не «предел $0.00»: без предела'
+    assert 'предел $10.00' in svc.header(actor, 'report', 10.0)
+    svc.executor.shutdown(wait=False)
+
+
+def test_agent_of_main_admin_has_no_limits_too(monkeypatch):
+    seen = {}
+
+    def fake_turn(client, **kw):
+        seen['ctx'] = kw['ctx']
+        return agent.TurnResult(text='отчёт агента', messages=[])
+
+    monkeypatch.setattr(agent, 'run_turn', fake_turn)
+    persona = tools.Persona(system='агент', toolset=tools.Toolset(defs=[], names=frozenset()), fingerprint='x')
+    parent = tools.ToolContext(site=None, chat_id='1', allowed=frozenset(), user='user:7', unlimited=True)
+    assert agent.run_agent(object(), persona, 'задача', parent=parent, store=None) == 'отчёт агента'
+    assert seen['ctx'].unlimited is True and seen['ctx'].user == 'user:7' and seen['ctx'].is_agent
+
+
+def test_progress_without_limit_shows_only_spent(monkeypatch):
+    monkeypatch.setattr(settings, 'SHOW_COST', True)
+    spend = agent.Spend(limit=0.0)
+    tracker = progress.Tracker('answer', spend, limit=0.0, durations=[], tool_typical={}, titles={}, clock=Clock())
+    spend.usd, spend.steps = 7.25, 3
+    assert tracker.render().split('\n')[-1] == 'Сделано: 3 шага, 0 запросов данных · $7.25', 'не «из $0.00»'
+
+
 def test_question_limit_follows_the_persons_rest(env):
     mp = env.monkeypatch
     mp.setattr(settings, 'DAILY_BUDGET_USD', 0)

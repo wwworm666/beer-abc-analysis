@@ -539,6 +539,8 @@ def test_report_checked_summed_and_shown(site_env):
     saved = settings.get(bot_store.STATUS_KEY)
     settings.set(bot_store.STATUS_KEY, dict(saved, at_ts=time.time() - site_api.STALE_AFTER_S - 1))
     assert site_api.status_view()['status']['stale'] is True, 'отчёта нет 3 минуты — «сервер не отвечает»'
+    assert site_api.status_view()['unlimited_logins'] == list(bot_settings.UNLIMITED_LOGINS), \
+        'страница «Доступ агентов» называет главного админа без пределов'
     call(env, 'POST', '/api/bot/report', key, json={'status': {'state': 'stopped', 'detail': 'остановлен'}})
     saved = settings.get(bot_store.STATUS_KEY)
     settings.set(bot_store.STATUS_KEY, dict(saved, at_ts=time.time() - 86400))

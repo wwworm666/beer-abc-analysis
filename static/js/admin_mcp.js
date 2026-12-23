@@ -499,6 +499,8 @@
             (data.fast_mode ? ', быстрый режим — только по команде /' + (data.fast_command || 'fast') +
                 ' (цена ×2)' : '') +
             (data.user_budget_usd ? ', предел ' + money(data.user_budget_usd) + ' в сутки на человека' : '') +
+            ((data.unlimited_logins || []).length
+                ? ', без пределов (главный админ): ' + data.unlimited_logins.join(', ') : '') +
             (data.budget_usd ? ', общий ' + money(data.budget_usd) + ' в сутки' : '') +
             (agents ? '. Агенты: ' + agents + '.' : '.'));
 

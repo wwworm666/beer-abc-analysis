@@ -130,6 +130,8 @@ def research_page():
                            model_preference_key='kultura.research.model.' + str(current_user()['id']),
                            question_budget=settings.QUESTION_BUDGET_USD,
                            report_budget=settings.REPORT_BUDGET_USD, user_budget=settings.USER_DAILY_BUDGET_USD,
+                           # Главный админ без пределов (settings.UNLIMITED_LOGINS): вместо порогов — «без порога».
+                           unlimited=str(current_user().get('login') or '') in settings.UNLIMITED_LOGINS,
                            fast_mode=settings.FAST_MODE, idle_minutes=settings.DIALOG_IDLE_MINUTES,
                            fast_speedup=_times(settings.FAST_SPEEDUP_UP_TO),
                            fast_price=_times(settings.FAST_PRICE_MULTIPLIER),

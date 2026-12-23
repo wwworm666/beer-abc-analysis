@@ -257,7 +257,7 @@ const BOT = {
     status: { state: 'waiting', detail: 'нет ключа Anthropic API: вставьте его на этой странице',
         at: '2026-10-19T11:59:00+03:00', stale: false },
     usage: { days: 30, today: { cost_usd: 0.4234, requests: 7 }, period: { cost_usd: 3.1 } },
-    budget_usd: 0, user_budget_usd: 15, model: 'claude-opus-5-5', effort: 'xhigh', agent_effort: 'xhigh', fast_mode: true,
+    budget_usd: 0, user_budget_usd: 15, unlimited_logins: ['Artem'], model: 'claude-opus-5-5', effort: 'xhigh', agent_effort: 'xhigh', fast_mode: true,
     links: [{ tg_user_id: '555', login: 'owner', tg_name: EVIL, linked_at: '2026-10-19T10:05:00+03:00' }],
     agents: [{ name: 'analyst', title: 'Аналитик' }, { name: 'payroll', title: 'Зарплаты и график' }],
     engine: { issued: true, active: true, prefix: 'kmcp_abcdefg', owner: 'owner',
@@ -379,7 +379,7 @@ test('исполнение: бот — секреты подсказками, с
     assert.match(page.nodes.mcpBotKeyHint.textContent, /^Нет\. console\.anthropic\.com/);
     assert.match(page.nodes.mcpBotUsage.textContent, /сегодня \$0\.42 \(запросов к модели 7\), за 30 дней \$3\.10/);
     assert.match(page.nodes.mcpBotModel.textContent,
-        /^Сейчас: модель claude-opus-5-5, усилие xhigh, быстрый режим — только по команде \/fast \(цена ×2\), предел \$15\.00 в сутки на человека\. Агенты: Аналитик, Зарплаты и график/);
+        /^Сейчас: модель claude-opus-5-5, усилие xhigh, быстрый режим — только по команде \/fast \(цена ×2\), предел \$15\.00 в сутки на человека, без пределов \(главный админ\): Artem\. Агенты: Аналитик, Зарплаты и график/);
     assert.equal(page.nodes.mcpBotEngine.textContent, 'Ключ сервера: kmcp_abcdefg… (выпустил owner 19.10.2026 11:00, ' +
         'сервер последний раз обращался 19.10.2026 11:59).');
     const row = page.nodes.mcpBotLinksBody.children[0];

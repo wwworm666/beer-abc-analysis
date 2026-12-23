@@ -235,8 +235,9 @@ class Tracker:
             steps = int(self.spend.steps)
             done = (f'Сделано: {steps} {plural(steps, ("шаг", "шага", "шагов"))}, {self.tool_calls} '
                     f'{plural(self.tool_calls, ("запрос данных", "запроса данных", "запросов данных"))}')
-            if settings.SHOW_COST and self.limit:
-                done += f' · ${float(self.spend.usd):.2f} из ${self.limit:.2f}'
+            if settings.SHOW_COST:
+                # Без предела (главный админ, service.unlimited) — только сколько потрачено.
+                done += f' · ${float(self.spend.usd):.2f}' + (f' из ${self.limit:.2f}' if self.limit else '')
             lines.append(done)
             return '\n'.join(lines)
 

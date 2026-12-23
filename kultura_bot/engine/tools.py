@@ -196,6 +196,7 @@ class ToolContext:
     progress: Any = None                                     # engine/progress.Tracker: что идёт сейчас (прогресс в чате)
     stop: Any = None                                         # threading.Event: нажали «Остановить» (agent.check_stop)
     user: str = ''                                           # кто спросил (service.person_key): предел на человека
+    unlimited: bool = False                                  # главный админ (settings.UNLIMITED_LOGINS): без пределов
     web_question: str = ''                                   # вопрос со страницы сайта: графики и отчёт — туда
     allow_delivery: Optional[Callable[[], bool]] = None
     calls: List[Dict[str, Any]] = field(default_factory=list)    # журнал: вызовы инструментов (общий с агентами)
