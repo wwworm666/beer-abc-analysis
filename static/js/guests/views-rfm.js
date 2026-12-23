@@ -16,10 +16,28 @@
    (кнопка «Бар» над вкладками, common.js добавляет store ко всем запросам). */
 
 Guests.registerView('rfm', function (pane) {
-    var G = Guests;
+    var G = Guests, S = GSort;
     // Порог, после которого точек на диаграмме столько, что она перестаёт
     // читаться, а браузер — тормозить. Прореживаем РОВНОМЕРНО и говорим об этом.
     var SCATTER_MAX = 2500;
+    // Порядок сегментов для сортировки по колонке «Сегмент» — от лучших к худшим, как
+    // core/guest_analytics.RFM_SEGMENTS (сервер отдаёт карточки по числу гостей, это не порядок).
+    var SEG_ORDER = ['CHAMPIONS', 'LOYAL', 'POTENTIAL', 'NEW', 'AT_RISK', 'CHURNED', 'RARE_LOST'];
+    // Колонки сортировки таблицы гостей (sort.js, режим data): на экране первые 50, поэтому
+    // сортируется весь список (после фильтра), а потом обрезается. Телефон и карта — не величины.
+    var COLS = {
+        name: { type: 'text', value: function (g) { return g.name; } },
+        last_visit: { type: 'date', value: function (g) { return g.last_visit; } },
+        recency: { type: 'num', value: function (g) { return g.recency_days; } },
+        frequency: { type: 'num', value: function (g) { return g.frequency; } },
+        orders: { type: 'num', value: function (g) { return g.orders; } },
+        avg_check: { type: 'num', value: function (g) { return g.avg_check; } },
+        monetary: { type: 'num', value: function (g) { return g.monetary; } },
+        segment: { type: 'ord', value: function (g) {
+            var i = SEG_ORDER.indexOf(g.segment);
+            return i < 0 ? null : i;
+        } }
+    };
 
     function render() {
         return G.api('/api/guests/rfm').then(function (resp) {
@@ -92,12 +110,17 @@ Guests.registerView('rfm', function (pane) {
                 '</h3><div class="guest-search"><input type="text" id="rfmFilter" ' +
                 'placeholder="Фильтр по имени, телефону, карте, сегменту">' +
                 '<a class="sync-btn" href="' + csvUrl + '">Скачать CSV</a></div>' +
-                '<div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-                '<th>Гость</th><th>Телефон</th><th>Карта</th>' +
-                '<th>Последний визит</th><th class="num">Дней с визита</th>' +
-                '<th class="num">Визитов (12 мес)</th><th class="num">Чеков</th>' +
-                '<th class="num">Ср. чек</th><th class="num">Выручка (12 мес)</th>' +
-                '<th>Сегмент</th></tr></thead><tbody id="rfmTbody"></tbody></table></div>' +
+                '<div class="gtable-wrap"><table class="gtable" id="rfmTable" data-sort-id="rfmGuests" ' +
+                'data-sort-mode="data" data-sort-default="monetary:desc"><thead><tr>' +
+                S.th('Гость', 'text', { col: 'name' }) + '<th>Телефон</th><th>Карта</th>' +
+                S.th('Последний визит', 'date', { col: 'last_visit' }) +
+                S.th('Дней с визита', 'num', { col: 'recency' }) +
+                S.th('Визитов (12 мес)', 'num', { col: 'frequency' }) +
+                S.th('Чеков', 'num', { col: 'orders' }) + S.th('Ср. чек', 'num', { col: 'avg_check' }) +
+                S.th('Выручка (12 мес)', 'num', { col: 'monetary' }) +
+                S.th('Сегмент', 'ord', { col: 'segment', hints: { desc: 'от худших к лучшим',
+                                                                  asc: 'от лучших к худшим' } }) +
+                '</tr></thead><tbody id="rfmTbody"></tbody></table></div>' +
                 '<div class="note-line" id="rfmMore"></div>' +
                 '<div class="note-line">Пороги R: до ' + d.r_thresholds.join(' / ') +
                 ' дней. Пороги F (визитов за окно 12 мес): ' + d.f_thresholds.join(' / ') +
@@ -217,7 +240,7 @@ Guests.registerView('rfm', function (pane) {
             });
         }
         function renderRows() {
-            var rows = rowsFiltered();
+            var rows = S.sortList(rowsFiltered(), S.get('rfmGuests'), COLS);
             tbody.innerHTML = rows.slice(0, PAGE).map(function (g) {
                 return '<tr><td>' + (G.esc(g.name) || '<span class="dim">без имени</span>') + '</td>' +
                     '<td class="dim">' + G.esc(g.phone) + '</td>' +
@@ -236,6 +259,7 @@ Guests.registerView('rfm', function (pane) {
                 : 'Гостей: ' + rows.length + '.';
         }
         input.addEventListener('input', renderRows);
+        S.bind(document.getElementById('rfmTable'), renderRows);
         renderRows();
         return {
             filterBy: function (text) {

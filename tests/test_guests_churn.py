@@ -871,6 +871,53 @@ class TestFavoriteStore(ChurnBase):
                          {(None, None)}, 'с баром все визиты в нём — колонка не нужна')
 
 
+class TestChurnGuestSort(unittest.TestCase):
+    """Порядок списка гостей плитки по колонке — те же правила, что у таблиц страницы."""
+
+    ROWS = [
+        {'name': 'Яна', 'ltv': 500, 'last_visit': '2026-03-01', 'visits_prev': 6, 'visits_recent': 2},
+        {'name': None, 'ltv': 900, 'last_visit': '2026-01-10', 'visits_prev': 4, 'visits_recent': 2},
+        {'name': 'ёлка', 'ltv': None, 'last_visit': '2026-02-01', 'visits_prev': None, 'visits_recent': 1},
+        {'name': 'Ева', 'ltv': 500, 'last_visit': '2026-02-20', 'visits_prev': 3, 'visits_recent': 3},
+        {'name': 'Bob', 'ltv': 700, 'last_visit': None, 'visits_prev': 5, 'visits_recent': 1},
+    ]
+
+    def order(self, key, direction):
+        return [self.ROWS.index(g) for g in ga.sort_churn_guests(self.ROWS, key, direction)]
+
+    def test_numbers_empty_last_and_ties_keep_order(self):
+        self.assertEqual(self.order('ltv', 'desc'), [1, 4, 0, 3, 2])
+        self.assertEqual(self.order('ltv', 'asc'), [0, 3, 4, 1, 2], 'пустое внизу и по возрастанию')
+
+    def test_text_like_page(self):
+        """Без регистра, «ё» как «е», кириллица перед латиницей, без имени — внизу."""
+        self.assertEqual(self.order('name', 'asc'), [3, 2, 0, 4, 1])
+        self.assertEqual(self.order('name', 'desc'), [4, 0, 2, 3, 1])
+        names = ['Bob', '7 пятниц', 'Ёж', 'арбуз', '"Кавычки"', 'Ева', 'ель']
+        self.assertEqual(sorted(names, key=ga._ru_text_key),
+                         ['"Кавычки"', '7 пятниц', 'арбуз', 'Ева', 'Ёж', 'ель', 'Bob'],
+                         'как Intl.Collator("ru"): знаки, цифры, кириллица, латиница')
+
+    def test_dates_and_drop(self):
+        self.assertEqual(self.order('last_visit', 'desc'), [0, 3, 2, 1, 4])
+        self.assertEqual(self.order('visits_drop', 'desc'), [0, 4, 1, 3, 2])
+
+    def test_no_key_and_input_untouched(self):
+        before = list(self.ROWS)
+        self.assertEqual(self.order(None, None), [0, 1, 2, 3, 4])
+        ga.sort_churn_guests(self.ROWS, 'ltv', 'desc')
+        self.assertEqual(self.ROWS, before)
+
+    def test_parse(self):
+        self.assertEqual(ga.parse_churn_sort(None, None), (None, None))
+        self.assertEqual(ga.parse_churn_sort('name', ''), ('name', 'asc'))
+        self.assertEqual(ga.parse_churn_sort('ltv', None), ('ltv', 'desc'))
+        self.assertEqual(ga.parse_churn_sort('first_visit', 'ASC'), ('first_visit', 'asc'))
+        for raw in (('phone', None), ('ltv', 'up'), ('', 'asc')):
+            with self.assertRaises(ValueError):
+                ga.parse_churn_sort(*raw)
+
+
 class TestChurnGuestsRoute(RouteMixin, ChurnBase):
     GUESTS = SLOWING
 
@@ -906,6 +953,37 @@ class TestChurnGuestsRoute(RouteMixin, ChurnBase):
         body = response.get_data().decode('utf-8-sig').strip().splitlines()
         self.assertEqual(body[0].split(';')[:4], ['Телефон', 'Карта', 'Имя', 'Любимая точка'])
         self.assertEqual(len(body), 1 + 3, 'выгрузка — весь список, limit не действует')
+
+    def test_sort_whole_group_before_limit(self):
+        """sort — порядок ВСЕЙ группы, потом limit: иначе сортировались бы только самые ценные."""
+        base = self.get(group='slowing', dead_days='90').get_json()['data']
+        names = [g['name'] for g in base['guests']]
+        self.assertEqual((base['sort'], base['dir']), (None, None))
+        d = self.get(group='slowing', dead_days='90', sort='name', limit='2').get_json()['data']
+        self.assertEqual([g['name'] for g in d['guests']], sorted(names)[:2])
+        self.assertEqual((d['sort'], d['dir'], d['total'], d['returned']), ('name', 'asc', 3, 2))
+        d = self.get(group='slowing', dead_days='90', sort='last_visit', dir='asc').get_json()['data']
+        visits = [g['last_visit'] for g in d['guests']]
+        self.assertEqual(visits, sorted(visits))
+        # У всех троих визитов стало на 2 меньше: равные остаются в порядке «самые ценные».
+        d = self.get(group='slowing', dead_days='90', sort='visits_drop').get_json()['data']
+        self.assertEqual({g['visits_prev'] - g['visits_recent'] for g in d['guests']}, {2})
+        self.assertEqual([g['name'] for g in d['guests']], names)
+        self.assertEqual(d['dir'], 'desc', 'числа без dir — сначала большие')
+
+    def test_csv_follows_sort(self):
+        response = self.get(group='slowing', dead_days='90', sort='name', dir='desc', export='csv')
+        self.assertEqual(response.status_code, 200)
+        rows = response.get_data().decode('utf-8-sig').strip().splitlines()[1:]
+        names = [r.split(';')[2] for r in rows]
+        self.assertEqual(names, sorted(names, reverse=True))
+
+    def test_bad_sort_is_400(self):
+        for params, word in (({'sort': 'phone'}, 'sort'), ({'sort': 'name', 'dir': 'up'}, 'dir'),
+                             ({'dir': 'asc'}, 'dir')):
+            response = self.get(group='slowing', **params)
+            self.assertEqual(response.status_code, 400, params)
+            self.assertIn(word, response.get_json()['error'], params)
 
     def test_bad_params_are_400(self):
         for params, word in (({'group': 'slowing', 'limit': '0'}, 'limit'),

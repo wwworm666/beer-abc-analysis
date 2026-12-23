@@ -2,14 +2,20 @@
    Подпереключатель разделов; heat-таблицы на CSS color-mix от --accent. */
 
 Guests.registerView('cohorts', function (pane) {
-    var G = Guests;
+    var G = Guests, S = GSort;
     var mode = pane.dataset.mode || 'lifecycle';
 
+    // Ячейка тепловой карты; data-v — для сортировки (sort.js): цвет едет вместе со строкой,
+    // недозревшая когорта («—») при сортировке внизу.
     function heatCell(pct, max) {
-        if (pct === null || pct === undefined) return '<td class="heat dim">—</td>';
+        if (pct === null || pct === undefined) return '<td class="heat dim"' + S.v(null) + '>—</td>';
         var alpha = max > 0 ? Math.round(Math.min(pct / max, 1) * 55) : 0;
-        return '<td class="heat" style="background: color-mix(in srgb, var(--accent) ' +
+        return '<td class="heat"' + S.v(pct) + ' style="background: color-mix(in srgb, var(--accent) ' +
             alpha + '%, transparent)">' + G.fmtPct(pct) + '</td>';
+    }
+    // Когорты приходят от новых месяцев к старым — это исходный порядок таблиц (стрелка у «Когорты»).
+    function cohortCell(c) {
+        return '<td' + S.v(c.cohort) + '>' + G.fmtMonth(c.cohort) + '</td>';
     }
 
     function switcher() {
@@ -37,13 +43,15 @@ Guests.registerView('cohorts', function (pane) {
                 : '';
             var html = switcher() +
                 '<div class="gcard"><h3>Когорты жизненного цикла' + G.helpIcon('lifecycle_cohort') +
-                '</h3><div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-                '<th>Когорта (месяц регистрации)</th><th class="num">Гостей</th>' +
-                '<th class="num">2-й заказ</th>' +
-                '<th class="num">5-й заказ</th><th class="num">Активны на срез</th></tr></thead><tbody>';
+                '</h3><div class="gtable-wrap"><table class="gtable" data-sort-id="cohLifecycle" ' +
+                'data-sort-default="cohort:desc"><thead><tr>' +
+                S.th('Когорта (месяц регистрации)', 'date', { col: 'cohort' }) +
+                S.th('Гостей', 'num', { col: 'guests' }) + S.th('2-й заказ', 'num', { col: 'o2' }) +
+                S.th('5-й заказ', 'num', { col: 'o5' }) + S.th('Активны на срез', 'num', { col: 'active' }) +
+                '</tr></thead><tbody>';
             d.cohorts.forEach(function (c) {
-                html += '<tr><td>' + G.fmtMonth(c.cohort) + '</td>' +
-                    '<td class="num"><b>' + G.fmtNum(c.guests) + '</b></td>' +
+                html += '<tr>' + cohortCell(c) +
+                    '<td class="num"' + S.v(c.guests) + '><b>' + G.fmtNum(c.guests) + '</b></td>' +
                     heatCell(c.order2_pct, 100) +
                     heatCell(c.order5_pct, 100) + heatCell(c.active_pct, 100) + '</tr>';
             });
@@ -63,13 +71,17 @@ Guests.registerView('cohorts', function (pane) {
             var d = resp.data;
             var html = switcher() +
                 '<div class="gcard"><h3>Возвраты когорт (от первой покупки)' + G.helpIcon('retention') +
-                '</h3><div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-                '<th>Когорта (месяц 1-й покупки)</th><th class="num">Гостей</th>' +
-                d.windows.map(function (w) { return '<th class="num">через ' + w + ' дн</th>'; }).join('') +
+                '</h3><div class="gtable-wrap"><table class="gtable" data-sort-id="cohRetention" ' +
+                'data-sort-default="cohort:desc"><thead><tr>' +
+                S.th('Когорта (месяц 1-й покупки)', 'date', { col: 'cohort' }) +
+                S.th('Гостей', 'num', { col: 'guests' }) +
+                d.windows.map(function (w) {
+                    return S.th('через ' + w + ' дн', 'num', { col: 'w' + w });
+                }).join('') +
                 '</tr></thead><tbody>';
             d.cohorts.forEach(function (c) {
-                html += '<tr><td>' + G.fmtMonth(c.cohort) + '</td>' +
-                    '<td class="num"><b>' + G.fmtNum(c.guests) + '</b></td>' +
+                html += '<tr>' + cohortCell(c) +
+                    '<td class="num"' + S.v(c.guests) + '><b>' + G.fmtNum(c.guests) + '</b></td>' +
                     d.windows.map(function (w) { return heatCell(c.returned_pct[String(w)], 60); }).join('') +
                     '</tr>';
             });
@@ -108,15 +120,17 @@ Guests.registerView('cohorts', function (pane) {
                 '<div class="gcard"><h3>Когортные доходы (накопительно за жизнь когорты)' +
                 G.helpIcon('cohort_revenue') + '</h3>' + basisBtns + metricBtns +
                 '<div class="chart-box tall"><canvas id="cohRevChart"></canvas></div>' +
-                '<div class="gtable-wrap" style="margin-top:16px"><table class="gtable"><thead><tr>' +
-                '<th>Когорта</th><th class="num">Гостей</th><th class="num">Выручка</th>' +
-                '<th class="num">Заказы</th><th class="num">LTV</th></tr></thead><tbody>';
+                '<div class="gtable-wrap" style="margin-top:16px"><table class="gtable" ' +
+                'data-sort-id="cohRevenue" data-sort-default="cohort:desc"><thead><tr>' +
+                S.th('Когорта', 'date', { col: 'cohort' }) + S.th('Гостей', 'num', { col: 'guests' }) +
+                S.th('Выручка', 'num', { col: 'revenue' }) + S.th('Заказы', 'num', { col: 'orders' }) +
+                S.th('LTV', 'num', { col: 'ltv' }) + '</tr></thead><tbody>';
             d.cohorts.forEach(function (c) {
-                html += '<tr><td>' + G.fmtMonth(c.cohort) + '</td>' +
-                    '<td class="num">' + G.fmtNum(c.guests) + '</td>' +
-                    '<td class="num">' + G.fmtMoney(c.revenue) + '</td>' +
-                    '<td class="num">' + G.fmtNum(c.orders) + '</td>' +
-                    '<td class="num">' + G.fmtMoney(c.ltv) + '</td></tr>';
+                html += '<tr>' + cohortCell(c) +
+                    '<td class="num"' + S.v(c.guests) + '>' + G.fmtNum(c.guests) + '</td>' +
+                    '<td class="num"' + S.v(c.revenue) + '>' + G.fmtMoney(c.revenue) + '</td>' +
+                    '<td class="num"' + S.v(c.orders) + '>' + G.fmtNum(c.orders) + '</td>' +
+                    '<td class="num"' + S.v(c.ltv) + '>' + G.fmtMoney(c.ltv) + '</td></tr>';
             });
             html += '</tbody></table></div></div>' +
                 G.howBlock(['cohort_revenue', 'ltv'], resp.meta);
