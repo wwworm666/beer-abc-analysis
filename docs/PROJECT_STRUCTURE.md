@@ -337,7 +337,7 @@ static/
 │   ├── explorer/        # конструктор OLAP: page.js (поля, зоны, фильтры, сохранение), grid.js (сводная), cube.js (3D-куб — схема раскладки)
 │   ├── shared/          # общие блоки страниц: kpi_breakdown.js, abc_view.js (вкладки /draft, /packaging, /kitchen и связка с полосой «Бар и период»)
 │   ├── employee/        # employee.js — «Дашборд сотрудника» (/employee): вкладки, карточки, сравнение, скидки по чекам
-│   ├── guests/          # «Маркетинг»; views-guest.js подставляет ?q= в поиск гостя
+│   ├── guests/          # «Маркетинг»; views-guest.js подставляет ?q= в поиск гостя; sort.js — сортировка таблиц
 │   ├── guest_hub/       # раздел «Гости»: common.js (window.GH, полоса), content_plan.js, reviews.js
 │   ├── admin_mcp.js     # страница «Доступ агентов» (/admin/mcp)
 │   ├── me/

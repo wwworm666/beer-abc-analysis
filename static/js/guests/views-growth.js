@@ -153,12 +153,14 @@ Guests.registerView('growth', function (pane) {
     }
 
     // Таблица под графиком: те же слои, новые шаги сверху, «Итого» по слоям и по шагу.
+    // Сортировка по клику на заголовок (sort.js); «Итого» всегда внизу.
     function table(d, on) {
         var type = d.step;
-        var html = '<div class="gtable-wrap"><table class="gtable regs-table"><thead><tr>' +
-            '<th>Период</th>' + on.map(function (l) {
-                return '<th class="num" title="' + G.esc(l.title) + '">' + G.esc(l.short) + '</th>';
-            }).join('') + '<th class="num">Итого</th></tr></thead><tbody>';
+        var html = '<div class="gtable-wrap"><table class="gtable regs-table" data-sort-id="growthRegs" ' +
+            'data-sort-default="period:desc"><thead><tr>' +
+            GSort.th('Период', 'date', { col: 'period' }) + on.map(function (l) {
+                return GSort.th(l.short, 'num', { col: 'l_' + l.key, title: l.title });
+            }).join('') + GSort.th('Итого', 'num', { col: 'total' }) + '</tr></thead><tbody>';
         var sums = on.map(function () { return 0; });
         var total = 0;
         d.series.slice().reverse().forEach(function (r) {
@@ -171,11 +173,14 @@ Guests.registerView('growth', function (pane) {
             });
             var rowSum = cells.reduce(function (a, b) { return a + b; }, 0);
             total += rowSum;
-            html += '<tr' + (partial || r.clipped ? ' class="row-partial"' : '') + '><td>' +
+            html += '<tr' + (partial || r.clipped ? ' class="row-partial"' : '') + '><td' +
+                GSort.v(r.p_start) + '>' +
                 rowLabel(r, type) + (partial ? ' · по ' + G.fmtDate(r.asof).slice(0, 5) : '') +
                 (r.clipped && !partial ? ' · ' + (STEP_PART[type] || '') : '') + '</td>' +
-                cells.map(function (v) { return '<td class="num">' + G.fmtNum(v) + '</td>'; }).join('') +
-                '<td class="num"><b>' + G.fmtNum(rowSum) + '</b></td></tr>';
+                cells.map(function (v) {
+                    return '<td class="num"' + GSort.v(v) + '>' + G.fmtNum(v) + '</td>';
+                }).join('') +
+                '<td class="num"' + GSort.v(rowSum) + '><b>' + G.fmtNum(rowSum) + '</b></td></tr>';
         });
         html += '<tr class="row-total"><td>Итого</td>' +
             sums.map(function (v) { return '<td class="num">' + G.fmtNum(v) + '</td>'; }).join('') +

@@ -248,6 +248,14 @@ class TestLtvProductsVenues(VenueBase):
         first = ga.products(self.store, period, meta, 'first')['items']
         self.assertEqual([i['dish_name'] for i in first], ['Сыр', 'Пиво А', 'Пиво Б'])
 
+    def test_products_without_limit(self):
+        period, meta = self.ctx(rng=('2026-01-01', '2026-03-31'))
+        full = ga.products(self.store, period, meta, 'top', limit=None)
+        self.assertIsNone(full['limit'])
+        # Сыр и Пиво В — по 800 ₽: равные по выручке идут по названию.
+        self.assertEqual([i['dish_name'] for i in full['items']], ['Пиво Б', 'Пиво А', 'Пиво В', 'Сыр'])
+        self.assertEqual(len(ga.products(self.store, period, meta, 'top', limit=2)['items']), 2)
+
     def test_pairs_only_in_checks_of_the_bar(self):
         period, meta = self.ctx()
         lig = ga.product_pairs(self.store, period, meta, venue='ligovskiy')
@@ -331,6 +339,22 @@ class TestRoutes(VenueBase):
         summary_net = self.get('/api/guests/summary')['data']
         summary_bol = self.get('/api/guests/summary', store='bolshoy')['data']
         self.assertEqual((summary_net['orders_period'], summary_bol['orders_period']), (4, 1))
+
+    def test_products_limit(self):
+        """По умолчанию 30 позиций; limit=all — весь список (страница сортирует его целиком)."""
+        d = self.get('/api/guests/products')['data']
+        self.assertEqual((d['limit'], [i['dish_name'] for i in d['items']]),
+                         (30, ['Пиво Б', 'Пиво В', 'Сыр']))
+        one = self.get('/api/guests/products', limit='1')['data']
+        self.assertEqual((one['limit'], [i['dish_name'] for i in one['items']]), (1, ['Пиво Б']))
+        every = self.get('/api/guests/products', limit='all', mode='first')['data']
+        self.assertIsNone(every['limit'])
+        self.assertEqual(len(every['items']), 2, 'кэш не путает limit=1 и all')
+        for bad in ('0', 'abc', '1.5', '-3'):
+            response = self.client.get('/api/guests/products', query_string={
+                'period_type': 'month', 'anchor': '2026-03-15', 'limit': bad})
+            self.assertEqual(response.status_code, 400, bad)
+            self.assertIn('limit', response.get_json()['error'], bad)
 
     def test_unknown_store_is_network(self):
         self.assertEqual(self.get('/api/guests/summary', store='Лиговский')['data'],

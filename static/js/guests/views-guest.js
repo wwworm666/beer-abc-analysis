@@ -1,7 +1,7 @@
 /* Вкладка «Гость» (ТЗ §12): поиск и карточка гостя — все три временных среза. */
 
 Guests.registerView('guest', function (pane) {
-    var G = Guests;
+    var G = Guests, S = GSort;
     var segTitles = {
         CHAMPIONS: 'Чемпион', LOYAL: 'Лояльный', NEW: 'Новичок',
         AT_RISK: 'Частый, пропадает', CHURNED: 'Частый, пропал', POTENTIAL: 'Потенциальный',
@@ -116,24 +116,29 @@ Guests.registerView('guest', function (pane) {
             html += '</tbody></table></div></div>';
 
             html += '<div class="gcard-grid-2">';
+            // Сортировка по клику на заголовок (sort.js) — внутри показанных строк: пять любимых
+            // товаров и последние 15 чеков. «Показатели по срезам» — три постоянные строки, без неё.
             html += '<div class="gcard"><h3>Любимые товары (топ-5 по количеству)</h3>' +
-                '<div class="gtable-wrap"><table class="gtable"><thead><tr><th>Товар</th>' +
-                '<th class="num">Кол-во</th><th class="num">Выручка</th></tr></thead><tbody>' +
+                '<div class="gtable-wrap"><table class="gtable" data-sort-id="guestDishes" ' +
+                'data-sort-default="amount:desc"><thead><tr>' + S.th('Товар', 'text', { col: 'dish' }) +
+                S.th('Кол-во', 'num', { col: 'amount' }) + S.th('Выручка', 'num', { col: 'revenue' }) +
+                '</tr></thead><tbody>' +
                 d.top_dishes.map(function (t) {
                     return '<tr><td>' + G.esc(t.dish_name) + '</td>' +
-                        '<td class="num">' + G.fmtNum(t.amount) + '</td>' +
-                        '<td class="num">' + G.fmtMoney(t.revenue) + '</td></tr>';
+                        '<td class="num"' + S.v(t.amount) + '>' + G.fmtNum(t.amount) + '</td>' +
+                        '<td class="num"' + S.v(t.revenue) + '>' + G.fmtMoney(t.revenue) + '</td></tr>';
                 }).join('') + '</tbody></table></div></div>';
 
             html += '<div class="gcard"><h3>Последние чеки</h3>' +
-                '<div class="gtable-wrap"><table class="gtable"><thead><tr><th>Дата</th>' +
-                '<th>Точка</th><th class="num">Сумма</th><th class="num">Скидка</th>' +
-                '</tr></thead><tbody>' +
+                '<div class="gtable-wrap"><table class="gtable" data-sort-id="guestReceipts" ' +
+                'data-sort-default="date:desc"><thead><tr>' + S.th('Дата', 'date', { col: 'date' }) +
+                S.th('Точка', 'text', { col: 'store' }) + S.th('Сумма', 'num', { col: 'revenue' }) +
+                S.th('Скидка', 'num', { col: 'discount' }) + '</tr></thead><tbody>' +
                 d.recent_receipts.slice(0, 15).map(function (r) {
-                    return '<tr><td>' + G.fmtDate(r.open_date) + '</td>' +
+                    return '<tr><td' + S.v(r.open_date) + '>' + G.fmtDate(r.open_date) + '</td>' +
                         '<td>' + G.esc(r.store_name) + '</td>' +
-                        '<td class="num">' + G.fmtMoney(r.revenue) + '</td>' +
-                        '<td class="num dim">' + G.fmtMoney(r.discount) + '</td></tr>';
+                        '<td class="num"' + S.v(r.revenue) + '>' + G.fmtMoney(r.revenue) + '</td>' +
+                        '<td class="num dim"' + S.v(r.discount) + '>' + G.fmtMoney(r.discount) + '</td></tr>';
                 }).join('') + '</tbody></table></div></div></div>';
 
             box.innerHTML = html;

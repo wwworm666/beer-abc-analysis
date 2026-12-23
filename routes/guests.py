@@ -216,7 +216,7 @@ def api_churn():
 
 @guests_bp.route('/api/guests/churn-guests')
 def api_churn_guests():
-    """Гости плитки «Оттока» поимённо (§17). ?group=&dead_days=&bucket=&limit=&export=csv
+    """Гости плитки «Оттока» поимённо (§17). ?group=&dead_days=&bucket=&sort=&dir=&limit=&export=csv
 
     group — left («Ушли»), reactivated, new, newbie_no_return, slowing (ga.CHURN_GUEST_GROUPS);
     обязателен. bucket — одна группа «Кто уходит» (1, 2-3, 4-8, 9+), только для left. Правило —
@@ -224,7 +224,9 @@ def api_churn_guests():
     bucket или limit — 400. ?limit=N — первые N (самые ценные), без него — все; total —
     сколько всего до обрезки. ?export=csv — весь список файлом, limit не действует: выгрузка
     нужна для обзвона целиком. Не кэшируется: в ответе телефоны, а общий кэш на 64 ключа
-    нужен дорогим отчётам дашборда.
+    нужен дорогим отчётам дашборда. ?sort=<колонка>&dir=asc|desc — порядок всей группы до
+    обрезки (ga.parse_churn_sort, ga.sort_churn_guests): страница сортирует список по клику на
+    заголовок; CSV — в том же порядке. Без sort — «самые ценные» сверху.
     """
     try:
         try:
@@ -233,11 +235,16 @@ def api_churn_guests():
             bucket = ga.parse_leaver_bucket(request.args.get('bucket'))
             if bucket is not None and group != 'left':
                 raise ValueError('bucket — только для group=left («Кто уходит»)')
+            sort_key, sort_dir = ga.parse_churn_sort(request.args.get('sort'),
+                                                     request.args.get('dir'))
         except ValueError as e:
             return jsonify({'error': str(e)}), 400
         store, period, meta, venue = _ctx()
         dead_days = ga.parse_dead_days(request.args.get('dead_days'))
         data = _churn_calc(ga.churn_guests, store, period, meta, group, dead_days, venue, bucket)
+        data['guests'] = ga.sort_churn_guests(data['guests'], sort_key, sort_dir)
+        data['sort'] = sort_key
+        data['dir'] = sort_dir
         if request.args.get('export') == 'csv':
             buf = io.StringIO()
             w = csv.writer(buf, delimiter=';')
@@ -430,16 +437,42 @@ def api_ltv():
         return _error(e)
 
 
+def _products_limit():
+    """?limit= отчёта «Товары»: нет — ga.PRODUCTS_LIMIT_DEFAULT, 'all' — None (все позиции),
+    иначе целое от 1. Raises ValueError — текст для ответа 400."""
+    raw = (request.args.get('limit') or '').strip()
+    if not raw:
+        return ga.PRODUCTS_LIMIT_DEFAULT
+    if raw == 'all':
+        return None
+    try:
+        limit = int(raw)
+    except ValueError:
+        limit = 0
+    if limit < 1:
+        raise ValueError('limit — целое число от 1 или all')
+    return limit
+
+
 @guests_bp.route('/api/guests/products')
 def api_products():
-    """Анализ покупок (ТЗ §9). ?mode=top|first|repeat|trend"""
+    """Анализ покупок (ТЗ §9). ?mode=top|first|repeat|trend&limit=
+
+    ?limit=N — первые N позиций (по умолчанию ga.PRODUCTS_LIMIT_DEFAULT = 30); limit=all — все
+    позиции периода: страница сортирует их по клику на заголовок целиком, а показывает первые 30.
+    Неверный limit — 400. У trend не действует.
+    """
     try:
         mode = request.args.get('mode', 'top')
         if mode not in ('top', 'first', 'repeat', 'trend'):
             mode = 'top'
+        try:
+            limit = _products_limit()
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
         store, period, meta, venue = _ctx()
-        data = cached_olap(_cache_key('products', meta, mode),
-                           lambda: ga.products(store, period, meta, mode, venue=venue))
+        data = cached_olap(_cache_key('products', meta, mode, limit or 'all'),
+                           lambda: ga.products(store, period, meta, mode, limit=limit, venue=venue))
         return jsonify({'meta': meta, 'data': data})
     except Exception as e:
         return _error(e)

@@ -22,7 +22,7 @@
    RFM/Активность/Гость, либо было недостижимым мёртвым кодом. */
 
 Guests.registerView('promo', function (pane) {
-    var G = Guests;
+    var G = Guests, GS = GSort;   // S ниже — состояние вкладки, не сортировка
 
     // Загруженный ответ и параметры, на которых он получен. Модульная область:
     // переживает переключение вкладок, но не перезагрузку страницы.
@@ -279,27 +279,29 @@ Guests.registerView('promo', function (pane) {
             return '<div class="gcard"><div class="note-line">За выбранный ' +
                 'период по этой акции продаж со скидкой нет.</div></div>';
         }
+        // Сортировка по клику на заголовок (sort.js): исходно — по сумме скидок, как отдаёт сервер.
         var rows = stores.map(function (s) {
             var full = s.sum_with_discount + s.discount_sum;
-            return '<tr><td><button class="promo-drill" data-store="' +
+            var depth = full > 0 ? s.discount_sum / full * 100 : 0;
+            return '<tr><td' + GS.v(s.store) + '><button class="promo-drill" data-store="' +
                 G.esc(s.store) + '">' + G.esc(s.store) + '</button></td>' +
-                '<td class="num">' + G.fmtNum(s.orders_count) + '</td>' +
-                '<td class="num">' + G.fmtNum(s.guests_count) + '</td>' +
-                '<td class="num">' + G.fmtMoney(full) + '</td>' +
-                '<td class="num">' + G.fmtMoney(s.sum_with_discount) + '</td>' +
-                '<td class="num">' + G.fmtMoney(s.discount_sum) + '</td>' +
-                '<td class="num">' + G.fmtPct(full > 0 ? s.discount_sum / full * 100 : 0) +
-                '</td></tr>';
+                '<td class="num"' + GS.v(s.orders_count) + '>' + G.fmtNum(s.orders_count) + '</td>' +
+                '<td class="num"' + GS.v(s.guests_count) + '>' + G.fmtNum(s.guests_count) + '</td>' +
+                '<td class="num"' + GS.v(full) + '>' + G.fmtMoney(full) + '</td>' +
+                '<td class="num"' + GS.v(s.sum_with_discount) + '>' + G.fmtMoney(s.sum_with_discount) + '</td>' +
+                '<td class="num"' + GS.v(s.discount_sum) + '>' + G.fmtMoney(s.discount_sum) + '</td>' +
+                '<td class="num"' + GS.v(depth) + '>' + G.fmtPct(depth) + '</td></tr>';
         }).join('');
         return '<div class="gcard"><h3>По точкам</h3>' +
             (stores.length > 1
                 ? '<div class="chart-box"><canvas id="promoStoreChart"></canvas></div>' : '') +
-            '<div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-            '<th>Точка</th><th class="num">Чеков</th>' +
-            '<th class="num">Гостей' + G.helpIcon('promo_store_guests') + '</th>' +
-            '<th class="num">Без скидки</th>' +
-            '<th class="num">Со скидкой</th><th class="num">Отдали</th>' +
-            '<th class="num">Глубина</th></tr></thead><tbody>' + rows +
+            '<div class="gtable-wrap"><table class="gtable" data-sort-id="promoStores" ' +
+            'data-sort-default="given:desc"><thead><tr>' +
+            GS.th('Точка', 'text', { col: 'store' }) + GS.th('Чеков', 'num', { col: 'orders' }) +
+            GS.th('Гостей', 'num', { col: 'guests', help: G.helpIcon('promo_store_guests') }) +
+            GS.th('Без скидки', 'num', { col: 'full' }) + GS.th('Со скидкой', 'num', { col: 'paid' }) +
+            GS.th('Отдали', 'num', { col: 'given' }) + GS.th('Глубина', 'num', { col: 'depth' }) +
+            '</tr></thead><tbody>' + rows +
             '</tbody></table></div>' +
             '<div class="note-line">Клик по точке — пересчитать всё по ней. ' +
             'Итого чеков: ' + G.fmtNum(t.orders) + '. Чеки считаются по ключу ' +
@@ -327,11 +329,15 @@ Guests.registerView('promo', function (pane) {
             '</h3>' + profile +
             '<div class="guest-search"><input type="text" id="promoFilter" ' +
             'placeholder="Фильтр по имени или номеру карты"></div>' +
-            '<div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-            '<th class="num">№</th><th>Гость</th><th>Карта</th>' +
-            '<th class="num">Визитов</th><th class="num">Чеков</th>' +
-            '<th class="num">Выручка</th><th class="num">Скидка</th>' +
-            '<th class="num">Ср. чек</th><th></th></tr></thead>' +
+            // Сортировка по заголовку (sort.js, режим data): на экране первые 100, поэтому
+            // сортируется весь список, потом обрезается. «№» — место в текущем порядке.
+            '<div class="gtable-wrap"><table class="gtable" id="promoGuestTable" ' +
+            'data-sort-id="promoGuests" data-sort-mode="data" data-sort-default="revenue:desc">' +
+            '<thead><tr><th class="num">№</th>' + GS.th('Гость', 'text', { col: 'name' }) +
+            '<th>Карта</th>' + GS.th('Визитов', 'num', { col: 'visits' }) +
+            GS.th('Чеков', 'num', { col: 'orders' }) + GS.th('Выручка', 'num', { col: 'revenue' }) +
+            GS.th('Скидка', 'num', { col: 'discount' }) + GS.th('Ср. чек', 'num', { col: 'avg_check' }) +
+            '<th></th></tr></thead>' +
             '<tbody id="promoGuestRows"></tbody></table></div>' +
             '<div class="note-line" id="promoGuestNote"></div>' + noCardNote +
             '</div>';
@@ -342,6 +348,14 @@ Guests.registerView('promo', function (pane) {
     // поэтому по умолчанию показываем 100 самых дорогих, но полный список
     // доступен в один клик, а не «обрезан навсегда».
     var PAGE = 100;
+    var GUEST_COLS = {
+        name: { type: 'text', value: function (g) { return g.customer_name; } },
+        visits: { type: 'num', value: function (g) { return g.visits; } },
+        orders: { type: 'num', value: function (g) { return g.orders; } },
+        revenue: { type: 'num', value: function (g) { return g.sum_with_discount; } },
+        discount: { type: 'num', value: function (g) { return g.discount_sum; } },
+        avg_check: { type: 'num', value: function (g) { return g.avg_check; } }
+    };
 
     function bindGuestTable(guests) {
         var tbody = document.getElementById('promoGuestRows');
@@ -364,7 +378,8 @@ Guests.registerView('promo', function (pane) {
         }
 
         function draw() {
-            var rows = filtered();
+            var st = GS.get('promoGuests');
+            var rows = GS.sortList(filtered(), st, GUEST_COLS);
             var shown = showAll ? rows : rows.slice(0, PAGE);
             tbody.innerHTML = shown.map(function (g, i) {
                 return '<tr><td class="num dim">' + (i + 1) + '</td>' +
@@ -384,7 +399,7 @@ Guests.registerView('promo', function (pane) {
             note.innerHTML = 'Гостей: <b>' + G.fmtNum(rows.length) +
                 '</b> (уникальные карты, не сумма по точкам)' +
                 (!showAll && rows.length > PAGE
-                    ? ' · показаны первые ' + PAGE + ' по выручке · ' +
+                    ? ' · показаны первые ' + PAGE + (st ? ' в выбранном порядке' : ' по выручке') + ' · ' +
                       '<button class="promo-details" id="promoShowAll">показать всех</button>'
                     : '') + '.';
             var all = document.getElementById('promoShowAll');
@@ -397,6 +412,7 @@ Guests.registerView('promo', function (pane) {
         }
 
         if (input) input.addEventListener('input', draw);
+        GS.bind(document.getElementById('promoGuestTable'), draw);
         draw();
     }
 
@@ -460,18 +476,21 @@ Guests.registerView('promo', function (pane) {
             a.sum += d.sum_with_discount || 0;
             a.disc += d.discount_sum || 0;
         });
+        // Исходно — по скидке, равные — по названию; дальше — клик по заголовку (sort.js), выбор
+        // общий для позиций всех гостей.
         var rows = Object.keys(agg).map(function (k) { return agg[k]; })
-            .sort(function (a, b) { return b.disc - a.disc; })
+            .sort(function (a, b) { return (b.disc - a.disc) || (a.name < b.name ? -1 : (a.name > b.name ? 1 : 0)); })
             .map(function (a) {
                 return '<tr><td>' + G.esc(a.name) + '</td>' +
-                    '<td class="num">' + G.fmtNum(a.count) + '</td>' +
-                    '<td class="num">' + G.fmtMoney(a.sum) + '</td>' +
-                    '<td class="num">' + G.fmtMoney(a.disc) + '</td></tr>';
+                    '<td class="num"' + GS.v(a.count) + '>' + G.fmtNum(a.count) + '</td>' +
+                    '<td class="num"' + GS.v(a.sum) + '>' + G.fmtMoney(a.sum) + '</td>' +
+                    '<td class="num"' + GS.v(a.disc) + '>' + G.fmtMoney(a.disc) + '</td></tr>';
             }).join('');
         return '<div class="promo-dishes"><div class="gtable-wrap">' +
-            '<table class="gtable"><thead><tr><th>Позиция</th>' +
-            '<th class="num">Раз</th><th class="num">Выручка</th>' +
-            '<th class="num">Скидка</th></tr></thead><tbody>' + rows +
+            '<table class="gtable" data-sort-id="promoDishes" data-sort-default="disc:desc"><thead><tr>' +
+            GS.th('Позиция', 'text', { col: 'name' }) + GS.th('Раз', 'num', { col: 'count' }) +
+            GS.th('Выручка', 'num', { col: 'sum' }) + GS.th('Скидка', 'num', { col: 'disc' }) +
+            '</tr></thead><tbody>' + rows +
             '</tbody></table></div></div>';
     }
 

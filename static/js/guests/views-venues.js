@@ -5,7 +5,7 @@
    venues_analytics) — об этом видимая подпись сверху. */
 
 Guests.registerView('venues', function (pane) {
-    var G = Guests;
+    var G = Guests, S = GSort;
     return G.api('/api/guests/venues').then(function (resp) {
         var d = resp.data;
         var meta = resp.meta;
@@ -22,11 +22,15 @@ Guests.registerView('venues', function (pane) {
             '</h3><div class="chart-box"><canvas id="favStoreChart"></canvas></div></div>';
         html += '</div>';
 
+        // Сортировка по клику на заголовок (sort.js): исходно — по визитам за период; точки без
+        // визитов в периоде («—») — внизу. Матрицу миграций ниже не сортируем: строки и столбцы —
+        // одни и те же бары в одном порядке, иначе не читается диагональ.
         html += '<div class="gcard"><h3>Распределение визитов по точкам</h3>' +
-            '<div class="gtable-wrap"><table class="gtable"><thead><tr><th>Точка</th>' +
-            '<th class="num">Визиты за период</th><th class="num">Доля</th>' +
-            '<th class="num">Визиты за всю историю</th><th class="num">Доля</th>' +
-            '</tr></thead><tbody>';
+            '<div class="gtable-wrap"><table class="gtable" data-sort-id="venuesDist" ' +
+            'data-sort-default="visits_p:desc"><thead><tr>' + S.th('Точка', 'text', { col: 'store' }) +
+            S.th('Визиты за период', 'num', { col: 'visits_p' }) + S.th('Доля', 'num', { col: 'share_p' }) +
+            S.th('Визиты за всю историю', 'num', { col: 'visits_l' }) +
+            S.th('Доля', 'num', { col: 'share_l' }) + '</tr></thead><tbody>';
         var lifeByStore = {};
         d.distribution_lifetime.forEach(function (r) { lifeByStore[r.store] = r; });
         var seen = {};
@@ -37,10 +41,14 @@ Guests.registerView('venues', function (pane) {
             d.distribution_period.forEach(function (x) { if (x.store === r.store) perRow = x; });
             var lifeRow = lifeByStore[r.store];
             html += '<tr><td>' + G.esc(r.store_name) + '</td>' +
-                '<td class="num">' + (perRow ? G.fmtNum(perRow.visits) : '—') + '</td>' +
-                '<td class="num">' + (perRow ? G.fmtPct(perRow.share_pct) : '—') + '</td>' +
-                '<td class="num">' + (lifeRow ? G.fmtNum(lifeRow.visits) : '—') + '</td>' +
-                '<td class="num">' + (lifeRow ? G.fmtPct(lifeRow.share_pct) : '—') + '</td></tr>';
+                '<td class="num"' + S.v(perRow && perRow.visits) + '>' +
+                (perRow ? G.fmtNum(perRow.visits) : '—') + '</td>' +
+                '<td class="num"' + S.v(perRow && perRow.share_pct) + '>' +
+                (perRow ? G.fmtPct(perRow.share_pct) : '—') + '</td>' +
+                '<td class="num"' + S.v(lifeRow && lifeRow.visits) + '>' +
+                (lifeRow ? G.fmtNum(lifeRow.visits) : '—') + '</td>' +
+                '<td class="num"' + S.v(lifeRow && lifeRow.share_pct) + '>' +
+                (lifeRow ? G.fmtPct(lifeRow.share_pct) : '—') + '</td></tr>';
         });
         html += '</tbody></table></div></div>';
 

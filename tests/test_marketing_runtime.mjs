@@ -81,7 +81,7 @@ function makeDom() {
                       'pane-never', 'pane-guest',
                       'promoName', 'promoLoad', 'promoGuestRows',
                       'promoGuestNote', 'promoFilter', 'rfmFilter', 'rfmTbody',
-                      'rfmMore', 'rfmScatterNote']) {
+                      'rfmMore', 'rfmScatterNote', 'prodRows', 'prodMore']) {
         byId[id] = makeEl(id.startsWith('pane') ? 'div' : 'input');
     }
     // DOMContentLoaded копим: тесты общего бара запускают init страницы сами.
@@ -172,6 +172,7 @@ function loadGuests(opts) {
     for (const f of ['static/js/shared/period/period_core.js',
                      'static/js/guests/formulas.js',
                      'static/js/guests/common.js',
+                     'static/js/guests/sort.js',
                      'static/js/guests/charts.js',
                      ...(opts && opts.views ? opts.views : [])]) {
         vm.runInContext(read(f), ctx, { filename: f });
@@ -650,6 +651,12 @@ function renderGrowth(regs, opts) {
     return loaded;
 }
 const regsCalls = (fetchCalls) => fetchCalls.filter((c) => String(c.url).includes('/api/guests/registrations'));
+// Заголовок колонки с сортировкой (static/js/guests/sort.js, GSort.th): подпись — в кнопке;
+// у числовой колонки стрелка — перед подписью.
+function sortLabel(label) {
+    return '<span class="gsort-label">' + label + '</span>';
+}
+const NUM_ICON = '<span class="gsort-ico" aria-hidden="true">↕</span>';
 // Итоговая строка таблицы ряда: числа по слоям и «Итого».
 function regsTotalRow(nums) {
     return '<tr class="row-total"><td>Итого</td>' +
@@ -712,11 +719,15 @@ test('«Рост базы»: регистрации по шагам — бары
             '10.08–16.08.26 ещё идёт: данные по 12.08.2026.'), 'неполные шаги не подписаны');
         // Таблица: новые шаги сверху, будущих нет, неполные подписаны.
         const tbl = html.slice(html.indexOf('regs-table'));
-        assert.ok(tbl.includes('<th class="num" title="Не купили — бар неизвестен">Не купили</th>'),
-            'в таблице нет колонки не купивших');
-        assert.ok(tbl.indexOf('<td>10.08–16.08.26 · по 12.08</td>') <
-                  tbl.indexOf('<td>03.08–09.08.26</td>'), 'новые шаги не сверху');
-        assert.ok(tbl.includes('<td>01.08–02.08.26 · неполная неделя</td>'), 'обрезанная неделя');
+        assert.ok(tbl.includes('data-sort-title="Не купили — бар неизвестен" aria-sort="none">' +
+            '<button type="button" class="gsort" title="Не купили — бар неизвестен · Сортировать: ' +
+            'сначала большие">' + NUM_ICON + sortLabel('Не купили')), 'в таблице нет колонки не купивших');
+        assert.ok(tbl.includes('<table class="gtable regs-table" data-sort-id="growthRegs" ' +
+            'data-sort-default="period:desc">'), 'таблица ряда без сортировки и исходного порядка');
+        assert.ok(tbl.indexOf('<td data-v="2026-08-10">10.08–16.08.26 · по 12.08</td>') <
+                  tbl.indexOf('<td data-v="2026-08-03">03.08–09.08.26</td>'), 'новые шаги не сверху');
+        assert.ok(tbl.includes('<td data-v="2026-08-01">01.08–02.08.26 · неполная неделя</td>'),
+            'обрезанная неделя');
         assert.ok(!tbl.includes('17.08–23.08.26'), 'будущая неделя в таблице');
         // Итог: 17 купивших по барам + 3 не купивших = 20 — столько же, сколько в карточке.
         assert.ok(tbl.includes(regsTotalRow([8, 4, 2, 2, 1, 3, 20])), 'итог таблицы не сходится');
@@ -791,7 +802,9 @@ test('«Рост базы»: несколько складов вне табли
             'склады вне таблицы не сведены в один слой');
         assert.ok(!html.includes('>Без бара</button>') && !html.includes('>Старый бар</button>'));
         const tbl = html.slice(html.indexOf('regs-table'));
-        assert.ok(tbl.includes('<th class="num" title="Другие склады: Без бара, Старый бар">Другие</th>'));
+        assert.ok(tbl.includes('data-sort-title="Другие склады: Без бара, Старый бар" aria-sort="none">' +
+            '<button type="button" class="gsort" title="Другие склады: Без бара, Старый бар · ' +
+            'Сортировать: сначала большие">' + NUM_ICON + sortLabel('Другие')));
         // «Без бара» 1 + «Старый бар» 2 x 3 шага = 7 в слое «Другие»; итог 20 + 6 = 26.
         assert.ok(tbl.includes(regsTotalRow([8, 4, 2, 2, 7, 3, 26])), 'итог со слоем «Другие склады»');
     });
@@ -1044,7 +1057,7 @@ test('«Отток»: ущерб, подсказка к порогу и клик
             html.includes('всего 4, все с телефонами — в CSV') && html.includes('Другая группа'),
             'нет списка «Ушли»');
         // С баром: колонки «Любимая точка» нет (все визиты в нём), сравнения баров — тоже.
-        assert.ok(!html.includes('<th>Любимая точка</th>') && !html.includes('<h3>Бары рядом'),
+        assert.ok(!html.includes(sortLabel('Любимая точка')) && !html.includes('<h3>Бары рядом'),
             'в режиме бара — колонка любимой точки или сравнение баров');
         assert.ok(html.includes('Сравнение баров — при выборе «Все бары».'), 'нет подсказки про «Все бары»');
         assert.ok(!html.includes('churn-more-btn'), '2 строки — без кнопки «Показать ещё»');
@@ -1110,11 +1123,13 @@ test('«Отток» во всей сети: «Бары рядом», «Отто
         const html = byId['pane-churn'].innerHTML.replace(/[\u2009\u00a0]/g, ' ');
         assert.ok(!html.includes('pane-error'), 'вкладка упала из-за бара без ответа');
         assert.ok(html.includes('Бары рядом · авг 26'), 'нет сравнения баров');
-        for (const needle of ['<td>Большой пр. В.О</td><td class="num">61,6%</td><td class="num">98</td>',
-                              '<td>Лиговский</td><td class="num">48,1%</td>',
-                              '<td>Кременчугская</td><td class="num">30%</td><td class="num">21</td>',
-                              '<td>Варшавская</td><td class="num">—</td>',
-                              '<tr class="row-total"><td>Вся сеть</td><td class="num">12%</td>']) {
+        for (const needle of ['<td>Большой пр. В.О</td><td class="num" data-v="61.6">61,6%</td>' +
+                                  '<td class="num" data-v="98">98</td>',
+                              '<td>Лиговский</td><td class="num" data-v="48.1">48,1%</td>',
+                              '<td>Кременчугская</td><td class="num" data-v="30">30%</td>' +
+                                  '<td class="num" data-v="21">21</td>',
+                              '<td>Варшавская</td><td class="num" data-v="">—</td>',
+                              '<tr class="row-total"><td>Вся сеть</td><td class="num" data-v="12">12%</td>']) {
             assert.ok(html.includes(needle), 'в таблице баров нет: ' + needle);
         }
         assert.ok(html.includes('Бары не складываются в сеть'), 'нет подписи, что бары не складываются');
@@ -1123,7 +1138,7 @@ test('«Отток» во всей сети: «Бары рядом», «Отто
         for (const key of ['bolshoy', 'ligovskiy', 'kremenchugskaya', 'varshavskaya']) {
             assert.ok(html.includes('id="churnBarChart-' + key + '"'), 'нет графика бара ' + key);
         }
-        assert.ok(html.includes('<th>Любимая точка</th>') && html.includes('<td>Лиговский</td>'),
+        assert.ok(html.includes(sortLabel('Любимая точка')) && html.includes('<td>Лиговский</td>'),
             'в списке по сети нет любимой точки гостя');
         // Порядок (владелец 2026-11-01): плитки, сразу под ними графики (отток, по барам, баланс),
         // потом бары рядом, кто уходит и список.
@@ -1303,6 +1318,201 @@ test('LTV при выбранном баре не рисует сравнени�
         const html = byId['pane-ltv'].innerHTML;
         assert.ok(!html.includes('LTV по точкам'), 'сравнение баров показано в режиме бара');
         assert.ok(html.includes('при выборе «Все бары»'), 'нет подсказки, где сравнение');
+    });
+});
+
+// ---------------------------------------------------------------- сортировка таблиц (2026-12-23)
+// static/js/guests/sort.js: первый клик — по типу колонки, второй — обратно, третий — исходный
+// порядок; пустые и закреплённые строки внизу; равные — в исходном порядке таблицы. Длинные
+// списки сортируются целиком до обрезки (RFM, гости акции, «Товары»), список гостей «Оттока» —
+// на сервере (?sort=&dir=). Правила — docs/guests.md, «Сортировка таблиц».
+
+const J = (x) => JSON.parse(JSON.stringify(x));   // значения из VM — в объекты этого мира
+
+test('сортировка: цикл кликов — по типу колонки, обратно, исходный порядок', () => {
+    const S = loadGuests({}).sandbox.GSort;
+    const next = (cur, col, type, def) => J(S.nextState(cur, col, type, def || null));
+    assert.deepEqual(next(null, 'left', 'num'), { col: 'left', dir: 'desc' }, 'числа — сначала большие');
+    assert.deepEqual(next({ col: 'left', dir: 'desc' }, 'left', 'num'), { col: 'left', dir: 'asc' });
+    assert.equal(next({ col: 'left', dir: 'asc' }, 'left', 'num'), null, 'третий клик — исходный порядок');
+    assert.deepEqual(next(null, 'name', 'text'), { col: 'name', dir: 'asc' }, 'текст — от А до Я');
+    assert.deepEqual(next(null, 'day', 'date'), { col: 'day', dir: 'desc' }, 'даты — сначала новые');
+    assert.deepEqual(next(null, 'seg', 'ord'), { col: 'seg', dir: 'asc' }, 'категории — по порядку');
+    // Колонка исходного порядка таблицы: стрелка уже стоит, второй клик и есть исходный порядок.
+    const def = { col: 'count', dir: 'desc' };
+    assert.deepEqual(next(null, 'count', 'num', def), { col: 'count', dir: 'asc' });
+    assert.equal(next({ col: 'count', dir: 'asc' }, 'count', 'num', def), null);
+    assert.deepEqual(next(null, 'store', 'text', def), { col: 'store', dir: 'asc' });
+    assert.equal(next({ col: 'store', dir: 'desc' }, 'count', 'num', def), null,
+        'клик по колонке исходного порядка — сам исходный порядок');
+});
+
+test('сортировка: пустые внизу в обе стороны, равные — по исходному порядку, закреплённые — последними', () => {
+    const S = loadGuests({}).sandbox.GSort;
+    const items = [{ idx: 0, value: '5' }, { idx: 1, value: '' }, { idx: 2, value: '7' },
+                   { idx: 3, value: '5' }, { idx: 4, pin: true, value: '100' }, { idx: 5, value: null }];
+    const idx = (list) => J(list.map((x) => x.idx));
+    assert.deepEqual(idx(S.order(items, 'num', 'desc')), [2, 0, 3, 1, 5, 4]);
+    assert.deepEqual(idx(S.order(items, 'num', 'asc')), [0, 3, 2, 1, 5, 4]);
+    const names = ['Яблоко', 'apple', 'банан', 'Арбуз', 'Ёж', 'арбуз'];
+    const text = S.order(names.map((n, i) => ({ idx: i, value: n })), 'text', 'asc');
+    assert.deepEqual(J(text.map((x) => names[x.idx])), ['Арбуз', 'арбуз', 'банан', 'Ёж', 'Яблоко', 'apple'],
+        'алфавит: без регистра, «ё» как «е», кириллица перед латиницей');
+    const days = ['2026-08-03', '2026-08-10', '2026-07-27'];
+    assert.deepEqual(idx(S.order(days.map((d, i) => ({ idx: i, value: d })), 'date', 'desc')), [1, 0, 2]);
+    const rows = [{ n: 'Б', x: 2 }, { n: 'А', x: null }, { n: 'В', x: 2 }, { n: 'Г', x: 9 }];
+    const cols = { x: { type: 'num', value: (r) => r.x } };
+    const ns = (list) => J(list.map((r) => r.n));
+    assert.deepEqual(ns(S.sortList(rows, { col: 'x', dir: 'desc' }, cols)), ['Г', 'Б', 'В', 'А']);
+    assert.deepEqual(ns(S.sortList(rows, { col: 'x', dir: 'asc' }, cols)), ['Б', 'В', 'Г', 'А']);
+    assert.deepEqual(ns(S.sortList(rows, { col: 'нет', dir: 'asc' }, cols)), ['Б', 'А', 'В', 'Г'],
+        'колонки нет в таблице — исходный порядок');
+    assert.deepEqual(ns(S.sortList(rows, null, cols)), ['Б', 'А', 'В', 'Г']);
+});
+
+test('сортировка: заголовок — кнопка со стрелкой, значение ячейки — data-v', () => {
+    const S = loadGuests({}).sandbox.GSort;
+    assert.equal(S.th('Ушли', 'num', { col: 'left' }),
+        '<th class="num" data-sort="num" data-sort-col="left" aria-sort="none"><button type="button" ' +
+        'class="gsort" title="Сортировать: сначала большие"><span class="gsort-ico" aria-hidden="true">↕</span>' +
+        '<span class="gsort-label">Ушли</span></button></th>', 'у чисел стрелка — перед подписью');
+    assert.ok(S.th('Бар', 'text').includes('<span class="gsort-label">Бар</span><span class="gsort-ico"'),
+        'у текста стрелка — после подписи');
+    assert.ok(S.th('<b>', 'text').includes('<span class="gsort-label">&lt;b&gt;</span>'), 'подпись не экранирована');
+    assert.ok(S.th('Было → стало', 'num', { hints: { desc: 'сильнее упали', asc: 'меньше упали' } })
+        .includes('data-sort-hints="сильнее упали|меньше упали"'), 'нет своих подписей направлений');
+    assert.equal(S.v(null), ' data-v=""');
+    assert.equal(S.v(0), ' data-v="0"');
+    assert.equal(S.v('a"b'), ' data-v="a&quot;b"');
+});
+
+test('сортировка: RFM — весь отфильтрованный список, потом первые 50', () => {
+    const guests = Array.from({ length: 60 }, (_, i) => ({
+        guest_id: 'g' + i, name: 'Гость ' + (99 - i), phone: '7900' + i, card_number: 'c' + i,
+        last_visit: '2026-08-01', recency_days: 12, frequency: 10, orders: 10, avg_check: 300,
+        monetary: 60000 - i * 100, r: 'R4', f: 'F3', segment: 'LOYAL' }));
+    const answer = { meta: metaOf(), data: {
+        asof: '2026-08-13', window_start: '2025-08-14', window_days: 365, total_guests: 60,
+        venue: null, venue_name: null, venues: [], r_thresholds: [7, 14, 30, 60],
+        f_thresholds: [260, 104, 52, 12],
+        segments: [{ segment: 'LOYAL', count: 60, share_pct: 100, revenue: 3000000 }], guests } };
+    const plain = loadGuests({ views: ['static/js/guests/views-rfm.js'], respond: () => answer });
+    plain.sandbox.Guests.activateTab('rfm');
+    const sorted = loadGuests({ views: ['static/js/guests/views-rfm.js'], respond: () => answer });
+    sorted.sandbox.GSort.set('rfmGuests', { col: 'name', dir: 'asc' });
+    sorted.sandbox.Guests.activateTab('rfm');
+    return later(() => {
+        const firstName = (html) => (/<tr><td>([^<]*)<\/td>/.exec(html) || [])[1];
+        assert.equal(firstName(plain.byId.rfmTbody.innerHTML), 'Гость 99', 'исходно — по выручке');
+        assert.equal(firstName(sorted.byId.rfmTbody.innerHTML), 'Гость 40',
+            'отсортированы только первые 50, а не весь список');
+        assert.equal((sorted.byId.rfmTbody.innerHTML.match(/<tr>/g) || []).length, 50);
+        assert.ok(plain.byId['pane-rfm'].innerHTML.includes('data-sort-id="rfmGuests" data-sort-mode="data" ' +
+            'data-sort-default="monetary:desc"'), 'таблица гостей без сортировки');
+    });
+});
+
+test('сортировка: гости акции — весь список до первых 100, «№» — место в порядке', () => {
+    const guest = (card, name, visits, sum) => ({
+        card_number: card, customer_name: name, visits, orders: visits, visit_dates: [],
+        last_visit: '2026-07-01', first_visit: '2026-07-01', recency_days: 0, frequency_per_week: 1,
+        avg_check: Math.round(sum / visits), sum_with_discount: sum, discount_sum: 10,
+        stores: ['Лиговский'], dishes: [] });
+    const guests = [guest('1', 'Анна', 1, 900), guest('2', 'Борис', 5, 500), guest('3', 'Вера', 3, 700)];
+    const answer = Object.assign({}, PROMO_ANSWER, { discounts: { 'Часы': guests, '__all__': guests } });
+    const { sandbox, byId } = loadGuests({
+        views: ['static/js/guests/views-promo.js'], strip: makeStrip({ bar: 'ligovskiy' }), init: true,
+        respond: () => answer,
+    });
+    sandbox.GSort.set('promoGuests', { col: 'visits', dir: 'desc' });
+    sandbox.Guests.activateTab('promo');
+    return promoAfter(() => {
+        const rows = byId.promoGuestRows.innerHTML;
+        assert.deepEqual([...rows.matchAll(/<td>(Анна|Борис|Вера)<\/td>/g)].map((m) => m[1]),
+            ['Борис', 'Вера', 'Анна'], 'не по визитам');
+        assert.ok(rows.startsWith('<tr><td class="num dim">1</td><td>Борис</td>'), '«№» не по месту');
+        assert.ok(byId.promoGuestNote.innerHTML.includes('Гостей: <b>3</b>'));
+        assert.ok(byId['pane-promo'].innerHTML.includes('data-sort-id="promoGuests" data-sort-mode="data" ' +
+            'data-sort-default="revenue:desc"'), 'таблица гостей акции без сортировки');
+    }, 'Акции, сортировка');
+});
+
+test('сортировка: «Товары» — весь список с сервера (limit=all), на экране 30, «#» по месту', () => {
+    const items = Array.from({ length: 35 }, (_, i) => ({
+        dish_name: 'Позиция ' + String(i + 1).padStart(2, '0'), amount: i + 1,
+        revenue: 10000 - i * 100, guests: 5 }));
+    const load = () => loadGuests({ views: ['static/js/guests/views-products.js'],
+        respond: () => ({ meta: metaOf(), data: { mode: 'top', limit: null, items } }) });
+    const plain = load();
+    plain.sandbox.Guests.activateTab('products');
+    const sorted = load();
+    sorted.sandbox.GSort.set('prod-top', { col: 'amount', dir: 'desc' });
+    sorted.sandbox.Guests.activateTab('products');
+    return later(() => {
+        const call = plain.fetchCalls.find((c) => String(c.url).startsWith('/api/guests/products?'));
+        assert.deepEqual([query(call.url).get('mode'), query(call.url).get('limit')], ['top', 'all'],
+            'страница не просит весь список');
+        assert.ok(plain.byId.prodRows.innerHTML.startsWith('<tr><td class="dim">1</td><td>Позиция 01</td>'),
+            'исходно — как отдал сервер');
+        const rows = sorted.byId.prodRows.innerHTML;
+        assert.equal((rows.match(/<tr>/g) || []).length, 30, 'на экране не 30 строк');
+        assert.ok(rows.startsWith('<tr><td class="dim">1</td><td>Позиция 35</td>'),
+            'по количеству — не весь список или «#» не по месту');
+        const more = sorted.byId.prodMore.innerHTML;
+        assert.ok(more.includes('Показаны первые 30 из 35 позиций') && more.includes('показать все 35'),
+            'нет кнопки «показать все»');
+        const html = plain.byId['pane-products'].innerHTML;
+        assert.ok(html.includes('data-sort-id="prod-top" data-sort-mode="data" data-sort-default="revenue:desc"'));
+        assert.ok(!html.includes('Сортировка по выручке.'), 'старая подпись о порядке — его видно по стрелке');
+    });
+});
+
+test('сортировка: список гостей «Оттока» — порядок всей группы задаёт сервер, подпись и CSV в нём же', () => {
+    const respond = (url) => {
+        const q = query(url);
+        const meta = Object.assign(metaOf(q.get('store')), { period_type: 'month', p_end: '2026-08-31' });
+        if (String(url).startsWith('/api/guests/churn-guests?')) {
+            return { meta, data: Object.assign(guestList(q.get('group'), q.get('bucket')),
+                                               { sort: q.get('sort'), dir: q.get('dir') }) };
+        }
+        return { meta, data: churnData(churnRow()) };
+    };
+    const listCall = (calls) => calls.find((c) => String(c.url).startsWith('/api/guests/churn-guests?'));
+    // Вся сеть, «Ушли» по последнему визиту, сначала старые.
+    const net = loadGuests({ views: ['static/js/guests/views-churn.js'], strip: makeStrip(), init: true, respond });
+    net.sandbox.GSort.set('churnList-left', { col: 'last_visit', dir: 'asc' });
+    net.sandbox.Guests.activateTab('churn');
+    // Бар выбран: «Любимой точки» в списке нет — её выбор не уходит, порядок «самые ценные».
+    const bar = loadGuests({ views: ['static/js/guests/views-churn.js'], strip: makeStrip({ bar: 'ligovskiy' }),
+                             init: true, respond });
+    bar.sandbox.GSort.set('churnList-left', { col: 'favorite_store', dir: 'asc' });
+    bar.sandbox.Guests.activateTab('churn');
+    // «Стали ходить реже» по «было → стало»: ключ сервера visits_drop и свои подписи.
+    const slow = loadGuests({ views: ['static/js/guests/views-churn.js'], strip: makeStrip({ bar: 'ligovskiy' }),
+                              init: true, respond });
+    slow.byId['pane-churn'].dataset.group = 'slowing';
+    slow.sandbox.GSort.set('churnList-slowing', { col: 'visits_change', dir: 'desc' });
+    slow.sandbox.Guests.activateTab('churn');
+    return later(() => {
+        const q = query(listCall(net.fetchCalls).url);
+        assert.deepEqual([q.get('group'), q.get('sort'), q.get('dir'), q.get('limit')],
+            ['left', 'last_visit', 'asc', '50'], 'выбор не ушёл на сервер');
+        const html = net.byId['pane-churn'].innerHTML.replace(/[\u2009\u00a0]/g, ' ');
+        assert.ok(html.includes('Порядок: «Последний визит», сначала старые — по всей группе; всего 4, ' +
+            'все с телефонами — в CSV (в том же порядке).'), 'подпись не говорит порядок');
+        assert.ok(html.includes('&group=left&dead_days=30&sort=last_visit&dir=asc&export=csv'),
+            'CSV не в том же порядке');
+        assert.ok(html.includes('data-sort-id="churnList-left" data-sort-mode="data" ' +
+            'data-sort-default="damage_month:desc"'), 'список без сортировки или без исходного порядка');
+        assert.ok(!/<th[^>]*data-sort[^>]*><button[^>]*><span class="gsort-label">Телефон/.test(html),
+            'телефон сортируется');
+        const qb = query(listCall(bar.fetchCalls).url);
+        assert.deepEqual([qb.get('sort'), qb.get('dir')], [null, null], 'выбор скрытой колонки ушёл на сервер');
+        assert.ok(bar.byId['pane-churn'].innerHTML.includes('Сверху — самые ценные: по ущербу в месяц'));
+        const qs = query(listCall(slow.fetchCalls).url);
+        assert.deepEqual([qs.get('group'), qs.get('sort'), qs.get('dir')], ['slowing', 'visits_drop', 'desc']);
+        assert.ok(slow.byId['pane-churn'].innerHTML.includes('Порядок: «Визитов: было → стало», сначала ' +
+            'сильнее упали — по всей группе'), 'нет своих подписей «было → стало»');
     });
 });
 

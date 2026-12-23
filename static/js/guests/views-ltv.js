@@ -3,7 +3,7 @@
    точкам. Период — из общей полосы сайта; шаг ряда — data.step (как у «Оттока»). */
 
 Guests.registerView('ltv', function (pane) {
-    var G = Guests;
+    var G = Guests, S = GSort;
 
     function fmtRatio(n) {
         if (n === null || n === undefined) return '—';
@@ -24,25 +24,28 @@ Guests.registerView('ltv', function (pane) {
         return (type === 'week' || r.clipped) ? G.rangeLabel(r.p_start, r.p_end) : G.periodShort(r.p_start, type);
     }
 
+    // Сортировка по клику на заголовок (sort.js): исходно — новые шаги сверху.
     function seriesTable(rows, type) {
-        var html = '<div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-            '<th>На конец</th><th class="num">LTV</th><th class="num">Изменение</th>' +
-            '<th class="num">от чека</th><th class="num">от чеков на гостя</th>' +
-            '<th class="num">Средний чек</th><th class="num">Чеков на гостя</th>' +
-            '<th class="num">Гостей</th></tr></thead><tbody>';
+        var html = '<div class="gtable-wrap"><table class="gtable" data-sort-id="ltvSeries" ' +
+            'data-sort-default="period:desc"><thead><tr>' +
+            S.th('На конец', 'date', { col: 'period' }) + S.th('LTV', 'num', { col: 'ltv' }) +
+            S.th('Изменение', 'num', { col: 'delta' }) + S.th('от чека', 'num', { col: 'check' }) +
+            S.th('от чеков на гостя', 'num', { col: 'freq' }) +
+            S.th('Средний чек', 'num', { col: 'avg' }) + S.th('Чеков на гостя', 'num', { col: 'per' }) +
+            S.th('Гостей', 'num', { col: 'guests' }) + '</tr></thead><tbody>';
         rows.slice().reverse().forEach(function (r) {
             if (r.state === 'future') return;
             var partial = r.state === 'partial';
-            html += '<tr' + (partial ? ' class="row-partial"' : '') + '><td>' +
+            html += '<tr' + (partial ? ' class="row-partial"' : '') + '><td' + S.v(r.p_start) + '>' +
                 rowLabel(r, type) +
                 (partial ? ' · по ' + G.fmtDate(r.asof).slice(0, 5) : '') + '</td>' +
-                '<td class="num"><b>' + G.fmtMoney(r.ltv) + '</b></td>' +
-                '<td class="num">' + fmtSigned(r.delta) + '</td>' +
-                '<td class="num">' + fmtSigned(r.check_effect) + '</td>' +
-                '<td class="num">' + fmtSigned(r.frequency_effect) + '</td>' +
-                '<td class="num">' + G.fmtMoney(r.avg_check) + '</td>' +
-                '<td class="num">' + fmtRatio(r.checks_per_guest) + '</td>' +
-                '<td class="num">' + G.fmtNum(r.guests) + '</td></tr>';
+                '<td class="num"' + S.v(r.ltv) + '><b>' + G.fmtMoney(r.ltv) + '</b></td>' +
+                '<td class="num"' + S.v(r.delta) + '>' + fmtSigned(r.delta) + '</td>' +
+                '<td class="num"' + S.v(r.check_effect) + '>' + fmtSigned(r.check_effect) + '</td>' +
+                '<td class="num"' + S.v(r.frequency_effect) + '>' + fmtSigned(r.frequency_effect) + '</td>' +
+                '<td class="num"' + S.v(r.avg_check) + '>' + G.fmtMoney(r.avg_check) + '</td>' +
+                '<td class="num"' + S.v(r.checks_per_guest) + '>' + fmtRatio(r.checks_per_guest) + '</td>' +
+                '<td class="num"' + S.v(r.guests) + '>' + G.fmtNum(r.guests) + '</td></tr>';
         });
         return html + '</tbody></table></div>';
     }
@@ -83,13 +86,15 @@ Guests.registerView('ltv', function (pane) {
             html += '<div class="gcard"><h3>LTV по точкам' + G.helpIcon('ltv_venue') +
                 '</h3><div class="chart-box"><canvas id="ltvVenueChart"></canvas></div>' +
                 G.howBlock(['ltv_venue', 'first_store'], meta) + '</div>';
+            // Исходно — по выручке точки (её колонки нет), поэтому стрелки сразу нет ни у одной.
             html += '<div class="gcard"><h3>Таблица по точкам</h3><div class="gtable-wrap">' +
-                '<table class="gtable"><thead><tr><th>Точка</th><th class="num">Гостей</th>' +
-                '<th class="num">LTV</th></tr></thead><tbody>';
+                '<table class="gtable" data-sort-id="ltvVenues"><thead><tr>' +
+                S.th('Точка', 'text', { col: 'store' }) + S.th('Гостей', 'num', { col: 'guests' }) +
+                S.th('LTV', 'num', { col: 'ltv' }) + '</tr></thead><tbody>';
             d.by_venue.forEach(function (v) {
                 html += '<tr><td>' + G.esc(v.store_name) + '</td>' +
-                    '<td class="num">' + G.fmtNum(v.guests) + '</td>' +
-                    '<td class="num"><b>' + G.fmtMoney(v.ltv) + '</b></td></tr>';
+                    '<td class="num"' + S.v(v.guests) + '>' + G.fmtNum(v.guests) + '</td>' +
+                    '<td class="num"' + S.v(v.ltv) + '><b>' + G.fmtMoney(v.ltv) + '</b></td></tr>';
             });
             html += '</tbody></table></div></div></div>';
         }
