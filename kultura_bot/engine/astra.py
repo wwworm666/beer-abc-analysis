@@ -11,14 +11,21 @@ output items (reasoning, tool search, compaction, call IDs) для stateless Res
 Все функции исполняет только tools.execute: Responses не получает удалённый MCP.
 """
 import json
+import logging
 import threading
 from types import SimpleNamespace
 
 from kultura_bot import settings
 from kultura_bot.engine import claude
 
+log = logging.getLogger('kultura-bot')
+
 _clients = {}
 _lock = threading.Lock()
+# OpenAI отверг группы инструментов (400 со словом из GROUPS_REJECTED_WORDS) — до перезапуска службы
+# отложенные функции идут без групп, как до 2026-12-23: дороже, но бот отвечает.
+GROUPS_REJECTED_WORDS = ('namespace', 'tools[', "'tools", 'tools.')
+_groups = {'off': ''}
 
 
 def make_client(key, *, timeout=claude.REQUEST_TIMEOUT_S, max_retries=claude.MAX_RETRIES, base_url=None):
@@ -83,8 +90,91 @@ def check_key(key, model):
         return describe_error(exc, (key,))
 
 
-def tool_defs(definitions):
-    result = []
+# Группы отложенных инструментов (namespace), решение 2026-12-23 после вопроса «пять последних визитов
+# гостя» за $5.89. По документации OpenAI (guides/tools-tool-search) отложенная функция без группы видна
+# модели именем и описанием в КАЖДОМ запросе — у нас это ~250 описаний, десятки тысяч токенов, а
+# function calling: «definitions count against the model's context limit and are billed as input
+# tokens». У группы в начале видны только её имя и описание; функции подгружаются поиском (tool_search)
+# целиком группой. OpenAI советует группы до 10 функций — у нас области имени, крупные (график смен,
+# гости) больше: делить их по смыслу вручную значит следить за списком при каждом новом инструменте.
+GROUP_MIN_TOOLS = 3            # область меньше — в общую группу раздела
+# Разделы — как core/mcp/spec.DOMAINS (сверяет tests/test_kultura_astra.py); common — общие инструменты.
+DOMAIN_TITLES = {
+    'common': 'Общие',
+    'content': 'Контент и отзывы',
+    'stocks': 'Остатки, заказы, краны и меню',
+    'analytics': 'Продажи, планы и гости',
+    'staff': 'Сотрудники, график и зарплаты',
+}
+
+
+def _domain_area(name):
+    parts = str(name).split('_')
+    return parts[0], (parts[1] if len(parts) > 1 else '')
+
+
+def group_names(names):
+    """Имя инструмента -> имя его группы (namespace).
+
+    Группа — раздел и область имени: analytics_guests_search -> analytics_guests. Единственное и
+    множественное число области — одна группа (analytics_guest_card -> analytics_guests, если в
+    разделе есть область guests). Область, где меньше GROUP_MIN_TOOLS инструментов, — в общую
+    группу раздела (analytics_revenue -> analytics). Порядок и состав зависят только от имён."""
+    names = list(names)
+    areas = {}
+    for name in names:
+        domain, area = _domain_area(name)
+        areas.setdefault(domain, set()).add(area)
+
+    def area_key(name):
+        domain, area = _domain_area(name)
+        if area and area + 's' in areas[domain]:
+            area += 's'
+        return f'{domain}_{area}' if area else domain
+
+    keys = {name: area_key(name) for name in names}
+    sizes = {}
+    for key in keys.values():
+        sizes[key] = sizes.get(key, 0) + 1
+    return {name: key if sizes[key] >= GROUP_MIN_TOOLS else _domain_area(name)[0]
+            for name, key in keys.items()}
+
+
+def group_description(group, titles):
+    """Описание группы: раздел и названия её инструментов. Общее начало названий («Гости: …») —
+    один раз: «Продажи, планы и гости. Гости: сводка маркетолога; рост базы; …»."""
+    domain = _domain_area(group)[0]
+    head = DOMAIN_TITLES.get(domain, domain)
+    if group == domain:
+        head += ', разное'
+    titles = [str(t).strip() for t in titles if str(t or '').strip()]
+    prefixes = {t.split(': ', 1)[0] for t in titles if ': ' in t}
+    if len(titles) > 1 and len(prefixes) == 1 and all(': ' in t for t in titles):
+        prefix = prefixes.pop()
+        body = f'{prefix}: ' + '; '.join(t.split(': ', 1)[1] for t in titles)
+    else:
+        body = '; '.join(titles)
+    return f'{head}. {body}' if body else head
+
+
+def groups_off(reason=''):
+    """Выключить группы до перезапуска (reason — причина для журнала службы) или узнать, выключены ли."""
+    if reason and not _groups['off']:
+        _groups['off'] = reason
+        log.warning('[BOT] OpenAI отверг группы инструментов (%s): дальше — без групп', reason)
+    return bool(_groups['off'])
+
+
+def tool_defs(definitions, grouped=True):
+    """Определения движка -> tools запроса Responses: поиск, видимые сразу функции, ask_agent и
+    отложенные функции группами (namespace) в порядке каталога; grouped=False — без групп."""
+    deferred = [t['name'] for t in definitions if t.get('defer_loading') and t.get('name')
+                and t['name'] not in settings.HIDDEN_TOOLS]
+    visible = {t.get('name') for t in definitions if not t.get('defer_loading')}
+    # Группа не называется как функция, видимая сразу (common_whoami и т. п.): имя в tools — одно.
+    groups_of = {name: group + '_group' if group in visible else group
+                 for name, group in group_names(deferred).items()}
+    result, groups, titles = [], {}, {}
     for tool in definitions:
         if str(tool.get('type', '')).startswith('tool_search_'):
             result.append({'type': 'tool_search', 'execution': 'server'})
@@ -93,10 +183,29 @@ def tool_defs(definitions):
             continue
         item = {'type': 'function', 'name': tool['name'], 'description': tool.get('description', ''),
                 'parameters': tool['input_schema'], 'strict': False}
-        if tool.get('defer_loading'):
-            item['defer_loading'] = True
-        result.append(item)
+        if not tool.get('defer_loading'):
+            result.append(item)
+            continue
+        item['defer_loading'] = True
+        if not grouped:
+            result.append(item)
+            continue
+        name = groups_of[tool['name']]
+        if name not in groups:
+            groups[name] = {'type': 'namespace', 'name': name, 'description': '', 'tools': []}
+            titles[name] = []
+            result.append(groups[name])
+        groups[name]['tools'].append(item)
+        titles[name].append(tool.get('title') or tool['name'])
+    for name, group in groups.items():
+        group['description'] = group_description(name, titles[name])
     return result
+
+
+def namespaces_of(tool_list):
+    """Имя функции -> её группа в tools запроса (вызовы из истории Claude получают ту же группу)."""
+    return {fn['name']: item['name'] for item in tool_list if item.get('type') == 'namespace'
+            for fn in item.get('tools') or []}
 
 
 def _input_block(block):
@@ -121,8 +230,10 @@ def _input_block(block):
     return None
 
 
-def input_items(messages):
-    """Сохранить порядок calls/results и opaque output; чужие подписи не отправлять."""
+def input_items(messages, namespaces=None):
+    """Сохранить порядок calls/results и opaque output; чужие подписи не отправлять.
+    namespaces — имя функции -> группа (namespaces_of): вызов из истории Claude получает свою группу."""
+    namespaces = namespaces or {}
     items = []
     for message in messages:
         role = message['role']
@@ -147,8 +258,11 @@ def input_items(messages):
             kind = block.get('type')
             if kind == 'tool_use':
                 flush()
-                items.append({'type': 'function_call', 'call_id': block['id'], 'name': block['name'],
-                              'arguments': json.dumps(block['input'], ensure_ascii=False)})
+                call = {'type': 'function_call', 'call_id': block['id'], 'name': block['name'],
+                        'arguments': json.dumps(block['input'], ensure_ascii=False)}
+                if block['name'] in namespaces:
+                    call['namespace'] = namespaces[block['name']]
+                items.append(call)
             elif kind == 'tool_result':
                 flush()
                 content = block.get('content') or []
@@ -171,12 +285,16 @@ def input_items(messages):
     return items[last:]
 
 
-def request_params(params):
+def request_params(params, grouped=True):
     instructions = '\n\n'.join(b['text'] for b in params['system'])
     # Каталог/fingerprint остаются прежними, меняется только провайдерная инструкция.
     instructions = instructions.replace(
         'tool_search_tool_regex: шаблон — регулярное выражение Python, регистр не важен, ищет по\n'
         'имени, описанию и параметрам.',
+        'tool_search: инструменты собраны в группы (namespace) по разделу и области имени — '
+        'analytics_guests (гости: поиск, карточка с визитами), staff_schedule (график смен), '
+        'stocks_orders (заказы); в начале видны только группы с названиями инструментов. '
+        'Загрузи поиском нужную группу — её функции станут доступны.' if grouped else
         'tool_search: находи нужные функции по их назначению и схеме поиска, предоставленной API.')
     instructions = instructions.replace(
         'tool_search_tool_regex (регулярное выражение\n  Python, регистр не важен; имена начинаются с раздела — смотри ниже)',
@@ -187,10 +305,11 @@ def request_params(params):
         'или шире; найденные инструменты остаются доступны до конца разговора.',
         'Ищи по задаче и разделу: продажи, смены, остатки, заказы, кеги, зарплата. '
         'Не нашлось — уточни назначение инструмента; найденные функции доступны дальше в разговоре.')
+    exported = tool_defs(params['tools'], grouped=grouped)
     result = {
         'model': params['model'], 'instructions': instructions,
-        'input': input_items(params['messages']),
-        'tools': tool_defs(params['tools']),
+        'input': input_items(params['messages'], namespaces_of(exported)),
+        'tools': exported,
         'reasoning': {'effort': params['output_config']['effort']},
         'max_output_tokens': params['max_tokens'], 'store': False,
         'include': ['reasoning.encrypted_content'],
@@ -264,9 +383,11 @@ def normalize(response, definitions=()):
 def create_message(client, build):
     from openai import APIConnectionError, APIStatusError
     from kultura_bot.engine import agent
+    switched = False          # этот шаг уже повторён без групп
     while True:
         source = build()
-        params = request_params(source)
+        grouped = not groups_off()
+        params = request_params(source, grouped=grouped)
         fast = params.get('service_tier') == 'fast'
         try:
             sdk = client.with_options(max_retries=0) if fast else client
@@ -274,11 +395,19 @@ def create_message(client, build):
                 return normalize(stream.get_final_response(), source['tools'])
         except (APIConnectionError, APIStatusError) as exc:
             status = getattr(exc, 'status_code', 0)
-            rejected_fast = status in (400, 403) and any(
-                word in str(exc).lower() for word in ('service_tier', 'fast', 'priority'))
+            text = str(exc).lower()
+            rejected_fast = status in (400, 403) and any(word in text for word in ('service_tier', 'fast', 'priority'))
             if fast and (isinstance(exc, APIConnectionError) or status == 429 or status >= 500 or rejected_fast):
                 agent.pause_fast_mode(type(exc).__name__)
                 continue
+            if grouped and status == 400 and any(word in text for word in GROUPS_REJECTED_WORDS):
+                groups_off(f'HTTP 400: {type(exc).__name__}')
+                switched = True
+                continue
+            if switched and status == 400:
+                # Без групп запрос отвергнут так же — дело было не в группах: вернуть их.
+                _groups['off'] = ''
+                log.warning('[BOT] без групп OpenAI тоже ответил 400 — группы снова включены')
             raise
 
 

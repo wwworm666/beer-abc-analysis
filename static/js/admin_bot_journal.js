@@ -178,6 +178,58 @@
         return box;
     }
 
+    function count(value) {
+        return Number(value || 0).toLocaleString('ru-RU');
+    }
+
+    // Токены вопроса (запись сервера бота с 2026-12-23, kultura_bot/engine/agent.Spend): вход — всё, что
+    // модель прочла (без кэша + из кэша + записано в кэш), выход — с рассуждениями.
+    function tokensLine(t) {
+        var input = Number(t.input || 0) + Number(t.cached || 0) + Number(t.written || 0);
+        return 'токенов: вход ' + count(input) + ' (из кэша ' + count(t.cached) + ', записано в кэш ' +
+            count(t.written) + '), выход ' + count(t.output);
+    }
+
+    function requestsTable(requests, steps) {
+        var fold = el('details', 'mcp-fold bj-requests');
+        var more = steps && steps > requests.length ? ' (первые ' + requests.length + ' из ' + steps + ')' : '';
+        fold.appendChild(el('summary', '', 'Запросы к модели' + more));
+        var wrap = el('div', 'mcp-table-wrap');
+        var table = el('table', 'mcp-table');
+        var head = el('tr');
+        ['#', 'Модель', 'Без кэша', 'Из кэша', 'В кэш', 'Выход', 'Расход', 'Пометки'].forEach(function (h) {
+            head.appendChild(el('th', '', h));
+        });
+        var thead = el('thead');
+        thead.appendChild(head);
+        table.appendChild(thead);
+        var body = el('tbody');
+        requests.forEach(function (r, i) {
+            var tr = el('tr');
+            tr.appendChild(el('td', '', i + 1));
+            tr.appendChild(el('td', 'mcp-mono', r.model || ''));
+            tr.appendChild(el('td', 'bj-num', count(r.input)));
+            tr.appendChild(el('td', 'bj-num', count(r.cached)));
+            tr.appendChild(el('td', 'bj-num', count(r.written)));
+            tr.appendChild(el('td', 'bj-num', count(r.output)));
+            tr.appendChild(el('td', 'bj-num', '$' + Number(r.usd || 0).toFixed(4)));
+            var marks = [];
+            if (r.agent) { marks.push('агент'); }
+            if (r.fast) { marks.push('быстрый режим'); }
+            if (r.searches) { marks.push('поисков инструментов: ' + r.searches); }
+            tr.appendChild(el('td', '', marks.join(', ')));
+            body.appendChild(tr);
+        });
+        table.appendChild(body);
+        wrap.appendChild(table);
+        fold.appendChild(wrap);
+        fold.appendChild(el('p', 'mcp-note', 'Как считается: цена запроса — по прайсу модели ' +
+            '(kultura_bot/settings.py): без кэша × цена входа + из кэша × цена кэша + в кэш × цена записи + ' +
+            'выход × цена выхода; у OpenAI вход больше 272 000 токенов — вход ×2, выход ×1,5; быстрый режим — ×2. ' +
+            'Внутри одного ответа OpenAI каждый поиск инструментов — ещё один проход модели по тому же входу.'));
+        return fold;
+    }
+
     function callsTable(calls) {
         var wrap = el('div', 'mcp-table-wrap bj-calls');
         var table = el('table', 'mcp-table');
@@ -233,6 +285,7 @@
         meta.push('расход ' + money(record.cost_usd) + ', работа ' + seconds(record.seconds) +
                   (record.waited ? ', ждал очереди ' + seconds(record.waited) : ''));
         if (record.model) { meta.push('модель ' + record.model); }
+        if (record.tokens && Object.keys(record.tokens).length) { meta.push(tokensLine(record.tokens)); }
         var notes = (record.notes || []).map(function (n) { return NOTES[n] || n; });
         if (notes.length) { meta.push('пометки: ' + notes.join(', ')); }
         if (record.error) { meta.push('причина: ' + record.error); }
@@ -242,6 +295,7 @@
             meta.push('реакция ' + who + ': ' + (item.reactions || []).join(' ') + (item.at ? ' (' + when(item.at) + ')' : ''));
         });
         td.appendChild(el('p', 'bj-meta', meta.join(' · ')));
+        if (record.requests && record.requests.length) { td.appendChild(requestsTable(record.requests, record.steps)); }
         if (record.calls && record.calls.length) { td.appendChild(callsTable(record.calls)); }
 
         var del = el('div', 'bj-delete');

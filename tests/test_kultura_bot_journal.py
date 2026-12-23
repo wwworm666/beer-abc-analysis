@@ -59,6 +59,8 @@ def test_answer_is_journaled_with_calls_and_delivery(bot):
     assert record['mode'] == 'answer' and record['source'] == 'message' and record['format'] == 'plain'
     assert record['messages'] == [1] and record['steps'] == 2 and record['tool_calls'] == 1
     assert record['fast'] is False and record['fast_steps'] == 0, 'обычная скорость (быстрый режим — только /fast)'
+    assert record['tokens'] == {'input': 2000, 'cached': 0, 'written': 0, 'output': 400}, 'токены вопроса (2026-12-23)'
+    assert [r['input'] for r in record['requests']] == [1000, 1000] and record['requests'][0]['usd'] > 0
     [call] = record['calls']
     assert call['name'] == 'common_whoami' and call['ok'] is True and len(call['args']) <= engine_journal.ARGS_MAX
     assert record['asked_at'].endswith('+03:00') and record['seconds'] >= 0 and len(record['uid']) == 32
@@ -459,7 +461,12 @@ def test_page_in_browser(web):
     from kultura_bot import journal
     bad = record(question='Почему план Кременчугской 89%?', answer='Потому что пятница.',
                  calls=[{'name': 'analytics_sales', 'args': '{"bar":"kremenchugskaya"}', 'seconds': 2.5, 'ok': False,
-                         'error': 'Ошибка HTTP 400: нет даты'}])
+                         'error': 'Ошибка HTTP 400: нет даты'}],
+                 steps=2, tokens={'input': 0, 'cached': 10000, 'written': 280000, 'output': 1500},
+                 requests=[{'model': 'gpt-6.3-astra', 'input': 0, 'cached': 0, 'written': 280000, 'output': 900,
+                            'usd': 5.654, 'searches': 2},
+                           {'model': 'gpt-6.3-astra', 'input': 0, 'cached': 10000, 'written': 0, 'output': 600,
+                            'usd': 0.028}])
     journal.save([bad, record(question='Выручка вчера', status='error', error='site: x', messages=[702]),
                   record(question='Вопрос Анны', login='anna', name='Анна', messages=[703])])   # чужой — не виден
     journal.set_feedback('555', 701, '555', ['\U0001F44E'])
@@ -480,6 +487,12 @@ def test_page_in_browser(web):
             page.wait_for_selector('.bj-detail')
             detail = page.inner_text('.bj-detail')
             assert 'Потому что пятница.' in detail and 'analytics_sales' in detail and 'нет даты' in detail
+            assert 'токенов: вход 290' in detail and 'записано в кэш 280' in detail, detail
+            assert page.locator('.bj-requests summary').inner_text() == 'Запросы к модели'
+            assert not page.locator('.bj-requests table').is_visible(), 'таблица запросов свёрнута'
+            page.click('.bj-requests summary')
+            requests_text = page.inner_text('.bj-requests')
+            assert 'поисков инструментов: 2' in requests_text and '$5.6540' in requests_text
             page.select_option('#jStatus', 'problems')
             page.wait_for_function("document.querySelectorAll('#journalRows tr.bj-row').length === 1")
             assert 'Выручка вчера' in page.inner_text('#journalRows')

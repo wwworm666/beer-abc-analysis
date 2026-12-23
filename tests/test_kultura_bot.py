@@ -568,6 +568,12 @@ def test_catalog_from_site_tools_and_rules(env):
     assert 'Правила stocks.' in analyst.system and 'Правила analytics.' in analyst.system
     assert ('common_instructions', {'domain': 'stocks'}) in env.site.calls
 
+    # title — название инструмента для групп OpenAI (astra.tool_defs); в API Claude такого поля нет.
+    assert all(t.get('title') == t['name'] for t in bot.toolset.defs if t['name'] in sorted(deferred))
+    client = FakeClient(resp(text('ok')))
+    turn(env, client, tool_list=bot.toolset.defs)
+    assert client.calls[0]['tools'] and not any('title' in t for t in client.calls[0]['tools'])
+
     again = tools.load_catalog(env.site)
     assert again.bot.fingerprint == bot.fingerprint, 'тот же сайт — тот же отпечаток'
     env.site.extra_tools = [site_tool('stocks_new_tool')]
@@ -738,6 +744,15 @@ def test_question_budget_stops_tools_and_is_shared_with_agent(env):
     assert [b['type'] for b in last] == ['tool_result', 'text'] and 'Предел расхода' in last[1]['text'], \
         'пояснение — в том же сообщении после результатов'
     assert spend.steps == 3 and spend.usd == pytest.approx(3 * step)
+    # Как получить полный разбор — для канала вопроса (2026-12-23): в Telegram — /research, на сайте —
+    # меню «Глубина ответа»; готовой фразы «отчёт: …» для копирования нет.
+    assert '«/research» перед вопросом' in last[1]['text'] and 'отчёт: …' not in last[1]['text']
+    assert 'Исследование' in agent.QUESTION_BUDGET_NOTE.format(limit=1, report=agent.report_hint(
+        tools.ToolContext(site=env.site, chat_id='web:t1234567890abcdef', allowed=frozenset(), web_question='q1')))
+    # Токены вопроса — в журнал: итог и каждый запрос к модели.
+    assert spend.tokens == {'input': 3000, 'cached': 0, 'written': 0, 'output': 600}
+    assert [r['usd'] for r in spend.requests] == [pytest.approx(step)] * 3
+    assert spend.requests[0]['model'] == 'claude-opus-5-5' and 'agent' not in spend.requests[0]
 
     env.monkeypatch.setattr(settings, 'QUESTION_BUDGET_USD', 1.5 * step)
     client = FakeClient(
@@ -754,6 +769,7 @@ def test_question_budget_stops_tools_and_is_shared_with_agent(env):
                                                        store=env.store)
     result = turn(env, client, ctx=ctx)
     assert result.text == 'Агент успел посмотреть ЗП.' and spend.steps == 4
+    assert [bool(r.get('agent')) for r in spend.requests] == [False, True, True, False], 'запросы агента помечены'
     assert client.calls[2]['tool_choice'] == {'type': 'none'} and client.calls[3]['tool_choice'] == {'type': 'none'}, \
         'предел общий: агент и бот заканчивают без инструментов'
 
