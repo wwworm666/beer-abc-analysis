@@ -1347,6 +1347,13 @@ py -3 scripts/mcp_eval.py          # сухой план эталонного п
 
 ## Changelog
 
+- **2026-12-16** — Уточнены описания инструментов графика смен (схемы не менялись):
+  `staff_schedule_shift_create` и `staff_schedule_shift_update` — 409 с `clash_shift_id`, если у человека в
+  этот день уже есть смена того же слота (две дневные или две вечерние); `staff_schedule_employee_update` —
+  снятый с графика остаётся в месяцах со своими сменами, при `active: false` ответ называет
+  `upcoming_shifts` и `next_shift_date`; `staff_schedule_employees_sync` — переименование переносится и на
+  выходные и пожелания; `staff_schedule_audit` — `ts` по Москве с поясом, в том числе у старых записей
+  ([schedule.md](schedule.md), Changelog 2026-12-16).
 - **2026-12-15** — Новый инструмент `analytics_guests_registrations` (`GET /api/guests/registrations`,
   только чтение): динамика регистраций «Роста базы» — период по шагам (`step`, как у оттока и LTV),
   в шаге регистрации по бару первой покупки (`by_bar`) и некупившие из Orderia (`never`, только если

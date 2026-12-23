@@ -181,9 +181,11 @@ test('отработанная смена: заливка бледная, обв
     assert.equal(borderOf(B['1'].style), '1.5px solid rgba(111,147,166,1)', 'обводка цветом Вар');
     assert.match(B['1'].style, /background:rgba\(111,147,166,0\.5\)/, 'заливка по-прежнему бледная');
     assert.match(borderOf(B['2'].style), /^2px dashed /, 'ждёт факт: рамка статуса важнее обводки');
-    const dimmed = blocks(lanes('kremenchugskaya'));
-    assert.equal(borderOf(dimmed['1'].style), '1.5px solid rgba(111,147,166,0.35)',
-        'выбран другой бар — обводка приглушена вместе с заливкой');
+    // Бар в полосе (выбран на другой странице) график не читает — 2026-12-20.
+    const withBar = blocks(lanes('kremenchugskaya'));
+    assert.equal(borderOf(withBar['1'].style), '1.5px solid rgba(111,147,166,1)',
+        'бар из полосы не приглушает обводку');
+    assert.match(withBar['1'].style, /background:rgba\(111,147,166,0\.5\)/, 'и заливку');
 });
 
 test('цвет точки по теме: токен --sh-bar-<venue_key>, без токена — BAR_COLORS', () => {
@@ -246,13 +248,10 @@ test('покрытие: у всех точек есть дневная смен�
     assert.equal(badge(full), null, 'счётчика «0» не рисуем');
 });
 
-test('покрытие: выбран бар — доли других точек приглушены, капсулы на своих местах', () => {
+test('покрытие: бар в полосе ничего не меняет — те же капсулы, без приглушения (2026-12-20)', () => {
     const c = covCells(lanes('kremenchugskaya'));
-    assert.deepEqual(c[11].segs.map((s) => s.dim), [true, false, true, true], '12-е: доля Крем — ярко');
-    assert.ok(c[14].segs.every((s) => s.dim), '15-е: у Крем смена есть — вся капсула приглушена');
-    assert.deepEqual(c.map((x) => x.segs && x.segs.length), cov().map((x) => x.segs && x.segs.length),
-        'выбор бара не меняет, где и сколько дыр');
-    assert.ok(cov().every((x) => !x.segs || x.segs.every((s) => !s.dim)), '«Все бары» — без приглушения');
+    assert.deepEqual(c, cov(), 'как при «Все бары»: где и сколько дыр, цвета долей');
+    assert.ok(c.every((x) => !x.segs || x.segs.every((s) => !s.dim)), 'ни одной приглушённой доли');
 });
 
 // ---------------------------------------------------------------- легенда
@@ -285,7 +284,115 @@ test('легенда: четыре колонки, дыра — пунктом �
     assert.equal(gap[1], cell20.cap, 'образец легенды = метка подвала');
 });
 
+// ---------------------------------------------------------------- строки и клетки (2026-12-16)
+// Владелец: «увольняем человека, убираю его со следующего месяца, а он пропадает за всё
+// время». Снятый с графика остаётся строкой в месяцах, где у него есть смены. И вторая
+// смена человека в тот же день больше не прячется под первой.
+const O = 'Орлова Вера';
+const rowOf = (h, name) => {
+    const i = h.indexOf('<span class="el-nm">' + name + '</span>');
+    if (i < 0) return null;
+    const start = h.lastIndexOf('<div class="el-row', i);
+    return h.slice(start, h.indexOf('<div class="el-gauge">', i) + 200);
+};
+// все плашки клетки с несколькими сменами: [{ id, style, title }]
+function multiBlocks(cellHtml) {
+    return [...cellHtml.matchAll(/<span class="el-blk" style="([^"]*)" data-shift-id="(\d+)" title="([^"]*)"><\/span>/g)]
+        .map((m) => ({ style: m[1], id: m[2], title: m[3] }));
+}
+function cellHtml(h, emp, ds) {
+    const i = h.indexOf('data-emp="' + emp + '" data-ds="' + ds + '"');
+    assert.ok(i > 0, 'нет клетки ' + emp + ' ' + ds);
+    const start = h.lastIndexOf('<div class="el-cell', i);
+    return h.slice(start, h.indexOf('</div>', i) + 6);
+}
+
+test('снятый с графика: строка есть, пока в месяце есть его смены; приглушена, с пометкой «снят»', () => {
+    const h = lanes('', [shift(50, 'e3', O, '05', 2, { fact: 600 }), shift(51, 'e3', O, '20', 3)]);
+    const row = rowOf(h, O);
+    assert.ok(row, 'строка снятого сотрудника на месте');
+    assert.match(row, /^<div class="el-row is-hidden-emp">/);
+    assert.match(row, /<span class="el-tag">снят<\/span>/);
+    assert.match(row, /<div class="el-name" title="Снят с графика/);
+    assert.ok(h.indexOf(row) > h.indexOf('<span class="el-nm">' + P + '</span>'), 'после активных');
+    assert.ok(blocks(h)['50'] && blocks(h)['51'], 'его смены нарисованы');
+    assert.match(row, /15\/<b[^>]*>2<\/b> см/, 'шкала считает его смены');
+    assert.equal(rowOf(lanes(''), O), null, 'в месяце без его смен строки нет');
+    assert.doesNotMatch(rowOf(h, A), /is-hidden-emp|el-tag/, 'активные — без пометки');
+});
+
+test('снятый с графика: строки — из gridRows, каждая со своими сменами', () => {
+    const S = boot('');
+    S.state.shifts = S.state.shifts.concat([shift(52, 'e3', O, '07', 1), shift(53, null, 'Без Привязки', '08', 1)]);
+    const rows = S.gridRows();
+    assert.deepEqual(rows.map((r) => r.emp.name), [A, P, 'Без Привязки', O], 'активные, затем снятые по алфавиту');
+    assert.deepEqual(rows.map((r) => !!r.emp.hidden), [false, false, true, true]);
+    // массивы из песочницы vm — другой realm: сравниваем копию ([...]), а не их самих
+    assert.deepEqual([...rows[3].shifts].map((s) => s.id), [52]);
+    assert.equal(rows.reduce((n, r) => n + r.shifts.length, 0), S.state.shifts.length,
+        'каждая смена месяца — ровно в одной строке');
+});
+
+test('день и вечер в один день: обе смены в клетке столбиком, дневная сверху', () => {
+    const h = lanes('', [shift(60, 'e1', A, '15', 4, { eve: true })]);
+    const cell = cellHtml(h, 'e1', '2026-12-15');
+    assert.match(cell, /class="el-cell[^"]*\bis-multi\b/);
+    const b = multiBlocks(cell);
+    assert.deepEqual(b.map((x) => x.id), ['4', '60'], 'дневная (Крем) первой, вечерняя (Лиг) под ней');
+    assert.match(b[0].style, /^height:16px;/);
+    assert.match(b[1].style, /^height:9px;/);
+    assert.ok(b.every((x) => !/^2px solid /.test(borderOf(x.style))), 'день + вечер — не конфликт');
+    assert.match(rowOf(h, A), /15\/<b[^>]*>5<\/b> см/, 'шкала считает обе смены дня');
+});
+
+test('две дневные в один день: обе плашки в красной рамке, в подсказке — почему', () => {
+    const h = lanes('', [shift(61, 'e1', A, '15', 4)]);
+    const b = multiBlocks(cellHtml(h, 'e1', '2026-12-15'));
+    assert.equal(b.length, 2);
+    assert.ok(b.every((x) => borderOf(x.style) === borderOf(B['5'].style)), 'рамка как у конфликта');
+    assert.ok(b.every((x) => /две дневные смены в один день/.test(x.title)), b.map((x) => x.title).join(' | '));
+});
+
+test('клик по клетке: смены строки и выбранная плашка уходят странице', () => {
+    const S = boot('');
+    S.state.shifts = S.state.shifts.concat([shift(60, 'e1', A, '15', 4, { eve: true }), shift(70, 'e3', O, '15', 2)]);
+    const handlers = {};
+    const el = (emp, ds) => ({
+        dataset: { emp, ds, day: ds.slice(8) },
+        addEventListener: (type, fn) => { handlers[emp + ds] = fn; }
+    });
+    const h = { innerHTML: '', style: { setProperty() {}, removeProperty() {} },
+                querySelectorAll: (sel) => (sel === '.el-cell[data-emp]'
+                    ? [el('e1', '2026-12-15'), el('e3', '2026-12-15')] : []) };
+    const calls = [];
+    S.renderEditLanes(h, { onCell: (...args) => calls.push(args) });
+    const blk = (id) => ({ target: { closest: () => ({ getAttribute: () => String(id) }) } });
+    handlers['e12026-12-15'](blk(60));
+    handlers['e12026-12-15']({ target: { closest: () => null } });
+    handlers['e32026-12-15']({ target: { closest: () => null } });
+    assert.deepEqual([...calls[0][3]].map((s) => s.id), [4, 60], 'все смены клетки, дневная первой');
+    assert.equal(calls[0][4].id, 60, 'выбрана вечерняя плашка');
+    assert.equal(calls[1][4], null, 'клик мимо плашек — без выбора');
+    assert.equal(calls[2][0].name, O, 'клетка снятого сотрудника кликается');
+    assert.equal(calls[2][0].hidden, true);
+    assert.deepEqual([...calls[2][3]].map((s) => s.id), [70]);
+});
+
+test('«Мои смены»: снятый с графика видит месяц, где у него есть смены', () => {
+    const S = boot('');
+    S.state.shifts = S.state.shifts.concat([shift(80, 'e3', O, '20', 3)]);
+    const h = host();
+    S.renderMyShifts(h, { employeeIikoId: 'e3' });
+    assert.doesNotMatch(h.innerHTML, /Аккаунт не привязан/);
+    assert.match(h.innerHTML, /Орлова Вера/);
+});
+
 // ---------------------------------------------------------------- CSS
+test('schedule.css: несколько смен в клетке — столбиком; пометка «снят» прячется на телефоне', () => {
+    assert.match(css, /\.el-cell\.is-multi\s*\{[^}]*flex-direction:\s*column/);
+    assert.match(css, /\.el-nm, \.el-tag \{ display: none; \}/);
+});
+
 test('schedule.css: токены яркости и столбца «сегодня» в обеих темах', () => {
     for (const t of ['--sh-fill-ahead', '--sh-fill-past', '--sh-today-col', '--sh-today-edge']) {
         assert.equal((css.match(new RegExp(t + ':\\s*[^;]+;', 'g')) || []).length, 2, t + ': светлая и тёмная');

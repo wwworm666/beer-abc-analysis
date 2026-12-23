@@ -10,7 +10,7 @@ from core.shifts_manager import HandoverPenaltyConflict
 from core.daily_plans_generator import DailyPlansGenerator
 from core.calendar_ics import build_calendar
 from core.cash_register import (
-    CASH_MAX_RUB, PROBLEM_LABELS, build_register, rub_to_kop, fmt_kop)
+    CASH_MAX_RUB, PROBLEM_LABELS, build_register, rub_to_kop, fmt_kop, is_evening)
 from core.schedule_plans import (
     build_month_plans,
     compute_month_summary,
@@ -94,6 +94,23 @@ def _fmt_dm(date_str):
         return datetime.strptime(str(date_str)[:10], '%Y-%m-%d').strftime('%d.%m')
     except (ValueError, TypeError):
         return date_str or ''
+
+
+def _slot_clash_response(clash):
+    """409: у человека в этот день уже есть смена того же слота (день/вечер).
+
+    clash — смена из ShiftsManager.find_slot_clash. Текст без склонения имени:
+    «Романов Юрий уже в графике 24.12: дневная смена, Варш…».
+    """
+    evening = is_evening(clash.get('role_name'), clash.get('start_time'))
+    where = clash.get('location_short') or clash.get('location_name') or ''
+    return jsonify({
+        'error': f"{clash['employee_name']} уже в графике {_fmt_dm(clash['date'])}: "
+                 f"{'вечерняя' if evening else 'дневная'} смена, {where}. Одному человеку "
+                 f"нельзя ставить две {'вечерние' if evening else 'дневные'} смены в один "
+                 f"день — снимите или перенесите ту смену.",
+        'clash_shift_id': clash['id'],
+    }), 409
 
 
 def _fmt_hhmm(minutes):
@@ -262,7 +279,15 @@ def schedule_update_employee(emp_id):
     _audit('employee_update',
            f"Реестр: {name} — " + ('; '.join(parts) if parts else 'изменён'),
            entity_date=_today_iso(), employee_name=name)
-    return jsonify({'ok': True})
+    result = {'ok': True}
+    if 'active' in fields and not fields['active']:
+        # Снятый с графика остаётся в сетке в месяцах, где у него есть смены
+        # (2026-12-16). Говорим, сколько их с сегодняшнего рабочего дня и когда
+        # ближайшая, — их надо снять или передать другим.
+        upcoming = shifts_mgr.count_upcoming_shifts(emp_id, _today_iso())
+        result['upcoming_shifts'] = upcoming['count']
+        result['next_shift_date'] = upcoming['next_date']
+    return jsonify(result)
 
 
 @schedule_bp.route('/api/schedule/roles', methods=['GET'])
@@ -347,6 +372,13 @@ def schedule_create_shift():
     ok, start_time = _validate_start_time(data.get('start_time'))
     if not ok:
         return jsonify({'error': 'start_time должен быть в формате HH:MM'}), 400
+    # Вторая смена того же слота (день/вечер) тому же человеку в тот же день — 409
+    # (find_slot_clash). Кисть так не делает (перекрашивает), а агент и API могли.
+    clash = shifts_mgr.find_slot_clash(
+        data['date'], data.get('employee_id'), data['employee_name'],
+        role_id, start_time)
+    if clash:
+        return _slot_clash_response(clash)
     try:
         shift_id = shifts_mgr.create_shift(
             date_str=data['date'],
@@ -392,6 +424,17 @@ def schedule_update_shift(shift_id):
             except (TypeError, ValueError):
                 return jsonify({'error': f'{key} должен быть целым'}), 400
     before = shifts_mgr.get_shift(shift_id)
+    # Правка, после которой у человека в этот день окажутся две смены одного слота
+    # (перенос даты, смена роли или времени), — 409, как при создании.
+    if before and any(k in data for k in ('date', 'role_id', 'start_time', 'employee_name')):
+        clash = shifts_mgr.find_slot_clash(
+            data.get('date', before['date']), before.get('employee_id'),
+            data.get('employee_name') or before['employee_name'],
+            data.get('role_id', before['role_id']),
+            data['start_time'] if 'start_time' in data else before.get('start_time'),
+            exclude_id=shift_id)
+        if clash:
+            return _slot_clash_response(clash)
     try:
         shifts_mgr.update_shift(shift_id, **data)
     except sqlite3.IntegrityError:

@@ -47,41 +47,22 @@
     // ==================== Полоса «Бар и период» ====================
     // Месяц — из полосы (помесячный режим: у недели — месяц её четверга), будущие месяцы
     // можно — график планируют вперёд. Без выбора — месяц РАБОЧЕГО дня бара с сервера (в ночь
-    // на 1-е до 06:00 — ещё прошлый). Бар не сужает график: все точки остаются (планирование),
-    // выбранная выделена, остальные приглушены (ответ владельца Р9) — S.focusLocationId.
+    // на 1-е до 06:00 — ещё прошлый). Бар в полосе не выбирается (bar_mode='none', решение
+    // владельца 2026-12-20): график всегда по всем точкам, бар других страниц не читается.
     var strip = window.KStrip || null;
-    // Подпись сервера в полосе («по месяцам — показан октябрь 2026») до первой смены периода.
-    var periodNote = strip && strip.config ? (strip.config.note || '') : '';
 
     function monthPhrase() {
         return S.MONTH_NAMES[S.state.month - 1].toLowerCase() + ' ' + S.state.year;
     }
 
-    // Страница показывает больше выбранного бара — это подписано в полосе (Р9).
-    function setFocusNote() {
-        if (!strip) return;
-        var focus = S.focusLocationId() != null ? 'все точки — выбранный бар выделен' : '';
-        strip.setNote([periodNote, focus].filter(Boolean).join(' · '));
-    }
-
     function onStripChange(e) {
-        if (e.type === 'period') {
-            periodNote = '';
-            setFocusNote();
-            if (S.syncMonthFromStrip()) {
-                closeDayPanel();
-                monthLoader.schedule();
-            }
-            return;
+        if (e.type !== 'period') return;   // бара у страницы нет — событий бара не бывает
+        // Подпись сервера («по месяцам — показан октябрь 2026») относилась к прежнему выбору.
+        if (strip) strip.setNote('');
+        if (S.syncMonthFromStrip()) {
+            closeDayPanel();
+            monthLoader.schedule();
         }
-        // Бар: тот же месяц, другая выделенная точка — без нового запроса. Кисть редактора
-        // встаёт на точку бара: выбрали Лиговский — назначаем смены Лиговскому.
-        var focus = S.focusLocationId();
-        if (focus != null) brushPoint = focus;
-        setFocusNote();
-        renderToolbar();
-        updateHint();
-        renderAll();
     }
 
     document.addEventListener('DOMContentLoaded', function () {
@@ -178,9 +159,6 @@
                 }
             })
             .then(function () {
-                var focus = S.focusLocationId();   // точки уже загружены — бар полосы известен
-                if (focus != null) brushPoint = focus;
-                setFocusNote();
                 renderToolbar();
                 renderEditMode();
                 updateHint();
@@ -762,10 +740,7 @@
     function renderToolbar() {
         var pc = document.getElementById('pointChips');
         pc.innerHTML = '';
-        if (!brushPoint && S.state.locations.length) {
-            var focus = S.focusLocationId();
-            brushPoint = focus != null ? focus : S.state.locations[0].id;
-        }
+        if (!brushPoint && S.state.locations.length) brushPoint = S.state.locations[0].id;
         S.state.locations.forEach(function (loc, i) {
             var active = brushMode === 'point' && brushPoint === loc.id;
             var color = S.venueColor(loc, i);
@@ -850,20 +825,22 @@
             return (S.isEvening(s) ? 'evening' : 'day') === role;
         })[0] || null;
     }
-    function onCell(emp, day, ds, existing) {
+    // picked — смена, по плашке которой кликнули в клетке с несколькими сменами
+    // (null — клик мимо плашек или смена в клетке одна).
+    function onCell(emp, day, ds, existing, picked) {
         var list = existing || [];
         if (!editMode) {
             // Режим просмотра: структуру не меняем, но по клику на смену открываем
-            // ввод/правку факта часов (день в приоритете, как и отрисованный в клетке блок).
-            var s = slotShift(list, 'day') || list[0] || null;
+            // ввод/правку факта часов: выбранную плашку, иначе дневную (она первая).
+            var s = picked || slotShift(list, 'day') || list[0] || null;
             if (s) openFactModal(s);
             return;
         }
         if (saving) return;
         if (brushMode === 'eraser') {
-            // снять смену слота кисти; если такой нет — любую смену дня
-            var toErase = slotShift(list, brushRole) || list[0] || null;
-            if (toErase) deleteShift(toErase.id);
+            // снять выбранную плашку; иначе смену слота кисти; если такой нет — любую смену дня
+            var toErase = picked || slotShift(list, brushRole) || list[0] || null;
+            if (toErase && confirmShiftLoss(toErase, 'Снять смену')) deleteShift(toErase.id);
             return;
         }
         if (brushMode === 'dayoff') { toggleDayOff(emp, ds, list); return; }
@@ -921,6 +898,32 @@
             .then(function () { saving = false; });
     }
 
+    // Что пропадёт вместе со сменой: часы и касса хранятся в самой смене, приёмка бара
+    // удаляется вместе с ней. '' — в смене ещё ничего не введено.
+    function shiftDataNote(s) {
+        var parts = [];
+        if (s.fact_minutes != null) parts.push('часы ' + S.minutesToHhMm(s.fact_minutes));
+        if (s.cash_end_kop != null || s.cash_expense_kop != null || s.cash_collection_kop != null) {
+            parts.push('касса');
+        }
+        return parts.join(' и ');
+    }
+    function shiftWhere(s) {
+        var loc = (S.state.locations || []).filter(function (l) { return l.id === s.location_id; })[0];
+        return (loc ? (loc.short_name || loc.name) : (s.location_short || s.location_name || ''))
+            + ', ' + (S.isEvening(s) ? 'вечер' : 'день');
+    }
+    // Подтверждение перед удалением смены, в которой уже есть данные (часы, касса).
+    // Пустую смену (будущую или прошлую без ввода) снимаем без вопроса: кисть и
+    // ластик — быстрый инструмент планирования, а журнал изменений всё записывает.
+    function confirmShiftLoss(s, action) {
+        var note = shiftDataNote(s);
+        if (!note) return true;
+        return confirm(action + ': ' + S.shiftDisplayName(s) + ', ' + shiftWhere(s) + ', '
+            + S.formatDateHuman(s.date) + '?\nВ ней уже введены ' + note
+            + ' — они удалятся вместе со сменой.');
+    }
+
     // ==================== Выходные ====================
     // dayOffs хранятся диапазонами; кисть/кнопка работают однодневными запросами.
 
@@ -943,19 +946,30 @@
                 .then(function () { saving = false; });
             return;
         }
-        saving = true;
-        // existing — массив смен дня (день и/или вечер): снимаем все перед выходным
+        // existing — массив смен дня (день и/или вечер): все снимаются вместе с выходным.
+        // Если в какой-то уже введены часы или касса — сначала спросить.
         var list = existing || [];
-        var chain = Promise.resolve();
-        list.forEach(function (s) {
-            chain = chain.then(function () {
-                return S.api('/api/schedule/shift/' + s.id, { method: 'DELETE' });
-            });
-        });
-        chain
+        var withData = list.filter(function (s) { return shiftDataNote(s); });
+        if (withData.length && !confirm('Поставить выходной: ' + emp.name + ', '
+                + S.formatDateHuman(ds) + '?\nСнимется смена: ' + withData.map(function (s) {
+                    return shiftWhere(s) + ' (введены ' + shiftDataNote(s) + ')';
+                }).join('; ') + '. Данные удалятся вместе со сменой.')) {
+            return;
+        }
+        saving = true;
+        // Сначала выходной, потом снимаем смены. Раньше было наоборот: если выходной
+        // не сохранялся, смены были уже удалены. Теперь при сбое на снятии смена
+        // остаётся и видна в сетке красным конфликтом — ничего не теряется молча.
+        S.api('/api/schedule/dayoff', { method: 'POST',
+                body: { employee_name: emp.name, date_from: ds, date_to: ds } })
             .then(function () {
-                return S.api('/api/schedule/dayoff', { method: 'POST',
-                    body: { employee_name: emp.name, date_from: ds, date_to: ds } });
+                var chain = Promise.resolve();
+                list.forEach(function (s) {
+                    chain = chain.then(function () {
+                        return S.api('/api/schedule/shift/' + s.id, { method: 'DELETE' });
+                    });
+                });
+                return chain;
             })
             .then(function () { S.showToast(list.length ? 'Выходной (смена снята)' : 'Выходной поставлен'); })
             .catch(function (err) { S.showToast('Ошибка: ' + err.message, true); })
@@ -1062,6 +1076,7 @@
     }
     function onShiftDelete() {
         if (!editingShiftId || saving) return;
+        if (editingShift && !confirmShiftLoss(editingShift, 'Удалить смену')) return;
         saving = true;
         S.api('/api/schedule/shift/' + editingShiftId, { method: 'DELETE' })
             .then(function () { closeShiftModal(); S.showToast('Удалено'); return reload(); })
@@ -1249,12 +1264,23 @@
             S.showToast('Сотрудник ещё не привязан к iiko — нажми «Обновить из iiko»', true);
             return;
         }
+        var note = '';
         S.api('/api/schedule/employee/' + encodeURIComponent(empId), { method: 'PUT', body: fields })
-            .then(function () { return S.api('/api/schedule/employees'); })
+            .then(function (res) {
+                // Сняли галочку «Активен», а впереди у человека смены: они остаются в
+                // сетке (строка видна в месяцах со сменами) — сказать, сколько и с какого дня.
+                if (res && res.upcoming_shifts) {
+                    note = 'Снят с графика. Впереди смен: ' + res.upcoming_shifts
+                        + (res.next_shift_date ? ', ближайшая ' + S.formatDateHuman(res.next_shift_date) : '')
+                        + '. Они остаются в сетке — снимите их или передайте другим.';
+                }
+                return S.api('/api/schedule/employees');
+            })
             .then(function (emps) {
                 S.state.employees = emps;
                 renderToolbar(); renderAll();
-                S.showToast('Сотрудник обновлён');
+                if (note) S.showToast(note, true, 9000);
+                else S.showToast('Сотрудник обновлён');
             })
             .catch(function (err) { S.showToast('Ошибка: ' + err.message, true); });
     }
