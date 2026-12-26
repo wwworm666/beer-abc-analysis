@@ -1347,6 +1347,14 @@ py -3 scripts/mcp_eval.py          # сухой план эталонного п
 
 ## Changelog
 
+- **2026-12-23** — Сортировка на странице «Маркетинг» ([guests.md](guests.md), «Сортировка таблиц»):
+  `analytics_guests_churn_guests` — новые `sort` (колонка, enum из `CHURN_GUEST_SORTS`: `name`,
+  `favorite_store_name`, `first_visit`, `last_visit`, `visits_total`, `recency_days`, `ltv`,
+  `damage_month`, `pause_days`, `visits_period`, `revenue_period`, `revenue_12m`, `visits_drop`) и
+  `dir` (`asc` / `desc`): сортируется вся группа до `limit` и CSV, без `sort` — «самые ценные»,
+  как раньше. `analytics_guests_products` — новый `limit` (по умолчанию 30, у агента не больше
+  `PRODUCTS_LIMIT_MAX` = 300; страница берёт `all`); в описании — что при равенстве порядок по
+  названию. Инструментов не прибавилось.
 - **2026-12-16** — Уточнены описания инструментов графика смен (схемы не менялись):
   `staff_schedule_shift_create` и `staff_schedule_shift_update` — 409 с `clash_shift_id`, если у человека в
   этот день уже есть смена того же слота (две дневные или две вечерние); `staff_schedule_employee_update` —

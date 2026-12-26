@@ -420,5 +420,70 @@ test('«Акции» считаются сразу (ответ Р5), но не �
     assert.ok(entry.includes('sameScope(S.params, start)'), 'возврат на вкладку снова идёт в iiko');
 });
 
+// ---------------------------------------------------------------- сортировка таблиц (2026-12-23)
+// static/js/guests/sort.js; правила и список таблиц — docs/guests.md, «Сортировка таблиц».
+const sortJs = read('static/js/guests/sort.js');
+const views = Object.fromEntries(TABS.map((t) => [t, read(`static/js/guests/views-${t}.js`)]));
+
+test('сортировка: 25 таблиц размечены, матрица и срезы гостя — без неё', () => {
+    const IDS = {
+        summary: ['sumRegsByStore'], growth: ['growthRegs'],
+        churn: ['churnBalance', 'churnLeavers', 'churnBars'], activity: ['actStatus', 'actFreqYtd'],
+        cohorts: ['cohLifecycle', 'cohRetention', 'cohRevenue'], rfm: ['rfmGuests'],
+        ltv: ['ltvSeries', 'ltvVenues'], promo: ['promoStores', 'promoGuests', 'promoDishes'],
+        products: ['prodPairs'], venues: ['venuesDist'], never: ['neverFalsePositives'],
+        guest: ['guestDishes', 'guestReceipts'],
+    };
+    let count = 0;
+    for (const [tab, ids] of Object.entries(IDS)) {
+        for (const id of ids) {
+            assert.ok(views[tab].includes('data-sort-id="' + id + '"'), `нет сортировки: ${tab} / ${id}`);
+            count++;
+        }
+    }
+    // Три таблицы «Товаров» (top, first, repeat) и список гостей «Оттока» — id с режимом и группой.
+    assert.ok(views.products.includes("var id = 'prod-' + mode;") &&
+              views.products.includes("DEFAULT_COL = { top: 'revenue', first: 'guests', repeat: 'revenue' }"));
+    assert.ok(views.churn.includes("return 'churnList-' + "));
+    assert.equal(count + 3 + 1, 25);
+    assert.equal((views.venues.match(/data-sort-id=/g) || []).length, 1, 'матрица миграций сортируется');
+    assert.equal((views.guest.match(/data-sort-id=/g) || []).length, 2, '«Показатели по срезам» сортируются');
+    // Длинные списки — режим data: сортирует вид или сервер, а не видимые строки.
+    for (const [tab, id] of [['rfm', 'rfmGuests'], ['promo', 'promoGuests'], ['products', "' + id +"],
+                             ['churn', "' + listId(list.group) +"]]) {
+        const at = views[tab].indexOf('data-sort-id="' + id);
+        assert.ok(at >= 0 && views[tab].slice(at, at + 160).includes('data-sort-mode="data"'),
+            tab + ': длинный список — не режим data');
+    }
+});
+
+test('сортировка: sort.js подключён после common.js и до видов, стили кнопок есть', () => {
+    const at = (s) => html.indexOf(s);
+    assert.ok(at('guests/sort.js') > at('guests/common.js') && at('guests/sort.js') < at('guests/charts.js') &&
+              at('guests/sort.js') < at('views-summary.js'), 'sort.js не на своём месте');
+    for (const rule of ['.gtable th .gsort', '.gtable th.num .gsort-ico', '.gsort.is-on', '.gtable.is-busy',
+                        '.gmore']) {
+        assert.ok(css.includes(rule), 'нет стиля ' + rule);
+    }
+    assert.ok(sortJs.includes("new Intl.Collator('ru', { numeric: true, sensitivity: 'base' })"),
+        'алфавит не русский');
+    assert.ok(!/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(sortJs), 'эмодзи в sort.js');
+});
+
+test('сортировка: порядок сегментов RFM и колонки списка «Оттока» — те же, что на сервере', () => {
+    const py = read('core/guest_analytics.py');
+    const segPy = /RFM_SEGMENTS = \(([^)]*)\)/.exec(py)[1].match(/'(\w+)'/g).map((x) => x.slice(1, -1));
+    const segJs = /var SEG_ORDER = \[([^\]]*)\]/.exec(views.rfm)[1].match(/'(\w+)'/g).map((x) => x.slice(1, -1));
+    assert.deepEqual(segJs, segPy, 'порядок сегментов RFM разошёлся с core/guest_analytics.RFM_SEGMENTS');
+    const dictPy = /CHURN_GUEST_SORTS = \{([^}]*)\}/.exec(py)[1];
+    const sortsPy = Object.fromEntries([...dictPy.matchAll(/'(\w+)': '(\w+)'/g)].map((m) => [m[1], m[2]]));
+    const block = /var LIST_SORT = \{([\s\S]*?)\n    \};/.exec(views.churn)[1];
+    const sortsJs = [...block.matchAll(/(\w+): \['(\w+)', '(\w+)'/g)];
+    assert.ok(sortsJs.length >= 12, 'не разобраны колонки LIST_SORT');
+    for (const [, col, type, key] of sortsJs) {
+        assert.equal(sortsPy[key], type, `колонка ${col}: ключ ${key} или тип ${type} не как на сервере`);
+    }
+});
+
 console.log(`\n${passed} ok, ${failed} failed`);
 process.exit(failed ? 1 : 0);

@@ -14,7 +14,7 @@
    «Кто уходит» и список гостей. */
 
 Guests.registerView('churn', function (pane) {
-    var G = Guests;
+    var G = Guests, S = GSort;
     var DEFAULT_DAYS = 30;              // зеркало CHURN_DEAD_DAYS_DEFAULT (решение владельца)
     var CHOICES = [30, 60, 90, 180];    // зеркало CHURN_DEAD_DAYS_CHOICES; ответ несёт data.choices
     // Строк списка гостей в ответе — самые ценные в группе; видно первые LIST_SHOW, остальные —
@@ -45,20 +45,42 @@ Guests.registerView('churn', function (pane) {
             return G.fmtNum(g.visits_prev) + ' → ' + G.fmtNum(g.visits_recent);
         }]
     };
-    // Группы плиток: заголовок списка, порядок, колонки и формулы «Как считается».
+    // Сортировка списка по клику на заголовок (sort.js, режим data): на странице первые
+    // LIST_LIMIT гостей группы, поэтому порядок всей группы задаёт сервер (?sort=&dir=,
+    // core/guest_analytics.CHURN_GUEST_SORTS), а страница просит список заново. Колонка ->
+    // [тип, ключ сервера, свои подписи направлений]. Телефон — не величина, без сортировки.
+    var LIST_SORT = {
+        name: ['text', 'name'],
+        favorite_store: ['text', 'favorite_store_name'],
+        visits_total: ['num', 'visits_total'],
+        first_visit: ['date', 'first_visit'],
+        last_visit: ['date', 'last_visit'],
+        damage_month: ['num', 'damage_month'],
+        ltv: ['num', 'ltv'],
+        pause_days: ['num', 'pause_days'],
+        visits_period: ['num', 'visits_period'],
+        revenue_period: ['num', 'revenue_period'],
+        revenue_12m: ['num', 'revenue_12m'],
+        // «было → стало»: на сколько визитов меньше (visits_prev - visits_recent).
+        visits_change: ['num', 'visits_drop', { desc: 'сначала сильнее упали',
+                                                asc: 'сначала меньше упали' }]
+    };
+    // Группы плиток: заголовок списка, порядок, колонки и формулы «Как считается». sort —
+    // колонка порядка «самые ценные» (стрелка у неё сразу).
     var GROUPS = {
-        left: { title: 'Ушли', order: 'по ущербу в месяц',
+        left: { title: 'Ушли', order: 'по ущербу в месяц', sort: 'damage_month',
                 cols: ['visits_total', 'last_visit', 'damage_month', 'ltv'],
                 keys: ['churn_balance', 'churn_damage'] },
         reactivated: { title: 'Вернулись после паузы', order: 'по выручке в периоде',
+                sort: 'revenue_period',
                 cols: ['pause_days', 'last_visit', 'visits_period', 'revenue_period'],
                 keys: ['churn_balance'] },
-        'new': { title: 'Новые гости', order: 'по выручке в периоде',
+        'new': { title: 'Новые гости', order: 'по выручке в периоде', sort: 'revenue_period',
                 cols: ['first_visit', 'visits_period', 'revenue_period'],
                 keys: ['churn_balance'] },
         newbie_no_return: { title: 'Не вернулись после первого визита', order: 'по LTV',
-                cols: ['first_visit', 'ltv'], keys: ['churn_newbie'] },
-        slowing: { title: 'Стали ходить реже', order: 'по выручке за 12 мес',
+                sort: 'ltv', cols: ['first_visit', 'ltv'], keys: ['churn_newbie'] },
+        slowing: { title: 'Стали ходить реже', order: 'по выручке за 12 мес', sort: 'revenue_12m',
                 cols: ['visits_change', 'last_visit', 'revenue_12m'], keys: ['churn_slowing'] }
     };
     var LEAVER_NAMES = {
@@ -248,26 +270,31 @@ Guests.registerView('churn', function (pane) {
             '</div>';
     }
 
+    // Сортировка по клику на заголовок (sort.js): исходно — новые шаги сверху.
     function balanceTable(rows, type) {
-        var html = '<div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-            '<th>Период</th><th class="num">Живые на начало</th><th class="num">Новые гости</th>' +
-            '<th class="num">Вернулись после паузы</th><th class="num">Ушли</th>' +
-            '<th class="num">Живые на конец</th><th class="num">Отток</th>' +
-            '<th class="num">Не вернулись после 1-го визита</th></tr></thead><tbody>';
+        var html = '<div class="gtable-wrap"><table class="gtable" data-sort-id="churnBalance" ' +
+            'data-sort-default="period:desc"><thead><tr>' +
+            S.th('Период', 'date', { col: 'period' }) + S.th('Живые на начало', 'num', { col: 'start' }) +
+            S.th('Новые гости', 'num', { col: 'new' }) +
+            S.th('Вернулись после паузы', 'num', { col: 'back' }) + S.th('Ушли', 'num', { col: 'left' }) +
+            S.th('Живые на конец', 'num', { col: 'end' }) + S.th('Отток', 'num', { col: 'churn' }) +
+            S.th('Не вернулись после 1-го визита', 'num', { col: 'newbie' }) + '</tr></thead><tbody>';
         rows.slice().reverse().forEach(function (r) {
             if (r.state === 'future') return;
             var partial = r.state === 'partial';
-            html += '<tr' + (partial || r.clipped ? ' class="row-partial"' : '') + '><td>' +
+            html += '<tr' + (partial || r.clipped ? ' class="row-partial"' : '') + '><td' +
+                S.v(r.p_start) + '>' +
                 rowLabel(r, type) + (partial ? ' · по ' + G.fmtDate(r.asof).slice(0, 5) : '') +
                 (r.clipped && !partial ? ' · ' + (STEP_PART[type] || '') : '') +
                 '</td>' +
-                '<td class="num">' + G.fmtNum(r.start_alive) + '</td>' +
-                '<td class="num delta-up">+' + G.fmtNum(r.new) + '</td>' +
-                '<td class="num">+' + G.fmtNum(r.reactivated) + '</td>' +
-                '<td class="num delta-down">-' + G.fmtNum(leftCount(r)) + '</td>' +
-                '<td class="num"><b>' + G.fmtNum(r.end_alive) + '</b></td>' +
-                '<td class="num">' + G.fmtPct(r.churn_pct) + '</td>' +
-                '<td class="num">' + G.fmtPct(r.newbie_no_return_pct) + '</td></tr>';
+                '<td class="num"' + S.v(r.start_alive) + '>' + G.fmtNum(r.start_alive) + '</td>' +
+                '<td class="num delta-up"' + S.v(r.new) + '>+' + G.fmtNum(r.new) + '</td>' +
+                '<td class="num"' + S.v(r.reactivated) + '>+' + G.fmtNum(r.reactivated) + '</td>' +
+                '<td class="num delta-down"' + S.v(leftCount(r)) + '>-' + G.fmtNum(leftCount(r)) + '</td>' +
+                '<td class="num"' + S.v(r.end_alive) + '><b>' + G.fmtNum(r.end_alive) + '</b></td>' +
+                '<td class="num"' + S.v(r.churn_pct) + '>' + G.fmtPct(r.churn_pct) + '</td>' +
+                '<td class="num"' + S.v(r.newbie_no_return_pct) + '>' +
+                G.fmtPct(r.newbie_no_return_pct) + '</td></tr>';
         });
         return html + '</tbody></table></div>';
     }
@@ -276,26 +303,52 @@ Guests.registerView('churn', function (pane) {
         if (!leavers.total) {
             return '<div class="note-line">За период никто не ушёл.</div>';
         }
-        var html = '<div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-            '<th>Визитов за всю жизнь</th><th class="num">Гостей</th><th class="num">Доля</th>' +
-            '<th class="num">Средний LTV</th><th class="num">Ущерб в месяц</th></tr></thead><tbody>';
-        leavers.buckets.forEach(function (b) {
+        // Группы — по смыслу (1 визит -> 9+): колонка «Визитов» сортирует их по порядку, не по алфавиту.
+        var html = '<div class="gtable-wrap"><table class="gtable" data-sort-id="churnLeavers" ' +
+            'data-sort-default="bucket:asc"><thead><tr>' +
+            S.th('Визитов за всю жизнь', 'ord', { col: 'bucket' }) + S.th('Гостей', 'num', { col: 'count' }) +
+            S.th('Доля', 'num', { col: 'share' }) + S.th('Средний LTV', 'num', { col: 'ltv' }) +
+            S.th('Ущерб в месяц', 'num', { col: 'damage' }) + '</tr></thead><tbody>';
+        leavers.buckets.forEach(function (b, i) {
             var on = currentGroup() === 'left' && currentBucket() === b.segment;
             html += '<tr class="churn-bucket-pick' + activeIf(on) + '" data-bucket="' +
                 G.esc(b.segment) + '" tabindex="0" title="Показать гостей">' +
-                '<td>' + G.esc(LEAVER_NAMES[b.segment] || b.segment) + '</td>' +
-                '<td class="num"><b>' + G.fmtNum(b.count) + '</b></td>' +
-                '<td class="num">' + G.fmtPct(b.share_pct) + '</td>' +
-                '<td class="num">' + G.fmtMoney(b.avg_ltv) + '</td>' +
-                '<td class="num">' + G.fmtMoney(b.damage_month) + '</td></tr>';
+                '<td' + S.v(i) + '>' + G.esc(LEAVER_NAMES[b.segment] || b.segment) + '</td>' +
+                '<td class="num"' + S.v(b.count) + '><b>' + G.fmtNum(b.count) + '</b></td>' +
+                '<td class="num"' + S.v(b.share_pct) + '>' + G.fmtPct(b.share_pct) + '</td>' +
+                '<td class="num"' + S.v(b.avg_ltv) + '>' + G.fmtMoney(b.avg_ltv) + '</td>' +
+                '<td class="num"' + S.v(b.damage_month) + '>' + G.fmtMoney(b.damage_month) + '</td></tr>';
         });
         return html + '</tbody></table></div>';
     }
 
+    // Колонки списка группы. По всей сети — любимая точка гостя: какой бар его возвращает.
+    // С баром не нужна. venue — бар (meta.venue ответа или бар полосы: полоса берёт только
+    // бары сайта, поэтому оба совпадают).
+    function listCols(group, venue) {
+        var spec = GROUPS[group] || GROUPS[DEFAULT_GROUP];
+        return (venue ? [] : ['favorite_store']).concat(spec.cols);
+    }
+    function listId(group) {
+        return 'churnList-' + (GROUPS[group] ? group : DEFAULT_GROUP);
+    }
+    // Выбор сортировки списка группы, если его колонка в списке есть; иначе — «самые ценные»
+    // (сам выбор не стирается: вернётся, когда колонка снова появится).
+    function listSort(group, venue) {
+        var st = S.get(listId(group));
+        if (!st || !LIST_SORT[st.col]) return null;
+        return st.col === 'name' || listCols(group, venue).indexOf(st.col) >= 0 ? st : null;
+    }
+    function sortHints(col) {
+        var h = LIST_SORT[col] && LIST_SORT[col][2];
+        return h ? h.desc + '|' + h.asc : null;
+    }
+
     function listCard(list, days, meta) {
         var spec = GROUPS[list.group] || GROUPS[DEFAULT_GROUP];
-        // По всей сети — любимая точка гостя: какой бар его возвращает. С баром не нужна.
-        var cols = (meta.venue ? [] : ['favorite_store']).concat(spec.cols);
+        var cols = listCols(list.group, meta.venue);
+        var st = listSort(list.group, meta.venue);
+        var expanded = pane.dataset.listall === '1';
         var title = spec.title + (list.bucket ? ' · ' + (LEAVER_NAMES[list.bucket] || list.bucket) : '');
         var html = '<div class="gcard" id="churnList"><h3>' + G.esc(title) +
             (list.total !== null && list.total !== undefined ? ' · ' + G.fmtNum(list.total) : '') +
@@ -306,22 +359,34 @@ Guests.registerView('churn', function (pane) {
         } else if (!list.total) {
             html += '<div class="note-line">Таких гостей нет. ' + OTHER_LIST + '</div>';
         } else {
+            // Порядок и выгрузка — как сделал сервер (ответ повторяет sort и dir).
+            var sorted = list.sort ? Object.keys(LIST_SORT).filter(function (c) {
+                return LIST_SORT[c][1] === list.sort;
+            })[0] : null;
             var csvUrl = '/api/guests/churn-guests?date_from=' + meta.p_start + '&date_to=' +
                 meta.p_end + (meta.venue ? '&store=' + encodeURIComponent(meta.venue) : '') +
                 '&group=' + list.group + '&dead_days=' + days +
-                (list.bucket ? '&bucket=' + encodeURIComponent(list.bucket) : '') + '&export=csv';
-            var more = list.guests.length - LIST_SHOW;
-            html += '<div class="guest-search"><div class="note-line">Сверху — самые ценные: ' +
-                spec.order + '; всего ' + G.fmtNum(list.total) + ', все с телефонами — в CSV. ' +
-                OTHER_LIST + '</div>' +
+                (list.bucket ? '&bucket=' + encodeURIComponent(list.bucket) : '') +
+                (list.sort ? '&sort=' + list.sort + '&dir=' + list.dir : '') + '&export=csv';
+            var more = expanded ? 0 : list.guests.length - LIST_SHOW;
+            var orderText = sorted
+                ? 'Порядок: «' + (sorted === 'name' ? 'Гость' : COLS[sorted][0]) + '», ' +
+                  S.hint(LIST_SORT[sorted][0], list.dir, sortHints(sorted)) + ' — по всей группе'
+                : 'Сверху — самые ценные: ' + spec.order;
+            html += '<div class="guest-search"><div class="note-line">' + orderText + '; всего ' +
+                G.fmtNum(list.total) + ', все с телефонами — в CSV' +
+                (sorted ? ' (в том же порядке)' : '') + '. ' + OTHER_LIST + '</div>' +
                 '<a class="sync-btn" href="' + csvUrl + '">Скачать CSV</a></div>' +
-                '<div class="gtable-wrap"><table class="gtable"><thead><tr><th>Гость</th><th>Телефон</th>' +
+                '<div class="gtable-wrap"><table class="gtable" data-sort-id="' + listId(list.group) +
+                '" data-sort-mode="data" data-sort-default="' + spec.sort + ':desc"><thead><tr>' +
+                S.th('Гость', 'text', { col: 'name' }) + '<th>Телефон</th>' +
                 cols.map(function (c) {
-                    return '<th' + (COLS[c][1] ? ' class="num"' : '') + '>' + COLS[c][0] + '</th>';
+                    var h = LIST_SORT[c][2];
+                    return S.th(COLS[c][0], LIST_SORT[c][0], { col: c, hints: h });
                 }).join('') + '</tr></thead><tbody>';
             list.guests.forEach(function (g, i) {
                 // Без имени в карте — как в RFM: номер уже стоит в колонке «Телефон».
-                html += '<tr' + (i >= LIST_SHOW ? ' class="churn-more" hidden' : '') + '><td>' +
+                html += '<tr' + (i >= LIST_SHOW && !expanded ? ' class="churn-more" hidden' : '') + '><td>' +
                     (G.esc(g.name) || '<span class="dim">без имени</span>') + '</td>' +
                     '<td>' + G.esc(g.phone || '—') + '</td>' +
                     cols.map(function (c) {
@@ -338,9 +403,52 @@ Guests.registerView('churn', function (pane) {
     }
 
     function listParams(days) {
-        var params = { group: currentGroup(), dead_days: days, limit: LIST_LIMIT };
+        var group = currentGroup();
+        var params = { group: group, dead_days: days, limit: LIST_LIMIT };
         if (currentBucket()) params.bucket = currentBucket();
+        var st = listSort(group, G.state.bar);
+        if (st) {
+            params.sort = LIST_SORT[st.col][1];
+            params.dir = st.dir;
+        }
         return params;
+    }
+
+    // Список заново (другая группа или другой порядок), без перерисовки вкладки. Поздний ответ
+    // старого запроса не рисуем: быстрые клики по заголовкам — последний выбор.
+    var listSeq = 0;
+    function reloadList(meta, scroll) {
+        var days = deadDays();
+        var seq = ++listSeq;
+        // Фокус клавиатуры — обратно на кнопку той же колонки: карточка рисуется заново.
+        var active = document.activeElement;
+        var th = active && active.closest ? active.closest('#churnList th[data-sort-col]') : null;
+        var focusCol = th ? th.getAttribute('data-sort-col') : null;
+        return G.api('/api/guests/churn-guests', listParams(days)).then(function (resp) {
+            if (seq !== listSeq) return;
+            var card = pane.querySelector('#churnList');
+            if (!card) return;
+            card.outerHTML = listCard(resp.data, days, meta);
+            bindList(meta);
+            var fresh = pane.querySelector('#churnList');
+            if (scroll && fresh && fresh.scrollIntoView) fresh.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            var btn = focusCol && fresh
+                ? fresh.querySelector('th[data-sort-col="' + focusCol + '"] button.gsort') : null;
+            if (btn && btn.focus) btn.focus({ preventScroll: true });
+        }).catch(function (e) {
+            if (seq !== listSeq) return;
+            var card = pane.querySelector('#churnList');
+            if (card) card.innerHTML = '<div class="pane-error">Ошибка: ' + G.esc(e.message) + '</div>';
+        });
+    }
+    function bindList(meta) {
+        bindMore();
+        var table = pane.querySelector('#churnList table[data-sort-id]');
+        if (!table) return;
+        S.bind(table, function () {
+            table.classList.add('is-busy');
+            reloadList(meta, false);
+        });
     }
 
     // Клик по плитке или строке «Кто уходит»: список этих гостей, без перерисовки вкладки.
@@ -353,18 +461,8 @@ Guests.registerView('churn', function (pane) {
         pane.querySelectorAll('.churn-bucket-pick').forEach(function (el) {
             el.classList.toggle('active', !!bucket && el.dataset.bucket === bucket);
         });
-        var days = deadDays();
-        return G.api('/api/guests/churn-guests', listParams(days)).then(function (resp) {
-            var card = pane.querySelector('#churnList');
-            if (!card) return;
-            card.outerHTML = listCard(resp.data, days, meta);
-            bindMore();
-            var fresh = pane.querySelector('#churnList');
-            if (fresh && fresh.scrollIntoView) fresh.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }).catch(function (e) {
-            var card = pane.querySelector('#churnList');
-            if (card) card.innerHTML = '<div class="pane-error">Ошибка: ' + G.esc(e.message) + '</div>';
-        });
+        pane.dataset.listall = '';
+        return reloadList(meta, true);
     }
 
     // «Показать ещё»: остальные строки ответа (до LIST_LIMIT) — без нового запроса.
@@ -373,6 +471,7 @@ Guests.registerView('churn', function (pane) {
         if (!btn) return;
         btn.addEventListener('click', function () {
             pane.querySelectorAll('#churnList .churn-more').forEach(function (tr) { tr.hidden = false; });
+            pane.dataset.listall = '1';   // другой порядок — тоже все строки, до смены группы
             btn.remove();
         });
     }
@@ -430,23 +529,28 @@ Guests.registerView('churn', function (pane) {
     // «Бары рядом» (только «Все бары»): те же числа, что в плитках, по каждому бару и по сети;
     // под таблицей — столбики «Ушли / Новые / Вернулись» по барам.
     function barsCard(net, perBar, type, meta) {
+        // Значение ячейки — для сортировки (sort.js), текст — формат колонки; бар без ответа —
+        // прочерки, при сортировке внизу. «Вся сеть» — строка итога, всегда последняя.
+        var FMT = [G.fmtPct, G.fmtNum, G.fmtMoney, G.fmtNum, G.fmtNum, G.fmtNum, G.fmtNum, G.fmtPct];
         function row(name, q, total) {
-            var cells = q && q.state !== 'future'
-                ? [G.fmtPct(q.churn_pct), G.fmtNum(leftCount(q)), G.fmtMoney(q.damage_month),
-                   G.fmtNum(q.slowing), G.fmtNum(q.new), G.fmtNum(q.reactivated),
-                   G.fmtNum(q.end_alive), G.fmtPct(q.newbie_no_return_pct)]
-                : ['—', '—', '—', '—', '—', '—', '—', '—'];
+            var vals = q && q.state !== 'future'
+                ? [q.churn_pct, leftCount(q), q.damage_month, q.slowing, q.new, q.reactivated,
+                   q.end_alive, q.newbie_no_return_pct]
+                : [null, null, null, null, null, null, null, null];
             return '<tr' + (total ? ' class="row-total"' : '') + '><td>' + G.esc(name) + '</td>' +
-                cells.map(function (c) { return '<td class="num">' + c + '</td>'; }).join('') +
-                '</tr>';
+                vals.map(function (x, i) {
+                    return '<td class="num"' + S.v(x) + '>' + FMT[i](x) + '</td>';
+                }).join('') + '</tr>';
         }
         var html = '<div class="gcard"><h3>Бары рядом · ' + G.rangeLabel(net.period.p_start, net.period.p_end) +
-            G.helpIcon('churn_bars') + '</h3><div class="gtable-wrap"><table class="gtable churn-bars-table">' +
-            '<thead><tr><th>Бар</th><th class="num">Отток</th><th class="num">Ушли</th>' +
-            '<th class="num">Ущерб в месяц</th><th class="num">Стали ходить реже</th>' +
-            '<th class="num">Новые гости</th><th class="num">Вернулись после паузы</th>' +
-            '<th class="num">Живые на конец</th><th class="num">Не вернулись после 1-го визита</th>' +
-            '</tr></thead><tbody>';
+            G.helpIcon('churn_bars') + '</h3><div class="gtable-wrap"><table class="gtable churn-bars-table" ' +
+            'data-sort-id="churnBars"><thead><tr>' +
+            S.th('Бар', 'text', { col: 'bar' }) + S.th('Отток', 'num', { col: 'churn' }) +
+            S.th('Ушли', 'num', { col: 'left' }) + S.th('Ущерб в месяц', 'num', { col: 'damage' }) +
+            S.th('Стали ходить реже', 'num', { col: 'slowing' }) + S.th('Новые гости', 'num', { col: 'new' }) +
+            S.th('Вернулись после паузы', 'num', { col: 'back' }) +
+            S.th('Живые на конец', 'num', { col: 'end' }) +
+            S.th('Не вернулись после 1-го визита', 'num', { col: 'newbie' }) + '</tr></thead><tbody>';
         perBar.forEach(function (b) { html += row(b.name, b.data && b.data.period, false); });
         return html + row('Вся сеть', net.period, true) + '</tbody></table></div>' +
             '<div class="note-line">Бары не складываются в сеть: гость нескольких баров считается ' +
@@ -518,6 +622,7 @@ Guests.registerView('churn', function (pane) {
 
     function render() {
         var days = deadDays();
+        pane.dataset.listall = '';
         // «Все бары»: тот же отчёт по каждому бару — для «Отток по барам» и «Бары рядом».
         var barList = G.state.bar ? [] : G.bars();
         var calls = [
@@ -598,7 +703,7 @@ Guests.registerView('churn', function (pane) {
                 b.addEventListener('click', function () { G.showPeriodOf(b.dataset.day); });
             });
             bindPicks(meta);
-            bindMore();
+            bindList(meta);
             if (p && p.state !== 'future') drawCharts(d.series, type);
             if (showBars) drawBarCharts(d.series, perBar, type);
         });

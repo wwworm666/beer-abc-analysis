@@ -140,11 +140,20 @@ RFM_SEGMENT_PATTERN = ('^(' + '|'.join(RFM_SEGMENTS) + ')(,(' + '|'.join(RFM_SEG
 # их строка — около 330 знаков, 150 строк помещаются, 200 — на грани; ответ дольше 60 тыс.
 # мост урежет с пометкой, полный список — CSV.
 RFM_LIMIT_MAX = 200
+# Потолок limit позиций «Товаров» у агента: строка позиции — около 90 знаков JSON, 300 строк —
+# около 27 тыс., с запасом до предела моста (60 тыс.). Сам маршрут принимает и limit=all — так
+# весь список берёт страница для сортировки по колонкам.
+PRODUCTS_LIMIT_MAX = 300
 
 # Плитки «Оттока» с поимённым списком (core/guest_analytics.CHURN_GUEST_GROUPS) и группы
 # «Кто уходит» (метки CHURN_LEAVER_BUCKETS) — enum group и bucket у analytics_guests_churn_guests.
 CHURN_GUEST_GROUPS: Tuple[str, ...] = ('left', 'reactivated', 'new', 'newbie_no_return', 'slowing')
 CHURN_LEAVER_BUCKETS: Tuple[str, ...] = ('1', '2-3', '4-8', '9+')
+# Колонки сортировки списка гостей плитки (core/guest_analytics.CHURN_GUEST_SORTS) — enum sort.
+CHURN_GUEST_SORTS: Tuple[str, ...] = ('name', 'favorite_store_name', 'first_visit', 'last_visit',
+                                      'visits_total', 'recency_days', 'ltv', 'damage_month',
+                                      'pause_days', 'visits_period', 'revenue_period',
+                                      'revenue_12m', 'visits_drop')
 
 # Поля месячного плана (core/plans_manager.PlansManager.PLAN_SCHEMA).
 # Необязательные = PLAN_DEFAULTS: cardChecksShare (подставляется 70) и три поля крепкого
@@ -1522,9 +1531,13 @@ _T_GUESTS = [
         'pause_days (пауза перед первым визитом в периоде), visits_prev / visits_recent, '
         'damage_month (₽, только у left); без store — favorite_store и favorite_store_name, '
         'любимая точка гостя (больше дней-визитов по дату среза): какой бар его возвращает. '
-        "Всегда передавайте limit (например 50); export='csv' — весь список файлом. Дата среза "
-        'asof = min(конец периода, data_to); у будущего периода список пуст. Формулы — '
-        'guests.md, §17.',
+        "Всегда передавайте limit (например 50); export='csv' — весь список файлом. sort и dir — "
+        'другой порядок ВСЕЙ группы до limit (как клик по заголовку колонки на странице): '
+        'name и favorite_store_name — по алфавиту, first_visit и last_visit — даты, остальное — '
+        'числа, visits_drop — visits_prev - visits_recent (насколько реже стал ходить); без dir '
+        'текст — asc, числа и даты — desc; пустые значения всегда в конце; ответ повторяет sort и '
+        'dir. Дата среза asof = min(конец периода, data_to); у будущего периода список пуст. '
+        'Формулы — guests.md, §17.',
         '/api/guests/churn-guests',
         extra_props={
             'group': {'type': 'string', 'enum': list(CHURN_GUEST_GROUPS),
@@ -1536,14 +1549,20 @@ _T_GUESTS = [
             'bucket': {'type': 'string', 'enum': list(CHURN_LEAVER_BUCKETS),
                        'description': ('Только для group=left: группа «Кто уходит» по числу '
                                        'визитов за жизнь — 1, 2-3, 4-8 или 9+.')},
+            'sort': {'type': 'string', 'enum': list(CHURN_GUEST_SORTS),
+                     'description': ('Колонка порядка всей группы (до limit); без неё — самые '
+                                     'ценные сверху.')},
+            'dir': {'type': 'string', 'enum': ['asc', 'desc'],
+                    'description': ('Направление sort; только вместе с sort. По умолчанию текст — '
+                                    'asc, числа и даты — desc.')},
             'limit': {'type': 'integer', 'minimum': 1, 'maximum': RFM_LIMIT_MAX,
-                      'description': ('Сколько гостей вернуть — самые ценные в группе; до '
-                                      + str(RFM_LIMIT_MAX) + '.')},
+                      'description': ('Сколько гостей вернуть — первые в порядке sort (без sort — '
+                                      'самые ценные в группе); до ' + str(RFM_LIMIT_MAX) + '.')},
             'export': {'type': 'string', 'enum': ['csv'],
-                       'description': "'csv' — весь список файлом (CSV через «;»), limit не "
-                                      'действует.'},
+                       'description': "'csv' — весь список файлом (CSV через «;») в порядке sort, "
+                                      'limit не действует.'},
         },
-        extra_query=('group', 'dead_days', 'bucket', 'limit', 'export'),
+        extra_query=('group', 'dead_days', 'bucket', 'sort', 'dir', 'limit', 'export'),
         required=('group',),
         examples=({'period_type': 'month', 'anchor': '2026-09-15', 'group': 'left',
                    'dead_days': 30, 'limit': 20},
@@ -1657,14 +1676,19 @@ _T_GUESTS = [
     ),
     _guests_tool(
         'analytics_guests_products', 'Гости: что покупают',
-        "Покупки гостей с картой (§9): mode='top' — топ-30 позиций периода по выручке "
-        "(dish_name, amount — количество, revenue ₽, guests); 'first' — что берут в день первого "
-        "заказа гости с первым заказом в периоде; 'repeat' — позиции после дня первого заказа; "
-        "'trend' — топ-10 позиций по месяцам за 12 месяцев (months, series).",
+        "Покупки гостей с картой (§9): mode='top' — первые limit (по умолчанию 30) позиций "
+        "периода по выручке (dish_name, amount — количество, revenue ₽, guests); 'first' — что "
+        "берут в день первого заказа гости с первым заказом в периоде (по числу гостей); "
+        "'repeat' — позиции после дня первого заказа (по выручке); при равенстве — по названию; "
+        "'trend' — топ-10 позиций по месяцам за 12 месяцев (months, series), limit не действует.",
         '/api/guests/products',
         extra_props={'mode': {'type': 'string', 'enum': ['top', 'first', 'repeat', 'trend'],
-                              'description': 'Режим, по умолчанию top.'}},
-        extra_query=('mode',),
+                              'description': 'Режим, по умолчанию top.'},
+                     'limit': {'type': 'integer', 'minimum': 1, 'maximum': PRODUCTS_LIMIT_MAX,
+                               'description': ('Сколько позиций вернуть (первые по главному '
+                                               'показателю режима), по умолчанию 30; до '
+                                               + str(PRODUCTS_LIMIT_MAX) + '.')}},
+        extra_query=('mode', 'limit'),
     ),
     _guests_tool(
         'analytics_guests_product_pairs', 'Гости: сочетаемость позиций',

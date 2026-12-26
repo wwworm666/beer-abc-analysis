@@ -767,6 +767,13 @@ def test_constants_match_code():
     assert _prop('analytics_guests_churn_guests', 'group')['enum'] == \
         list(guest_analytics.CHURN_GUEST_GROUPS)
     assert analytics.CHURN_GUEST_GROUPS == guest_analytics.CHURN_GUEST_GROUPS
+    # Колонки сортировки списка — те же, что в коде; limit «Товаров» — с потолком агента.
+    assert analytics.CHURN_GUEST_SORTS == tuple(guest_analytics.CHURN_GUEST_SORTS)
+    assert _prop('analytics_guests_churn_guests', 'sort')['enum'] == list(analytics.CHURN_GUEST_SORTS)
+    assert _prop('analytics_guests_churn_guests', 'dir')['enum'] == ['asc', 'desc']
+    assert _prop('analytics_guests_products', 'limit')['maximum'] == analytics.PRODUCTS_LIMIT_MAX
+    assert guest_analytics.PRODUCTS_LIMIT_DEFAULT == 30 and 'по умолчанию 30' in \
+        texts['analytics_guests_products']
     assert _prop('analytics_guests_churn_guests', 'bucket')['enum'] == \
         [label for label, _lo, _hi in guest_analytics.CHURN_LEAVER_BUCKETS]
     spec = next(t for t in analytics.TOOLS if t.name == 'analytics_guests_churn_guests')

@@ -6,7 +6,7 @@
    счётчика Orderia показываются отдельно и в выгрузку не попадают. */
 
 Guests.registerView('never', function (pane) {
-    var G = Guests;
+    var G = Guests, S = GSort;
     return G.api('/api/guests/never').then(function (resp) {
         var d = resp.data;
         var t = d.totals;
@@ -73,13 +73,17 @@ Guests.registerView('never', function (pane) {
             '</div></div>';
 
         // --- ложные срабатывания ---
+        // Сервер отдаёт до 20 карт с наибольшей выручкой: сортировка по заголовку (sort.js) — внутри
+        // них, номера карт — не величина и не сортируются.
         if (d.false_positives.length) {
             html += '<div class="gcard"><h3>Числятся непокупавшими, но чеки есть' +
                 G.helpIcon('never_false_positive') + '</h3>' +
-                '<div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-                '<th>Карта в Orderia</th><th>Причина</th><th>Карта в iiko</th>' +
-                '<th class="num">Чеков</th><th class="num">Выручка</th>' +
-                '<th>Последняя покупка</th></tr></thead><tbody>';
+                '<div class="gtable-wrap"><table class="gtable" data-sort-id="neverFalsePositives" ' +
+                'data-sort-default="revenue:desc"><thead><tr>' +
+                '<th>Карта в Orderia</th>' + S.th('Причина', 'text', { col: 'kind' }) +
+                '<th>Карта в iiko</th>' + S.th('Чеков', 'num', { col: 'orders' }) +
+                S.th('Выручка', 'num', { col: 'revenue' }) +
+                S.th('Последняя покупка', 'date', { col: 'last' }) + '</tr></thead><tbody>';
             d.false_positives.forEach(function (f) {
                 var kind = f.kind === 'same_card'
                     ? 'счётчик Orderia не сработал'
@@ -87,12 +91,14 @@ Guests.registerView('never', function (pane) {
                 html += '<tr><td>' + G.esc(f.card_number) + '</td>' +
                     '<td class="dim">' + kind + '</td>' +
                     '<td class="dim">' + G.esc(f.iiko_card) + '</td>' +
-                    '<td class="num">' + G.fmtNum(f.orders) + '</td>' +
-                    '<td class="num">' + G.fmtMoney(f.revenue) + '</td>' +
-                    '<td>' + G.fmtDate(f.last_visit_date) + '</td></tr>';
+                    '<td class="num"' + S.v(f.orders) + '>' + G.fmtNum(f.orders) + '</td>' +
+                    '<td class="num"' + S.v(f.revenue) + '>' + G.fmtMoney(f.revenue) + '</td>' +
+                    '<td' + S.v(f.last_visit_date) + '>' + G.fmtDate(f.last_visit_date) + '</td></tr>';
             });
             html += '</tbody></table></div>' +
-                '<div class="note-line">Всего ' + G.fmtNum(t.false_positives) +
+                '<div class="note-line">' + (t.false_positives > d.false_positives.length
+                    ? 'В таблице — ' + G.fmtNum(d.false_positives.length) + ' с наибольшей выручкой. '
+                    : '') + 'Всего ' + G.fmtNum(t.false_positives) +
                 ' (тот же номер карты: ' + G.fmtNum(t.fp_same_card) +
                 ', другая карта: ' + G.fmtNum(t.fp_other_card) +
                 '). Эти карты исключены из счётчика «не купили ни разу» и из выгрузки.</div></div>';

@@ -877,7 +877,9 @@ atest('/guests?q=…#guest: вкладка «Гость» подставляет
     sandbox.window = sandbox;
     sandbox.GUESTS_CONFIG = { bars: [] };
     const ctx = vm.createContext(sandbox);
-    for (const f of ['static/js/guests/formulas.js', 'static/js/guests/common.js', 'static/js/guests/views-guest.js']) {
+    // Порядок — как в templates/guests.html: sort.js (GSort, сортировка таблиц) — после common.js.
+    for (const f of ['static/js/guests/formulas.js', 'static/js/guests/common.js', 'static/js/guests/sort.js',
+                     'static/js/guests/views-guest.js']) {
         vm.runInContext(read(f), ctx, { filename: f });
     }
     sandbox.Guests.activateTab('guest');

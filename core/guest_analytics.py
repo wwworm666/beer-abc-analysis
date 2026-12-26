@@ -143,6 +143,19 @@ CHURN_RETURN_PERCENTILES = (50, 90)
 # первого визита», «Стали ходить реже». Каждая группа — ровно те гости, что в счётчике плитки
 # (churn_guests). Схема MCP перечисляет те же значения (enum group).
 CHURN_GUEST_GROUPS = ('left', 'reactivated', 'new', 'newbie_no_return', 'slowing')
+# Сортировка списка гостей плитки по колонке (?sort=&dir=, решение владельца 2026-12-23:
+# сортировка на всех вкладках «Маркетинга»). Сортирует сервер, всю группу: страница видит только
+# первые limit гостей, и сортировка видимых дала бы неверный порядок. Ключ -> тип колонки, как
+# у таблиц страницы (static/js/guests/sort.js): без dir числа и даты — сначала большие и новые,
+# текст — от А до Я. visits_drop — «Визитов: было -> стало» (visits_prev - visits_recent):
+# сначала те, кто сильнее стал ходить реже. Схема MCP перечисляет те же ключи (enum sort).
+CHURN_GUEST_SORTS = {
+    'name': 'text', 'favorite_store_name': 'text',
+    'first_visit': 'date', 'last_visit': 'date',
+    'visits_total': 'num', 'recency_days': 'num', 'ltv': 'num', 'damage_month': 'num',
+    'pause_days': 'num', 'visits_period': 'num', 'revenue_period': 'num', 'revenue_12m': 'num',
+    'visits_drop': 'num',
+}
 
 # Витрина считает «регистрацию» по дате создания клиента в iiko; если она
 # недоступна у большинства гостей — модуль переходит в fallback-режим ТЗ
@@ -1880,10 +1893,82 @@ def churn_guests(store, period, meta, group, dead_days=CHURN_DEAD_DAYS_DEFAULT, 
     return out
 
 
+def parse_churn_sort(raw_sort, raw_dir):
+    """?sort=&dir= списка гостей «Оттока» -> (ключ CHURN_GUEST_SORTS или None, 'asc' / 'desc' или None).
+
+    Без sort — порядок «самые ценные» (churn_guests). Без dir — как первый клик по заголовку
+    колонки на странице: текст — asc, числа и даты — desc.
+    Raises:
+        ValueError: неизвестный ключ или направление, dir без sort — текст для ответа 400.
+    """
+    key = str(raw_sort or '').strip()
+    direction = str(raw_dir or '').strip().lower()
+    if not key:
+        if direction:
+            raise ValueError('dir — только вместе с sort')
+        return None, None
+    if key not in CHURN_GUEST_SORTS:
+        raise ValueError('sort — одна из: ' + ', '.join(CHURN_GUEST_SORTS))
+    if not direction:
+        direction = 'asc' if CHURN_GUEST_SORTS[key] == 'text' else 'desc'
+    if direction not in ('asc', 'desc'):
+        raise ValueError('dir — asc или desc')
+    return key, direction
+
+
+def _ru_text_key(s):
+    """Ключ алфавита — как Intl.Collator('ru') страницы (sort.js): без регистра, «ё» как «е»;
+    сначала начинающиеся со знака, потом с цифры, потом кириллица, потом латиница и остальное."""
+    t = str(s).casefold().replace('ё', 'е')
+    c = t[:1]
+    if not c or not c.isalnum():
+        rank = 0
+    elif c.isdigit():
+        rank = 1
+    elif 'а' <= c <= 'я':
+        rank = 2
+    else:
+        rank = 3
+    return (rank, t)
+
+
+def sort_churn_guests(guests, key, direction):
+    """Гости плитки «Оттока» по колонке key (CHURN_GUEST_SORTS) в направлении direction.
+
+    Правила — как у таблиц страницы: пустые значения внизу в любом направлении, равные остаются
+    в порядке «самые ценные» (порядок churn_guests; сортировка Python устойчива, в том числе с
+    reverse). Без key — список как есть. Новый список, guests не меняется.
+    """
+    if not key:
+        return list(guests)
+    kind = CHURN_GUEST_SORTS[key]
+
+    def value(g):
+        if key == 'visits_drop':
+            was, now = g.get('visits_prev'), g.get('visits_recent')
+            return was - now if was is not None and now is not None else None
+        v = g.get(key)
+        if v is None or v == '':
+            return None
+        return _ru_text_key(v) if kind == 'text' else v
+
+    filled = [g for g in guests if value(g) is not None]
+    empty = [g for g in guests if value(g) is None]
+    filled.sort(key=value, reverse=(direction == 'desc'))
+    return filled + empty
+
+
 # ---------------------------------------------------------------- §9 Товары
 
-def products(store, period, meta, mode='top', limit=30, venue=None):
+PRODUCTS_LIMIT_DEFAULT = 30
+
+
+def products(store, period, meta, mode='top', limit=PRODUCTS_LIMIT_DEFAULT, venue=None):
     """Товарные отчёты (ТЗ §9) по позициям чеков гостей программы лояльности.
+
+    limit — сколько позиций (первые по главному показателю режима); None — все позиции периода:
+    так их получает страница, чтобы сортировка по любой колонке шла по всему списку, а не по
+    первым 30 (решение владельца 2026-12-23). У trend не действует.
 
     С баром (venue) — только позиции чеков этого бара; «первые покупки» — что
     гость взял в день первого визита именно в этот бар, «повторные» — позиции
@@ -1892,6 +1977,7 @@ def products(store, period, meta, mode='top', limit=30, venue=None):
     (meta['asof']).
     """
     p_start, p_end = period['p_start'].isoformat(), meta['asof']
+    sql_limit = -1 if limit is None else int(limit)   # LIMIT -1 в SQLite — без предела
     venue = resolve_venue(venue)
     items_sql, items_params = _venue_cond(venue)
     i_sql, i_params = _venue_cond(venue, 'i.store')
@@ -1904,7 +1990,7 @@ def products(store, period, meta, mode='top', limit=30, venue=None):
                        COUNT(DISTINCT guest_id) guests
                 FROM receipt_items WHERE open_date >= ? AND open_date <= ?{items_sql}
                 GROUP BY dish_name ORDER BY SUM(revenue) DESC, dish_name LIMIT ?
-                """, [p_start, p_end] + items_params + [limit]).fetchall()
+                """, [p_start, p_end] + items_params + [sql_limit]).fetchall()
         elif mode == 'first':
             # Первые покупки: позиции чеков в день первого заказа гостей,
             # чей первый заказ попал в период.
@@ -1918,7 +2004,7 @@ def products(store, period, meta, mode='top', limit=30, venue=None):
                 GROUP BY i.dish_name
                 ORDER BY COUNT(DISTINCT i.guest_id) DESC, i.dish_name
                 LIMIT ?
-                """, first_params + [p_start, p_end] + i_params + [limit]).fetchall()
+                """, first_params + [p_start, p_end] + i_params + [sql_limit]).fetchall()
         elif mode == 'repeat':
             # Повторные покупки: позиции чеков после дня первого заказа.
             rows = conn.execute(
@@ -1931,7 +2017,7 @@ def products(store, period, meta, mode='top', limit=30, venue=None):
                   AND i.open_date >= ? AND i.open_date <= ?{i_sql}
                 GROUP BY i.dish_name ORDER BY SUM(i.revenue) DESC, i.dish_name
                 LIMIT ?
-                """, first_params + [p_start, p_end] + i_params + [limit]).fetchall()
+                """, first_params + [p_start, p_end] + i_params + [sql_limit]).fetchall()
         else:  # trend: динамика топ-10 товаров по месяцам выбранного периода (cohort_months, Р8)
             first_month = cohort_months(period, meta)[-1]
             start_d = date(int(first_month[:4]), int(first_month[5:7]), 1)
@@ -1961,7 +2047,7 @@ def products(store, period, meta, mode='top', limit=30, venue=None):
                     'series': [{'dish_name': d,
                                 'points': [series[d][ym] for ym in months_axis]}
                                for d in top]}
-    return {'mode': mode, 'items': [
+    return {'mode': mode, 'limit': limit, 'items': [
         {'dish_name': r['dish_name'], 'amount': r['amount'],
          'revenue': round(r['revenue'] or 0), 'guests': r['guests']}
         for r in rows]}

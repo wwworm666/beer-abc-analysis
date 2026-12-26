@@ -1,7 +1,7 @@
 /* Вкладка «Активность и частота» (ТЗ §3 + §4). */
 
 Guests.registerView('activity', function (pane) {
-    var G = Guests;
+    var G = Guests, S = GSort;
     return Promise.all([
         G.api('/api/guests/activity'),
         G.api('/api/guests/frequency')
@@ -15,23 +15,27 @@ Guests.registerView('activity', function (pane) {
 
         var html = '<div class="gcard"><h3>Статусы базы на ' + G.fmtDate(act.asof) +
             G.helpIcon('activity_status') + '</h3><div class="gtable-wrap">' +
-            '<table class="gtable"><thead><tr><th>Сегмент</th><th>Определение</th>' +
-            '<th class="num">Гостей</th><th class="num">Доля</th>' +
-            '<th class="num">Прошлый период</th><th class="num">Изменение</th></tr></thead><tbody>';
-        act.segments.forEach(function (s) {
+            // Сортировка по клику на заголовок (sort.js); «Сегмент» — по смыслу: от активных к
+            // потерянным. «Определение» — пояснение сегмента, не сортируется.
+            '<table class="gtable" data-sort-id="actStatus" data-sort-default="seg:asc"><thead><tr>' +
+            S.th('Сегмент', 'ord', { col: 'seg' }) + '<th>Определение</th>' +
+            S.th('Гостей', 'num', { col: 'count' }) + S.th('Доля', 'num', { col: 'share' }) +
+            S.th('Прошлый период', 'num', { col: 'prev' }) + S.th('Изменение', 'num', { col: 'delta' }) +
+            '</tr></thead><tbody>';
+        act.segments.forEach(function (s, i) {
             // Рост хорош только у «Активных»: в остальные статусы попадают те, кто перестал
             // ходить, поэтому их рост красный (раньше «Засыпают +7» горело зелёным).
             var deltaCls = s.delta > 0 ? 'delta-up' : (s.delta < 0 ? 'delta-down' : 'dim');
             if (s.segment !== 'active') {
                 deltaCls = s.delta > 0 ? 'delta-down' : (s.delta < 0 ? 'delta-up' : 'dim');
             }
-            html += '<tr><td><span class="gbadge ' + s.segment + '">' +
+            html += '<tr><td' + S.v(i) + '><span class="gbadge ' + s.segment + '">' +
                 segNames[s.segment] + '</span></td>' +
                 '<td class="dim">' + segDesc[s.segment] + '</td>' +
-                '<td class="num"><b>' + G.fmtNum(s.count) + '</b></td>' +
-                '<td class="num">' + G.fmtPct(s.share_pct) + '</td>' +
-                '<td class="num dim">' + G.fmtNum(s.prev_count) + '</td>' +
-                '<td class="num ' + deltaCls + '">' + (s.delta > 0 ? '+' : '') +
+                '<td class="num"' + S.v(s.count) + '><b>' + G.fmtNum(s.count) + '</b></td>' +
+                '<td class="num"' + S.v(s.share_pct) + '>' + G.fmtPct(s.share_pct) + '</td>' +
+                '<td class="num dim"' + S.v(s.prev_count) + '>' + G.fmtNum(s.prev_count) + '</td>' +
+                '<td class="num ' + deltaCls + '"' + S.v(s.delta) + '>' + (s.delta > 0 ? '+' : '') +
                 G.fmtNum(s.delta) + '</td></tr>';
         });
         html += '</tbody></table></div>' +
@@ -47,14 +51,16 @@ Guests.registerView('activity', function (pane) {
             G.fmtNum(freq.period.total_visits) + '</b> · средняя частота: <b>' +
             G.fmtDec1(freq.period.avg_visits_per_guest) + '</b></div></div>';
 
+        // «Сегмент» — по числу визитов (1, 2, 3…), а не по алфавиту.
         html += '<div class="gcard"><h3>Частота YTD</h3><div class="gtable-wrap">' +
-            '<table class="gtable"><thead><tr><th>Сегмент</th><th class="num">Гостей</th>' +
-            '<th class="num">Доля</th></tr></thead><tbody>';
-        freq.ytd.segments.forEach(function (s) {
-            html += '<tr><td>' + s.segment + ' ' +
+            '<table class="gtable" data-sort-id="actFreqYtd" data-sort-default="seg:asc"><thead><tr>' +
+            S.th('Сегмент', 'ord', { col: 'seg' }) + S.th('Гостей', 'num', { col: 'count' }) +
+            S.th('Доля', 'num', { col: 'share' }) + '</tr></thead><tbody>';
+        freq.ytd.segments.forEach(function (s, i) {
+            html += '<tr><td' + S.v(i) + '>' + s.segment + ' ' +
                 (s.segment === '1' ? 'визит' : 'визитов') + '</td>' +
-                '<td class="num">' + G.fmtNum(s.count) + '</td>' +
-                '<td class="num">' + G.fmtPct(s.share_pct) + '</td></tr>';
+                '<td class="num"' + S.v(s.count) + '>' + G.fmtNum(s.count) + '</td>' +
+                '<td class="num"' + S.v(s.share_pct) + '>' + G.fmtPct(s.share_pct) + '</td></tr>';
         });
         html += '</tbody></table>' +
             '<div class="note-line">С начала года: гостей с визитами <b>' +

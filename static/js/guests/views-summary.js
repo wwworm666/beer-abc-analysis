@@ -1,7 +1,7 @@
 /* Вкладка «Сводка» (ТЗ §14): ключевые показатели базы гостей. */
 
 Guests.registerView('summary', function (pane) {
-    var G = Guests;
+    var G = Guests, S = GSort;
     return G.api('/api/guests/summary').then(function (resp) {
         var d = resp.data, meta = resp.meta;
         // Период начался позже последнего полного дня данных (например, «Сегодня», выбранное на
@@ -86,9 +86,12 @@ Guests.registerView('summary', function (pane) {
             html += activityCard;
         } else {
             html += '<div class="gcard-grid-2">' + activityCard;
+            // Сортировка по клику на заголовок (sort.js): сервер отдаёт точки по числу регистраций.
             html += '<div class="gcard"><h3>Регистраций на точку' + G.helpIcon('regs_by_store') +
-                    '</h3><div class="gtable-wrap"><table class="gtable"><thead><tr>' +
-                    '<th>Точка</th><th class="num">Регистраций за период</th></tr></thead><tbody>';
+                    '</h3><div class="gtable-wrap"><table class="gtable" data-sort-id="sumRegsByStore" ' +
+                    'data-sort-default="count:desc"><thead><tr>' +
+                    S.th('Точка', 'text', { col: 'store' }) +
+                    S.th('Регистраций за период', 'num', { col: 'count' }) + '</tr></thead><tbody>';
             // Не купившие из Orderia бара не имеют — отдельной строкой, иначе сумма таблицы
             // не сходится с карточкой «Новые регистрации».
             var neverRow = nv.available && nv.never_period ? nv.never_period : 0;
@@ -100,12 +103,13 @@ Guests.registerView('summary', function (pane) {
             rows.forEach(function (r) {
                 total += r.count;
                 html += '<tr><td>' + (r.store_name ? G.esc(r.store_name) : 'Без бара') +
-                    '</td><td class="num">' + G.fmtNum(r.count) + '</td></tr>';
+                    '</td><td class="num"' + S.v(r.count) + '>' + G.fmtNum(r.count) + '</td></tr>';
             });
             if (neverRow) {
                 total += neverRow;
-                html += '<tr><td class="dim td-wrap">Не купили — бар неизвестен</td><td class="num">' +
-                    G.fmtNum(neverRow) + '</td></tr>';
+                // Не бар: при сортировке остаётся внизу, над «Итого».
+                html += '<tr data-sort-pin><td class="dim td-wrap">Не купили — бар неизвестен</td>' +
+                    '<td class="num">' + G.fmtNum(neverRow) + '</td></tr>';
             }
             if (total) {
                 html += '<tr class="row-total"><td>Итого</td><td class="num">' + G.fmtNum(total) +
