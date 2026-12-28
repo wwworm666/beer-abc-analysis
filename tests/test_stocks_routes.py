@@ -761,12 +761,50 @@ def test_order_board_draft_qty_per_bar():
         assert _by_id(lig)[P_BOTTLE]['recommended'] == 8 and _by_id(lig)[P_BOTTLE]['on_order'] == 0
 
 
-def test_order_board_reconciles_with_incoming_invoice():
-    """Приход P_NEW на Лиговский 26.10.2025 закрывает заказ, отправленный до него.
+def test_reading_board_twice_does_not_consume_invoice():
+    """E03. Одна накладная на 4 шт. после двух заказов 4 и 8 в одном баре."""
+    invoice = _op(P_BOTTLE, STORE_LIG, '4.0', '10.12.2026', doc_type='INCOMING_INVOICE', incoming='true')
+    snap = _snapshot(operations=[invoice])
+    snap.update(today='2026-12-11', date_from='11.11.2026', date_to='11.12.2026')
+    for already_posted in (False, True):
+        store = _temp_order_store()
+        data = store._load()
+        data['orders'] = [
+            {'id': f'ord-{day}', 'supplier': 'Тест', 'status': 'sent',
+             'sent_at': f'2026-12-{day:02d}T10:00:00', 'items': [_order_item(P_BOTTLE, BAR_LIG, qty)]}
+            for day, qty in ((8, 4), (9, 8))]
+        if already_posted:
+            data['orders'][0].update(status='posted', posted_at='2026-12-10T10:00:00')
+            data['orders'][0]['items'][0]['posted_at'] = '2026-12-10'
+        store._save(data)
+        path = Path(store.data_file)
+        before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+        for bar in [BAR_LIG, BAR_ALL, BAR_LIG, BAR_BOL, BAR_LIG]:
+            with _patched(order_store=OrderStore(store.data_file), snapshot=snap) as client:
+                code, board = _get(client, 'order-board', bar)
+            assert code == 200, board
+            row = _by_id(board)[P_BOTTLE]
+            assert row['on_order'] == (0 if bar == BAR_BOL else 8 if already_posted else 12)
+            assert path.read_bytes() == before and path.stat().st_mtime_ns == mtime
+            if bar == BAR_BOL:
+                assert not row['needs_reconciliation'] and board['reconciliation_count'] == 0
+                continue
+            assert row['needs_reconciliation'] and row['section'] == 'decide'
+            assert row['effective_stock'] is None and row['recommended'] is None
+            assert row['reason_code'] == 'reconcile' and 'свер' in row['reason'].lower()
+            assert board['reconciliation_count'] == 1
+            assert board['ambiguous_reconciliation_count'] == int(not already_posted)
+            assert row['ambiguous_reconciliation'] == (not already_posted)
+            for order in row['open_orders']:
+                assert order['invoice_candidates'] == [{'bar': BAR_LIG, 'date': '2026-12-10', 'amount': 4.0}]
+        assert store.get_order('ord-9')['status'] == 'sent'
+        store.mark_received('ord-9', USER)
+        store.close('ord-9', USER)
+        assert store.open_quantities(BAR_LIG).get(P_BOTTLE, 0) == (0 if already_posted else 4)
 
-    Заказ от 25.10 → позиция оприходована 26.10, заказ posted, «в пути» 0.
-    Заказ от 27.10 (после накладной) остаётся открытым.
-    """
+
+def test_order_board_reports_incoming_invoice_without_posting():
+    """Приход после отправки даёт подсказку только по нужному складу."""
     store = _temp_order_store()
     data = store._load()
     data['orders'] = [
@@ -784,10 +822,11 @@ def test_order_board_reconciles_with_incoming_invoice():
         code, d = _get(c, 'order-board', BAR_LIG)
         assert code == 200, d
         it = _by_id(d)[P_NEW]
-        assert it['on_order'] == 12.0
-        assert [o['order_id'] for o in it['open_orders']] == ['after']
-    before = store.get_order('before')
-    assert before['status'] == 'posted' and before['items'][0]['posted_at'] == '2025-10-26'
+        assert it['on_order'] == 36.0 and it['needs_reconciliation']
+        before, after = it['open_orders']
+        assert before['order_id'] == 'before' and before['invoice_candidates'][0]['date'] == '2025-10-26'
+        assert after['order_id'] == 'after' and 'invoice_candidates' not in after
+    assert store.get_order('before')['status'] == 'sent'
     assert store.get_order('after')['status'] == 'sent'
     assert store.get_order('other-bar')['status'] == 'sent'   # склад Кременчугской: прихода не было
 
@@ -1198,6 +1237,45 @@ def test_only_incoming_invoice_is_not_enough():
     with _patched(snapshot=_snapshot(operations=ops), nomenclature=nom) as c:
         _, d = _get(c, 'order-board', BAR_LIG)
         assert P_ONLY_IN not in _by_id(d)
+
+
+def test_order_board_keeps_separate_draft_sources_for_same_bar():
+    store = _temp_order_store()
+    store.set_draft_items('ООО "Май"', [_order_item(P_BOTTLE, BAR_LIG, 4), _order_item(P_BOTTLE, BAR_BOL, 2)], USER)
+    store.set_draft_item('Север', _order_item(P_BOTTLE, BAR_LIG, 5), USER)
+    before = store.get_drafts()
+    with _patched(order_store=store) as c:
+        for bar in (BAR_LIG, BAR_ALL, BAR_LIG):
+            code, board = _get(c, 'order-board', bar)
+            assert code == 200, board
+            row = _by_id(board)[P_BOTTLE]
+            assert row['draft_qty'] is None and row['draft_conflict']
+            assert board['draft_conflict_count'] == board['draft_count'] == 1
+            assert [(s['supplier'], s['qty']) for s in row['draft_sources'] if s['bar'] == BAR_LIG] == [
+                ('ООО "Май"', 4), ('Север', 5)]
+        row = _by_id(_get(c, 'order-board', BAR_BOL)[1])[P_BOTTLE]
+        assert row['draft_qty'] == 2 and not row['draft_conflict']
+    assert store.get_drafts() == before
+
+
+def test_aged_invoice_does_not_add_on_order_to_shelf():
+    store = _temp_order_store()
+    data = store._load()
+    data['orders'] = [
+        {'id': 'older', 'supplier': 'Тест', 'status': 'received', 'sent_at': '2025-10-01T10:00:00',
+         'items': [_order_item(P_BOTTLE, BAR_LIG, 4)]}]
+    store._save(data)
+    before = Path(store.data_file).read_bytes()
+    with _patched(order_store=store, snapshot=_snapshot(operations=[])) as c:
+        for bar in (BAR_LIG, BAR_ALL, BAR_LIG):
+            row = _by_id(_get(c, 'order-board', bar)[1])[P_BOTTLE]
+            assert row['on_order'] == 4 and row['stock'] >= 4 and row['needs_reconciliation']
+            assert row['effective_stock'] is None and row['recommended'] is None
+            assert row['open_orders'][0]['history_incomplete']
+            assert not row['ambiguous_reconciliation'] and 'период' in row['reason'].lower()
+        other = _by_id(_get(c, 'order-board', BAR_BOL)[1])[P_BOTTLE]
+        assert other['on_order'] == 0 and not other['needs_reconciliation']
+    assert before == Path(store.data_file).read_bytes()
 
 
 if __name__ == '__main__':

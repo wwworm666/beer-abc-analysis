@@ -100,6 +100,15 @@ _TRUE_WORDS = {'1', 'true', 'yes', 'on', 'да'}
 _FALSE_WORDS = {'', '0', 'false', 'no', 'off', 'нет', 'none', 'null'}
 
 
+class SupplierConflict(RuntimeError):
+    """Сохранение поверх другой правки требует решения пользователя."""
+
+    def __init__(self, message, conflicts=None):
+        super().__init__(message)
+        self.conflicts = conflicts or {}
+
+
+
 class SupplierDirectoryUnavailable(RuntimeError):
     """Файл справочника есть, но прочитать его нельзя: писать поверх запрещено."""
 
@@ -387,16 +396,25 @@ class SupplierDirectory:
                 raise ValueError(f'Написание «{a}» уже принадлежит поставщику «{taken[key]}»')
 
     def _mutate(self, name: str, fields: dict, user: Optional[dict], rename_to: Optional[str],
-                extra_aliases: Iterable[str] = ()) -> dict:
+                extra_aliases: Iterable[str] = (), *, expected=_MISSING) -> dict:
         """Общий read-modify-write под блокировкой для upsert и add_alias."""
         with self._lock, file_lock(self._lock_path):
             suppliers = self._load(strict=True)
             existing_key = self._find_key(suppliers, name)
             base = suppliers.pop(existing_key) if existing_key else None
+            if extra_aliases and not base:
+                raise KeyError(name)
+            if expected is not _MISSING:
+                if (not isinstance(expected, dict) or set(expected) != set(fields)
+                        or any(value is None for value in expected.values())):
+                    raise ValueError('В expected нужны исходные значения всех изменяемых полей')
+                if not base or existing_key != clean_name(name):
+                    raise SupplierConflict('Поставщик удалён или переименован. Обновите справочник.')
             new_name = clean_name(rename_to) if rename_to else (existing_key or name)
             merged_fields = dict(fields)
-            aliases = list(merged_fields.get('aliases') if merged_fields.get('aliases') is not None
-                           else (base or {}).get('aliases') or [])
+            # Строка старой формы — список через запятую, а не последовательность букв.
+            aliases = _aliases(merged_fields.get('aliases') if merged_fields.get('aliases') is not None
+                               else (base or {}).get('aliases'))
             aliases.extend(extra_aliases)
             # Переименование: старое имя остаётся написанием, чтобы категория iiko,
             # из которой поставщик заведён, не отвалилась в «по умолчанию».
@@ -404,6 +422,18 @@ class SupplierDirectory:
                 aliases.append(existing_key)
             merged_fields['aliases'] = aliases
             record = make_record(new_name, merged_fields, base)
+            if expected is not _MISSING:
+                initial = make_record(existing_key, expected, base)
+                conflicts = {
+                    key: {'current': base[key], 'proposed': record[key]}
+                    for key in expected if base[key] != initial[key] and base[key] != record[key]
+                }
+                if conflicts:
+                    raise SupplierConflict('Эти поля уже изменились. Сравните значения.', conflicts)
+                # Повтор уже применённых полей после потери ответа. Не меняем
+                # автора и время, но первое сохранение стартового набора нужно.
+                if self.is_stored() and all(base.get(key) == value for key, value in record.items()):
+                    return base
             self._check_unique(suppliers, record)
             record['updated_at'] = _now()
             record['updated_by'] = _user_login(user)
@@ -411,10 +441,11 @@ class SupplierDirectory:
             self._save(suppliers)
         return record
 
-    def upsert(self, name: str, fields: dict, user: Optional[dict], rename_to: Optional[str] = None) -> dict:
+    def upsert(self, name: str, fields: dict, user: Optional[dict], rename_to: Optional[str] = None,
+               *, expected=_MISSING) -> dict:
         """Создать или обновить поставщика; rename_to переименовывает (алиасы и старое
         имя сохраняются). Переименовать в чужое имя или написание нельзя (ValueError)."""
-        return self._mutate(name, fields, user, rename_to)
+        return self._mutate(name, fields, user, rename_to, expected=expected)
 
     def delete(self, name: str) -> bool:
         with self._lock, file_lock(self._lock_path):
@@ -429,8 +460,6 @@ class SupplierDirectory:
     def add_alias(self, name: str, alias: str, user: Optional[dict]) -> dict:
         """Добавить написание; слияние со списком делается под блокировкой, а не
         снаружи (два управляющих одновременно не теряют алиасы друг друга)."""
-        if self._find_key(self._load(), name) is None:
-            raise KeyError(name)
         return self._mutate(name, {}, user, None, extra_aliases=[alias])
 
 

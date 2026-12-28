@@ -551,7 +551,7 @@ def test_source_error_does_not_wipe_snapshot():
         ms._call_source = lambda app, view, df, dt: ({}, 'error')
         report = ms.build_month(None, '2026-08', tag='test')
         assert report['written'] is False
-        assert 'sboyn' in (report['error'] or '')
+        assert 'Премии' in report['error'] and 'KPI' in report['error']
 
         after = ms.read_month('2026-08')
         assert after['_refreshed_at'] == before['_refreshed_at']

@@ -65,6 +65,10 @@
         .banner { padding: 12px 16px; border-radius: 6px; margin-bottom: 16px; font-size: 13px; }
         .banner.error { background: rgba(239, 68, 68, 0.12); color: #991b1b; }
         .banner.info { background: rgba(59, 130, 246, 0.10); color: var(--text-primary); }
+        .supplier [data-role="conflict"] { margin-top: 12px; overflow-wrap: anywhere; }
+        .supplier [data-role="conflict"] p { margin: 6px 0; white-space: pre-wrap; }
+        [data-theme="dark"] .supplier [data-role="conflict"],
+        [data-theme="dark"] .supplier .status.error { color: #fecaca; }
         .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
         .toolbar input[type="text"] { min-width: 220px; }
         @media (max-width: 640px) {
@@ -132,7 +136,11 @@
             });
             let payload = {};
             try { payload = await response.json(); } catch (e) { payload = {}; }
-            if (!response.ok) throw new Error(payload.error || ('Ошибка ' + response.status));
+            if (!response.ok) {
+                const error = new Error(payload.error || ('Ошибка ' + response.status));
+                if (response.status === 409) error.conflicts = payload.conflicts;
+                throw error;
+            }
             return payload;
         }
         function fmtDateTime(iso) {
@@ -151,38 +159,25 @@
             }
         }
 
-        // Несохранённые правки в других карточках переживают перерисовку после любого сохранения
-        function collectDirty() {
-            const dirty = {};
-            document.querySelectorAll('.supplier.dirty').forEach(card => { dirty[card.dataset.name] = readCard(card); });
-            return dirty;
-        }
-        function restoreDirty(dirty) {
-            Object.entries(dirty).forEach(([name, values]) => {
-                const card = [...document.querySelectorAll('.supplier')].find(c => c.dataset.name === name);
-                if (!card) return;
-                card.querySelector('[data-field="aliases"]').value = values.aliases;
-                card.querySelector('[data-field="lead_time_days"]').value = values.lead_time_days;
-                card.querySelector('[data-field="pack_size"]').value = values.pack_size;
-                card.querySelector('[data-field="min_order_sum"]').value = values.min_order_sum;
-                card.querySelector('[data-field="min_order_scope"]').value = values.min_order_scope;
-                card.querySelectorAll('input[data-field="weekday"]').forEach(i => { i.checked = values.delivery_weekdays.includes(parseInt(i.value)); });
-                card.querySelector('[data-field="self_pickup"]').checked = values.self_pickup;
-                card.querySelector('[data-field="note"]').value = values.note;
-                card.classList.add('dirty');
-                setStatus(card, 'Есть несохранённые правки', '');
+        function render(savedName) {
+            // У несохранённой карточки остаётся её исходная версия, даже если
+            // сохранение соседней карточки уже вернуло более свежий справочник.
+            const dirty = new Map();
+            document.querySelectorAll('.supplier.dirty').forEach(card => {
+                if (card.dataset.name !== savedName) dirty.set(card.dataset.name, card);
             });
-        }
-
-        function render(keepName) {
-            const dirty = collectDirty();
-            if (keepName) delete dirty[keepName];
             const box = document.getElementById('suppliers');
             box.innerHTML = '';
             document.getElementById('stored-status').textContent = data.stored
                 ? '' : 'Показан стартовый набор из кода: он сохранится в файл при первом изменении.';
-            data.suppliers.forEach(s => box.appendChild(supplierCard(s)));
-            restoreDirty(dirty);
+            data.suppliers.forEach(s => {
+                box.appendChild(dirty.get(s.name) || supplierCard(s));
+                dirty.delete(s.name);
+            });
+            dirty.forEach(card => {
+                setStatus(card, 'Поставщик удалён или переименован. Скопируйте правки и обновите страницу.', 'error');
+                box.appendChild(card);
+            });
             renderUnmapped();
         }
 
@@ -231,11 +226,18 @@
                     <button class="btn btn-danger" data-action="delete">Удалить</button>
                     <span class="status" data-role="status"></span>
                 </div>
+                <div class="banner error" role="alert" data-role="conflict" tabindex="-1" hidden></div>
             `;
+            card.original = {...s};
+            card.initial = readCard(card);
+            function markDirty() {
+                card.classList.add('dirty');
+                setStatus(card, 'Есть несохранённые правки', '');
+                card.querySelector('[data-role="conflict"]').hidden = true;
+            }
             card.querySelectorAll('input, textarea, select').forEach(el => {
-                // select шлёт change, а не input: без этого выбор «на весь заказ» не считался бы правкой
-                el.addEventListener('input', () => card.classList.add('dirty'));
-                el.addEventListener('change', () => card.classList.add('dirty'));
+                el.addEventListener('input', markDirty);
+                el.addEventListener('change', markDirty);
             });
             card.querySelector('[data-action="save"]').addEventListener('click', () => saveSupplier(card));
             card.querySelector('[data-action="rename"]').addEventListener('click', () => renameSupplier(card));
@@ -262,16 +264,96 @@
             el.className = 'status ' + (kind || '');
         }
 
+        const fieldLabels = {
+            aliases: 'Написания', lead_time_days: 'Срок поставки', pack_size: 'Кратность',
+            min_order_sum: 'Минимальный заказ', min_order_scope: 'Охват минимума',
+            delivery_weekdays: 'Дни доставки', self_pickup: 'Самовывоз', note: 'Заметка',
+        };
+
+        function displayValue(field, value) {
+            if (field === 'delivery_weekdays') return value.map(day => WEEKDAYS[day]).join(', ');
+            if (field === 'self_pickup') return value ? 'да' : 'нет';
+            if (field === 'min_order_scope') return value === 'bar' ? 'на бар' : 'на весь заказ';
+            return (Array.isArray(value) ? value.join(', ') : String(value)) || 'пусто';
+        }
+
+        function setField(card, key, value) {
+            if (key === 'delivery_weekdays') {
+                card.querySelectorAll('[data-field="weekday"]').forEach(el => { el.checked = value.includes(Number(el.value)); });
+            } else {
+                const el = card.querySelector('[data-field="' + key + '"]');
+                if (key === 'self_pickup') el.checked = value;
+                else el.value = Array.isArray(value) ? value.join(', ') : value;
+            }
+        }
+
+        function showConflict(card, conflicts, extra) {
+            const box = card.querySelector('[data-role="conflict"]');
+            box.innerHTML = '<strong>Проверьте изменения перед сохранением</strong>';
+            for (const [key, values] of Object.entries(conflicts)) {
+                const line = document.createElement('p');
+                line.textContent = fieldLabels[key] + ' · сейчас ' + displayValue(key, values.current)
+                    + ' · у вас ' + displayValue(key, values.proposed);
+                box.appendChild(line);
+            }
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+            actions.innerHTML = '<button type="button" class="btn btn-secondary" data-action="keep-current">Принять текущие</button>'
+                + '<button type="button" class="btn" data-action="keep-mine">Сохранить мои</button>';
+            box.appendChild(actions);
+            function resolve(keepMine) {
+                const mine = readCard(card);
+                for (const [key, changes] of Object.entries(conflicts)) {
+                    card.original[key] = changes.current;
+                    setField(card, key, changes.current);
+                    card.initial[key] = readCard(card)[key];
+                    if (keepMine) setField(card, key, mine[key]);
+                }
+                box.hidden = true;
+                if (keepMine) saveSupplier(card, extra);
+                else setStatus(card, 'Текущие значения приняты. Проверьте остальные поля перед сохранением.', '');
+            }
+            actions.querySelector('[data-action="keep-current"]').onclick = () => resolve(false);
+            actions.querySelector('[data-action="keep-mine"]').onclick = () => resolve(true);
+            box.hidden = false;
+            box.focus();
+        }
+
         async function saveSupplier(card, extra) {
             const name = card.dataset.name;
+            if (card.getAttribute('aria-busy') === 'true') return;
+            const body = {expected: {}, ...extra};
+            for (const [key, value] of Object.entries(readCard(card))) {
+                if (JSON.stringify(value) === JSON.stringify(card.initial[key])) continue;
+                // Массив понятен и прежнему серверу, который делил строку на буквы.
+                body[key] = key === 'aliases'
+                    ? value.split(/[\n;,]/).map(item => item.trim()).filter(Boolean) : value;
+                body.expected[key] = card.original[key];
+            }
+            // Первое явное сохранение стартового набора оставляем доступным
+            // даже без изменений. В запросе только проверка существования записи.
+            showBanner('');
+            if (data.stored && !Object.keys(body.expected).length && !body.rename_to) {
+                card.classList.remove('dirty');
+                setStatus(card, 'Нет изменений', '');
+                return;
+            }
+            const controls = card.querySelectorAll('input, textarea, select, button');
+            card.setAttribute('aria-busy', 'true');
+            controls.forEach(el => { el.disabled = true; });
+            card.querySelector('[data-role="conflict"]').hidden = true;
             try {
-                data = await api('PUT', '/api/suppliers/' + encodeURIComponent(name), Object.assign(readCard(card), extra || {}));
+                data = await api('PUT', '/api/suppliers/' + encodeURIComponent(name), body);
                 render(name);
                 let text = 'Сохранено: ' + (data.supplier ? data.supplier.name : name);
                 if (data.orders_renamed) text += '. Черновики и заказы переименованы: ' + data.orders_renamed;
                 showBanner(data.warning ? text + '. ' + data.warning : text, data.warning ? 'error' : 'info');
             } catch (error) {
                 setStatus(card, error.message, 'error');
+                if (error.conflicts && Object.keys(error.conflicts).length) showConflict(card, error.conflicts, extra);
+            } finally {
+                controls.forEach(el => { el.disabled = false; });
+                card.removeAttribute('aria-busy');
             }
         }
         async function renameSupplier(card) {
@@ -284,7 +366,7 @@
             if (!confirm('Удалить поставщика «' + name + '»? Его позиции на странице заказа получат срок по умолчанию.')) return;
             try {
                 data = await api('DELETE', '/api/suppliers/' + encodeURIComponent(name));
-                render();
+                render(name);
                 showBanner('Удалён: ' + name, 'info');
             } catch (error) {
                 setStatus(card, error.message, 'error');

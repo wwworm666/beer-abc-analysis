@@ -2,8 +2,8 @@
 
 Заказ — серверная сущность (core/order_store.py): общий черновик на всех
 управляющих, история отправленных заказов, статусы «отправлено» → «приехало»
-→ «оприходовано» (последний ставится автоматически по приходной накладной
-iiko при пересчёте доски заказа, см. routes/stocks.get_order_board).
+→ «оприходовано». Чтение доски отмечает возможные приходы в iiko для
+ручной сверки. Статус заказа от этого не меняется.
 
 Черновик хранится по поставщикам: одна карточка = одно сообщение в чат
 поставщику по всем барам сразу. Бар в черновике обязателен и должен быть
@@ -45,7 +45,8 @@ from flask import Blueprint, jsonify, request
 
 from core import msk_time
 from core.auth_guard import current_user
-from core.order_store import (DEFAULT_HISTORY_DAYS, ALL_STATUSES, MAX_QTY, OrderStoreUnavailable,
+from core.order_store import (DEFAULT_HISTORY_DAYS, ALL_STATUSES, MAX_QTY, DraftConflict,
+                              OrderStoreUnavailable, conflicting_sources, draft_sources,
                               get_order_store, order_text, overdue_days, unmatched_days)
 from core.purchase_price import line_sum
 from core.supplier_calendar import ORDER_OVERDUE_GRACE_DAYS, next_delivery_date
@@ -81,6 +82,8 @@ def _store_guard(view):
     def wrapper(*args, **kwargs):
         try:
             return view(*args, **kwargs)
+        except DraftConflict as e:
+            return _error(str(e), 409, code='draft_conflict', conflicting_sources=e.sources)
         except OrderStoreUnavailable as e:
             return _error(str(e), 503, code='orders_unavailable')
     return wrapper
@@ -112,7 +115,12 @@ def _validate_item(raw: dict) -> dict:
     kind = raw.get('kind') or None
     if kind is not None and kind not in ALLOWED_KINDS:
         raise ValueError(f'kind должен быть одним из {", ".join(ALLOWED_KINDS)}')
+    if 'source_qty' in raw:
+        previous = raw['source_qty']
+        if (type(previous) not in (int, float) or not 0 < previous <= MAX_QTY):
+            raise ValueError('source_qty должно быть исходным положительным количеством')
     return {
+        **({'source_qty': raw['source_qty']} if 'source_qty' in raw else {}),
         'product_id': product_id,
         'bar': bar,
         'qty': qty,
@@ -217,7 +225,13 @@ def _draft_view(draft: dict) -> dict:
 
 
 def _drafts_response(store):
-    drafts = [_draft_view(d) for d in store.get_drafts().values()]
+    saved = store.get_drafts()
+    sources = draft_sources(saved)
+    drafts = []
+    for draft in saved.values():
+        view = _draft_view(draft)
+        view['conflicting_sources'] = conflicting_sources(draft, sources)
+        drafts.append(view)
     drafts.sort(key=lambda d: d['supplier'] or '')
     return jsonify({'drafts': drafts, 'bars': list(BARS)})
 
@@ -240,7 +254,8 @@ def set_draft_item():
     except ValueError as e:
         return _error(str(e))
     store = get_order_store()
-    store.set_draft_item(_canonical_supplier(supplier), item, current_user())
+    target = supplier if 'source_qty' in item else _canonical_supplier(supplier)
+    store.set_draft_groups({target: [item]}, current_user())
     return _drafts_response(store)
 
 
@@ -261,11 +276,10 @@ def set_draft_batch():
             item = _validate_item(raw)
         except ValueError as e:
             return _error(f'позиция {idx}: {e}')
-        by_supplier.setdefault(_canonical_supplier(supplier), []).append(item)
+        target = supplier if 'source_qty' in item else _canonical_supplier(supplier)
+        by_supplier.setdefault(target, []).append(item)
     store = get_order_store()
-    user = current_user()
-    for supplier, items in by_supplier.items():
-        store.set_draft_items(supplier, items, user)
+    store.set_draft_groups(by_supplier, current_user())
     return _drafts_response(store)
 
 
@@ -302,7 +316,8 @@ def send_order():
     note = body.get('note')
     store = get_order_store()
     try:
-        order = store.send(supplier, current_user(), expected_at=expected_at, note=note)
+        order = store.send(supplier, current_user(), expected_at=expected_at, note=note,
+                           confirmed_sources=body.get('confirmed_sources'))
     except ValueError as e:
         return _error(str(e), 409)
     return jsonify({'order': _with_text(order)})

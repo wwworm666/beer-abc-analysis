@@ -200,7 +200,7 @@ def api_me():
             'running': bool(me_snapshot.get_progress().get('running')),
             'cooldown_left_sec': me_snapshot.cooldown_left_sec(),
             'cooldown_min': me_snapshot.COOLDOWN_MIN,
-            'last_error': me_snapshot.read_refresh_state().get('last_error'),
+            'last_error': (me_snapshot.read_refresh_state().get('month_errors') or {}).get(month),
         },
     }
     if viewing is not None:

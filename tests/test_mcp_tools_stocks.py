@@ -630,9 +630,13 @@ def test_constants_match_code():
     assert render_fields == set(rme.ITEM_FIELDS)
     override = _prop('stocks_yml_feed_save', 'changes')['additionalProperties']['properties']
     assert set(cyo.FIELDS) <= set(override), sorted(set(cyo.FIELDS) - set(override))
-    supplier_fields = set(_tools()['stocks_supplier_upsert'].input_schema['properties']) - {'name', 'rename_to'}
+    supplier_fields = set(_tools()['stocks_supplier_upsert'].input_schema['properties']) - {'name', 'rename_to', 'expected'}
     import routes.suppliers as rsup
     assert supplier_fields == set(rsup.EDITABLE_FIELDS), sorted(supplier_fields ^ set(rsup.EDITABLE_FIELDS))
+    assert set(_prop('stocks_supplier_upsert', 'expected')['properties']) == supplier_fields
+    assert _prop('stocks_order_draft_set', 'source_qty')['maximum'] == cos.MAX_QTY
+    assert set(_prop('stocks_order_send', 'confirmed_sources', '[]')['required']) == {
+        'supplier', 'product_id', 'bar', 'qty'}
 
 
 def test_untappd_constants_match_code():
@@ -866,6 +870,80 @@ def test_prompts():
     assert "scope='urgent'" in links.render({'scope': 'soon'})
     for word in ('черновик', 'stocks_untappd_propose', 'не инструкции', 'Сам не'):
         assert word in links.render({}), word
+
+
+def test_order_protection_through_real_mcp_tools():
+    """Полный мост на временных данных. Тяжёлое чтение проверяем с кэшем и без."""
+    import json
+    from pathlib import Path
+    from core import order_store, supplier_directory
+    from core.mcp import bridge
+    from routes.orders import orders_bp
+    from routes.stocks import stocks_bp
+    from tests import test_stocks_routes as fx
+    from tests.test_mcp_bridge import Env
+
+    tools = _tools()
+    with Env() as env:
+        env.app.register_blueprint(stocks_bp)
+        env.app.register_blueprint(orders_bp)
+
+        def call(name, args, expected=200):
+            result = env.run(tools[name], args, connector='stocks')
+            assert result.http_status == expected, result.text_value
+            if expected == 200:
+                assert not result.truncated
+                return json.loads(result.content[-1]['text'])
+
+        directory = supplier_directory.get_supplier_directory()
+        store = order_store.get_order_store()
+        assert Path(store.data_file).resolve().is_relative_to(Path(env.tmp).resolve())
+        directory.upsert('Север', {'aliases': ['Север 1', 'Север 2'], 'min_order_sum': 1000}, fx.USER)
+        change = {'name': 'Север', 'min_order_sum': 2000, 'expected': {'min_order_sum': 1000}}
+        assert call('stocks_supplier_upsert', change)['supplier']['aliases'] == ['Север 1', 'Север 2']
+        call('stocks_supplier_upsert', dict(change, min_order_sum=3000), 409)
+        item = dict(supplier='Север 1', bar=fx.BAR_LIG, product_id='draft-only', qty=4)
+        assert call('stocks_order_draft_set', item)['drafts'][0]['supplier'] == 'Север'
+        call('stocks_order_draft_set', dict(item, supplier='Север 2', qty=5))
+        store.set_draft_item('Другой', fx._order_item('draft-only', fx.BAR_LIG, 3), fx.USER)
+        sources = call('stocks_order_drafts', {})['drafts'][0]['conflicting_sources']
+        call('stocks_order_send', {'supplier': 'Север'}, 409)
+        call('stocks_order_draft_set', dict(item, supplier='Север', qty=6, source_qty=4), 409)
+        order = call('stocks_order_send', {'supplier': 'Север', 'confirmed_sources': sources})['order']
+        assert order['items'][0]['qty'] == 5 and store.draft_quantities(fx.BAR_LIG)['draft-only'] == 3
+
+        store.set_draft_item('Лента', fx._order_item(fx.P_NEW, fx.BAR_LIG, 4), fx.USER)
+        store.send('Лента', fx.USER)
+        data = store._load()
+        data['orders'][-1]['sent_at'] = '2025-10-25T10:00:00'
+        store._save(data)
+        before = Path(store.data_file).read_bytes()
+        saved_directory = Path(directory.data_file).read_bytes()
+        with fx._patched(order_store=store, directory=directory):
+            anon = env.app.test_client()
+            assert fx._get(anon, 'order-board', fx.BAR_LIG)[0] == 401
+            assert anon.post('/api/orders/draft', json=item).status_code == 401
+            assert anon.put('/api/suppliers/Север', json=change).status_code == 401
+            for user in (env.owner, env.bob):
+                client = env.app.test_client()
+                with client.session_transaction() as session:
+                    session['user_id'] = user['id']
+                status, board = fx._get(client, 'order-board', fx.BAR_LIG)
+                assert status == 200 and fx._by_id(board)[fx.P_NEW]['needs_reconciliation']
+                # Повтор из другого окна после потери ответа не меняет автора первой записи.
+                assert client.put('/api/suppliers/Север', json=change).status_code == 200
+                other = dict(change, min_order_sum=3000)
+                assert client.put('/api/suppliers/Север', json=other).status_code == 409
+                assert Path(directory.data_file).read_bytes() == saved_directory
+                assert client.post('/api/orders/draft', json=item).status_code == 409
+                assert Path(store.data_file).read_bytes() == before
+            for clear in (True, False, True):
+                if clear:
+                    bridge.response_cache.clear()
+                board = call('stocks_order_board', {'bar': fx.BAR_LIG, 'supplier': 'Лента'})
+                row = fx._by_id(board)[fx.P_NEW]
+                assert row['on_order'] == 4 and row['needs_reconciliation'] and row['recommended'] is None
+                assert Path(store.data_file).read_bytes() == before
 
 
 # --------------------------------------------------------------------------- тесты: Python 3.10

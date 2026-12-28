@@ -358,6 +358,16 @@
         .ob-reason.near_expiry { color: #b45309; }
         .ob-reason.in_transit, .ob-reason.enough, .ob-reason.no_movement, .ob-reason.slow { color: var(--text-secondary); }
         .ob-order { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+        .draft-conflict {
+            flex-basis: 100%; padding: 8px; margin: 6px 0; white-space: normal;
+            overflow-wrap: anywhere; font-size: 13px; line-height: 1.45;
+            background: #fff7ed; color: #92400e; border-radius: 6px;
+        }
+        .draft-conflict button { display: block; margin-top: 6px; }
+        [data-theme="dark"] .draft-conflict,
+        [data-theme="dark"] #ob-orders-warning .ob-banner.error {
+            background: rgba(245, 158, 11, .16); color: #ffedd5;
+        }
         .ob-order input[type="number"] { width: 72px; padding: 6px 8px; }
         .ob-take { padding: 5px 10px; font-size: 12px; white-space: nowrap; }
         .ob-detail td { background: var(--bg-tertiary); font-size: 12px; line-height: 1.6; color: var(--text-secondary); }
@@ -873,7 +883,7 @@
                             Окно — 30 полных дней и неполный сегодняшний (сегодня − 30 дней … сегодня), даты — в строке над доской;
                             для товара, которого в начале окна не было, — с первого прихода.
                             Перемещения между барами в расход не входят: это редкая внутренняя ситуация, а не спрос (показаны отдельной строкой в подробностях).
-                            <br><strong>В пути</strong> = отправленные поставщику заказы, ещё не оприходованные в iiko (вкладка «К отправке»).
+                            <br><strong>В пути</strong> — открытые заказы. Если есть похожий приход в iiko, сверьте его с заказом во вкладке «К отправке».
                             <br><strong>Не заказываем</strong>: партия истекает раньше 14 дней; без движения за окно расхода; реже одной продажи в неделю;
                             сорт, которого нет в остатках и расхода по нему больше недели не было (вышел из ротации).
                             <br><strong>Минус в остатке</strong> — товара на полке нет: заказываем полную цель от нуля, а сам минус проверяем в учёте.
@@ -892,14 +902,14 @@
                         <button class="chip" data-kind="kitchen" onclick="setKind('kitchen')">Кухня</button>
                     </div>
                     <label class="ob-toggle"><input type="checkbox" id="ob-show-all" onchange="renderOrderBoard()"> показать и то, чего хватает</label>
-                    <button class="btn btn-secondary btn-small" onclick="applyAllRecommendations()">Взять все рекомендации</button>
+                    <button class="btn btn-secondary btn-small" data-action="take-all" onclick="applyAllRecommendations()">Взять все рекомендации</button>
                     <a class="btn btn-secondary btn-small" href="/suppliers" style="text-decoration: none;">Поставщики</a>
                 </div>
                 <div class="ob-note" id="ob-note" hidden>
                     <span>С 11.09 «нужно» считается до поставки, следующей за ближайшей (раньше — только до ближайшей): рекомендации стали больше, особенно перед выходными. Подробнее в «Как считается».</span>
                     <button class="btn btn-secondary" onclick="dismissNote()">Понятно</button>
                 </div>
-                <div id="ob-orders-warning"></div>
+                <div id="ob-orders-warning" role="status"></div>
                 <div id="ob-groups"></div>
                 <details class="ob-idle" id="ob-idle">
                     <summary id="ob-idle-summary">Без движения или редко</summary>
@@ -999,9 +1009,9 @@
             <div class="card">
                 <h2>В пути</h2>
                 <p style="font-size: 12px; color: var(--text-secondary); line-height: 1.5;">
-                    Отправленные заказы до оприходования в iiko. «Приехало» отмечают при приёмке; «Оприходовано» ставится само,
-                    когда бухгалтерия проведёт приходную накладную по товару и складу бара. Дата поставки ориентировочная:
-                    задержка на один-два дня не считается проблемой.
+                    «Приехало» отмечают при приёмке. Сверьте количество по каждому бару с накладной в iiko.
+                    Один приход может подходить к нескольким заказам. Просмотр доски не закрывает заказы.
+                    Закрывайте заказ вручную, только когда проверили все его позиции.
                 </p>
                 <div id="order-open"></div>
             </div>
@@ -1279,7 +1289,7 @@
 
         function rowVisible(item, showAll) {
             if (item.section === 'decide') return true;
-            if (draftQtyFor(item.product_id, orderBoardData.bar) > 0) return true;
+            if (hasDraft(item, orderBoardData.bar)) return true;
             return showAll && item.section === 'ok';
         }
 
@@ -1298,7 +1308,11 @@
             const warning = document.getElementById('ob-orders-warning');
             warning.innerHTML = ordersUnavailable
                 ? `<div class="ob-banner error"><span>Файл заказов недоступен: «в пути» и черновик не учтены, добавлять в заказ пока нельзя. ${escapeHtml(data.orders_error || '')}</span></div>`
-                : '';
+                : data.reconciliation_count > 0
+                    ? `<div class="ob-banner error"><span>Сверьте с накладными позиции в пути (${Number(data.reconciliation_count)}).
+                        До сверки по ним нет рекомендации.</span>
+                        <button class="btn btn-secondary btn-small" type="button" onclick="switchTab('order'); document.getElementById('order-open').scrollIntoView()">К открытым заказам</button></div>`
+                    : '';
             const note = document.getElementById('ob-note');
             let dismissed = false;
             try { dismissed = localStorage.getItem(NOTE_STORAGE_KEY) === '1'; } catch (e) { dismissed = false; }
@@ -1311,7 +1325,7 @@
             // Группы по поставщику: срочность группы = лучшая срочность среди строк к решению
             const groups = new Map();
             filtered.forEach(item => {
-                if (item.section === 'idle' && draftQtyFor(item.product_id, bar) <= 0) return;
+                if (item.section === 'idle' && !hasDraft(item, bar)) return;
                 if (!rowVisible(item, showAll)) return;
                 let g = groups.get(item.supplier);
                 if (!g) {
@@ -1339,7 +1353,7 @@
             ordered.forEach(g => box.appendChild(groupCard(g, bar)));
 
             // Свёрнутый блок: без движения / редко (никогда не «Норма» и никогда не исчезает)
-            const idle = filtered.filter(i => i.section === 'idle' && draftQtyFor(i.product_id, bar) <= 0)
+            const idle = filtered.filter(i => i.section === 'idle' && !hasDraft(i, bar))
                 .sort((a, b) => a.supplier.localeCompare(b.supplier, 'ru') || a.name.localeCompare(b.name, 'ru'));
             document.getElementById('ob-idle-summary').textContent = 'Без движения или редко (' + idle.length + ')';
             const idleBox = document.getElementById('ob-idle-list');
@@ -1366,7 +1380,9 @@
                     + (ms.min_order_scope === 'order' ? ' на весь заказ' : ' на бар'));
             }
             let minLine = '';
-            if (ms && ms.min_order_sum > 0 && ms.applies) {
+            if (ms && ms.min_order_sum > 0 && ms.needs_reconciliation) {
+                minLine = '<div class="ob-min-order">Добор до минимума приостановлен до сверки прихода.</div>';
+            } else if (ms && ms.min_order_sum > 0 && ms.applies) {
                 if (ms.extra_days > 0) {
                     minLine = '<div class="ob-min-order filled">Набрано до минимума: считаем запас на '
                         + ms.extra_days + ' дн. вперёд, рекомендации на ' + fmtMoney(ms.sum)
@@ -1467,7 +1483,8 @@
                         <div class="ob-order">
                             <input type="number" min="0" step="any" value="0" placeholder="0"
                                 data-product-id="${escapeHtml(item.product_id)}" data-bar="${escapeHtml(bar)}"
-                                data-recommended="${item.recommended}" aria-label="Заказать ${escapeHtml(item.name)}">
+                                data-supplier="${escapeHtml(item.supplier)}"
+                                data-recommended="${item.recommended ?? ''}" aria-label="Заказать ${escapeHtml(item.name)}">
                             <span style="font-size: 12px; color: var(--text-secondary);">${escapeHtml(item.unit)}</span>
                             ${canTake ? `<button class="btn btn-secondary btn-small ob-take" type="button" data-take="${item.recommended}">Взять ${escapeHtml(takeLabel(item))}</button>` : ''}
                         </div>
@@ -1564,14 +1581,25 @@
             const shelfNote = item.stock < 0
                 ? ` (в iiko ${fmtQty(item.stock)}: полка пустая, проверьте учёт)`
                 : (item.no_stock_row ? ' (строки остатка в iiko нет)' : '');
-            lines.push(`<strong>Есть</strong> ${fmtQty(item.shelf_stock)} ${u}${shelfNote}` + (item.on_order > 0 ? ` + в пути ${fmtQty(item.on_order)} = ${fmtQty(item.effective_stock)}` : '')
-                + (item.recommended > 0
-                    ? ` → <strong>заказать ${fmtQty(item.recommended)}</strong>`
-                      + (item.keg_liters && item.kegs
-                          ? ` (${item.kegs} ${kegWord(item.kegs)} по ${fmtQty(item.keg_liters)} л)`
-                          : (item.pack_size > 1 ? ` (упаковка ${fmtQty(item.pack_size)})` : ''))
-                      + `, приедет ${fmtDateHtml(item.expected_delivery)}`
-                    : ' → заказывать не нужно'));
+            if (item.needs_reconciliation) {
+                const matches = (item.open_orders || []).flatMap(o => o.invoice_candidates || []);
+                const labels = new Set(matches.map(c => fmtDateHtml(c.date) + ', ' + escapeHtml(c.bar)
+                    + ' — ' + invoiceAmount(c, u)));
+                if ((item.open_orders || []).some(o => o.history_incomplete)) labels.add('заказ старше периода операций');
+                if (item.ambiguous_reconciliation) labels.add('один приход подходит к нескольким заказам');
+                lines.push(`<strong>На полке</strong> ${fmtQty(item.shelf_stock)} ${u}${shelfNote}. В пути ${fmtQty(item.on_order)} ${u}.`);
+                lines.push('<strong>Сверьте приход в iiko</strong> · ' + [...labels].join(' · ')
+                    + '. Товар уже мог попасть в остаток. Количество к заказу нужно проверить вручную.');
+            } else {
+                lines.push(`<strong>Есть</strong> ${fmtQty(item.shelf_stock)} ${u}${shelfNote}` + (item.on_order > 0 ? ` + в пути ${fmtQty(item.on_order)} = ${fmtQty(item.effective_stock)}` : '')
+                    + (item.recommended > 0
+                        ? ` → <strong>заказать ${fmtQty(item.recommended)}</strong>`
+                          + (item.keg_liters && item.kegs
+                              ? ` (${item.kegs} ${kegWord(item.kegs)} по ${fmtQty(item.keg_liters)} л)`
+                              : (item.pack_size > 1 ? ` (упаковка ${fmtQty(item.pack_size)})` : ''))
+                          + `, приедет ${fmtDateHtml(item.expected_delivery)}`
+                        : ' → заказывать не нужно'));
+            }
             const byType = Object.entries(item.consumption_by_type || {});
             const breakdown = byType.length
                 ? byType.map(([k, v]) => (DOC_TYPE_LABELS[k] || k) + ' ' + fmtQty(v)).join(', ')
@@ -1621,11 +1649,17 @@
 
         async function takeRecommendations(items, bar) {
             if (!canOrderFor(bar)) { alert('Выберите конкретный бар: заказ приезжает на склад бара'); return; }
-            const payload = items.filter(it => it.recommended > 0).map(it => draftPayload(it, it.recommended, bar));
+            const candidates = items.filter(it => it.recommended > 0);
+            if (ordersUnavailable || candidates.some(it => draftMismatch(draftSourcesFor(it.product_id, bar), it.supplier))) {
+                alert('Проверьте черновики во вкладке «К отправке». Рекомендации не применены.');
+                return;
+            }
+            const payload = candidates.map(it => draftPayload(it, it.recommended, bar));
             if (payload.length === 0) { alert('Нет позиций с рекомендацией'); return; }
             try {
                 await draftRequest('POST', '/api/orders/draft/batch', {items: payload});
             } catch (error) {
+                if (error.code === 'draft_conflict') await loadDrafts();
                 alert('Не удалось положить в заказ: ' + error.message);
             }
         }
@@ -2117,12 +2151,31 @@
         // во «Фасовке» и «Меню кухни» пишут в него сразу (одна позиция — один POST).
         let draftsData = [];        // GET /api/orders/draft → drafts[]
         let ordersData = [];        // GET /api/orders → orders[]
-        let draftQtyByKey = {};     // "product_id|bar" → qty для предзаполнения инпутов
+        const draftSources = new Map();    // товар и бар → все карточки с количеством
         const ORDER_STATUS_LABELS = {sent: 'Отправлено', received: 'Приехало', posted: 'Оприходовано', cancelled: 'Отменено'};
         const WEEKDAYS_RU = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
 
         function draftKey(productId, bar) { return productId + '|' + bar; }
-        function draftQtyFor(productId, bar) { return draftQtyByKey[draftKey(productId, bar)] || 0; }
+        function draftSourcesFor(productId, bar) {
+            return draftSources.get(draftKey(productId, bar)) || [];
+        }
+        function hasDraft(item, bar) {
+            return draftSourcesFor(item.product_id, bar).length > 0 || (!draftApplied && item.draft_sources?.length > 0);
+        }
+        function draftMismatch(sources, supplier) {
+            return sources.length > 1 || (sources.length === 1 && !!supplier && sources[0].supplier !== supplier);
+        }
+        function sourceText(sources) {
+            return sources.map(s => s.supplier + ' — ' + s.qty + (s.unit ? ' ' + s.unit : '')).join(', ');
+        }
+        function draftWarning(draft) {
+            const rows = [];
+            for (const it of draft.items) {
+                const sources = draftSourcesFor(it.product_id, it.bar);
+                if (sources.length > 1) rows.push(it.name + ' · ' + it.bar + ' · ' + sourceText(sources));
+            }
+            return rows.length ? 'Сверьте количества у разных поставщиков. ' + rows.join(' / ') : '';
+        }
         function canOrderFor(bar) { return !!bar && bar !== 'Общая'; }
         function canOrderForCurrentBar() { return canOrderFor(currentBar); }
 
@@ -2153,7 +2206,11 @@
             });
             let data = {};
             try { data = await response.json(); } catch (e) { data = {}; }
-            if (!response.ok) throw new Error(data.error || ('Ошибка ' + response.status));
+            if (!response.ok) {
+                const error = new Error(data.error || ('Ошибка ' + response.status));
+                error.code = data.code;
+                throw error;
+            }
             return data;
         }
 
@@ -2161,6 +2218,7 @@
             const q = parseFloat(qty);
             return {
                 supplier: item.supplier || item.category || 'Без поставщика',
+                ...(item.source_qty !== undefined ? {source_qty: item.source_qty} : {}),
                 product_id: item.product_id,
                 bar: bar,
                 qty: isNaN(q) ? 0 : q,
@@ -2205,9 +2263,11 @@
 
         function applyDrafts(data) {
             draftsData = data.drafts || [];
-            draftQtyByKey = {};
+            draftSources.clear();
             draftsData.forEach(d => (d.items || []).forEach(it => {
-                draftQtyByKey[draftKey(it.product_id, it.bar)] = it.qty;
+                const key = draftKey(it.product_id, it.bar);
+                if (!draftSources.has(key)) draftSources.set(key, []);
+                draftSources.get(key).push({supplier: d.supplier, qty: it.qty, unit: it.unit});
             }));
             syncDraftInputs();
             renderDrafts();
@@ -2218,21 +2278,43 @@
         function syncDraftInputs() {
             document.querySelectorAll('input[data-product-id]').forEach(inp => {
                 const bar = inp.dataset.bar;
-                const disabled = !canOrderFor(bar) || ordersUnavailable;
-                inp.disabled = disabled;
+                const sources = draftSourcesFor(inp.dataset.productId, bar);
+                const conflict = draftMismatch(sources, inp.dataset.supplier);
+                inp.disabled = conflict || !canOrderFor(bar) || ordersUnavailable;
                 inp.title = ordersUnavailable ? 'Файл заказов недоступен'
-                    : (disabled ? 'Выберите конкретный бар, чтобы добавить в заказ' : '');
-                // Поле, в котором человек сейчас печатает, не перезаписываем ответом сервера
-                if (inp !== document.activeElement) {
-                    inp.value = disabled ? 0 : draftQtyFor(inp.dataset.productId, bar);
+                    : conflict ? 'Проверьте количества во вкладке «К отправке»'
+                    : (inp.disabled ? 'Выберите конкретный бар, чтобы добавить в заказ' : '');
+                if (conflict || inp !== document.activeElement) {
+                    inp.value = conflict ? '' : (inp.disabled || !sources.length ? 0 : sources[0].qty);
+                    inp.placeholder = conflict ? '—' : '0';
                 }
-                // Кнопка «Взять N» не нужна, когда в черновике уже ровно рекомендация
-                const take = inp.parentElement ? inp.parentElement.querySelector('.ob-take') : null;
-                if (take) {
-                    take.style.display = (ordersUnavailable || Number(inp.value) === Number(take.dataset.take)) ? 'none' : '';
+                const parent = inp.parentElement;
+                parent.querySelector('.draft-conflict')?.remove();
+                if (conflict) {
+                    const warning = document.createElement('div');
+                    warning.className = 'draft-conflict';
+                    warning.textContent = 'Сверьте черновики · ' + sourceText(sources);
+                    const review = document.createElement('button');
+                    review.className = 'btn btn-secondary btn-small';
+                    review.type = 'button';
+                    review.textContent = 'К отправке';
+                    review.onclick = () => {
+                        switchTab('order');
+                        document.getElementById('order-drafts').scrollIntoView();
+                    };
+                    warning.appendChild(review);
+                    parent.appendChild(warning);
                 }
+                const take = parent.querySelector('.ob-take');
+                if (take) take.style.display = (inp.disabled || Number(inp.value) === Number(take.dataset.take)) ? 'none' : '';
             });
-            document.querySelectorAll('[data-action="take-group"]').forEach(btn => { btn.disabled = ordersUnavailable; });
+            document.querySelectorAll('[data-action="take-group"], [data-action="take-all"]').forEach(btn => {
+                const group = btn.closest('.ob-group') || document.getElementById('ob-groups');
+                const conflict = group && [...group.querySelectorAll('.ob-order')].some(el =>
+                    el.querySelector('.ob-take') && el.querySelector('.draft-conflict'));
+                btn.disabled = ordersUnavailable || !!conflict;
+                btn.title = conflict ? 'Сначала сверьте количества у разных поставщиков' : '';
+            });
             // Сумма заказа и минимум поставщика пересчитываются сервером при каждой правке
             document.querySelectorAll('[data-draft-sum-for]').forEach(el => {
                 el.innerHTML = draftSumLine(el.dataset.draftSumFor, orderBoardData ? orderBoardData.bar : currentBar);
@@ -2297,6 +2379,7 @@
             try {
                 await draftRequest('POST', '/api/orders/draft', draftPayload(item, qty, bar));
             } catch (error) {
+                if (error.code === 'draft_conflict') await loadDrafts();
                 alert('Не удалось сохранить позицию: ' + error.message);
                 syncDraftInputs();
             }
@@ -2316,6 +2399,7 @@
             draftsData.forEach(draft => {
                 const card = document.createElement('div');
                 card.className = 'order-card';
+                const warning = draftWarning(draft);
                 const rows = draft.items.map(it => `
                     <tr>
                         <td>${escapeHtml(it.bar)}</td>
@@ -2353,6 +2437,7 @@
                 }
                 card.innerHTML = `
                     <h4>${escapeHtml(draft.supplier)}</h4>
+                    ${warning ? '<div class="draft-conflict" role="alert">' + escapeHtml(warning) + '</div>' : ''}
                     <div class="order-meta">Изменён ${fmtDateTime(draft.updated_at)} (${escapeHtml(draft.updated_by_name || draft.updated_by || '')}) · позиций: ${draft.items.length}${draft.expected_at ? ' · желаемая поставка ' + fmtDate(draft.expected_at) : ''}</div>
                     <div class="order-sums${sumsClass}">${sumsText}</div>
                     <table>
@@ -2370,13 +2455,13 @@
                 card.querySelectorAll('input[data-draft-product]').forEach(inp => {
                     inp.addEventListener('change', function() {
                         const it = draft.items.find(i => i.product_id === this.dataset.draftProduct && i.bar === this.dataset.draftBar);
-                        if (it) setDraftQty({...it, supplier: draft.supplier, type: it.kind}, this.value, this.dataset.draftBar);
+                        if (it) setDraftQty({...it, supplier: draft.supplier, type: it.kind, source_qty: it.qty}, this.value, this.dataset.draftBar);
                     });
                 });
                 card.querySelectorAll('button[data-remove-product]').forEach(btn => {
                     btn.addEventListener('click', function() {
                         const it = draft.items.find(i => i.product_id === this.dataset.removeProduct && i.bar === this.dataset.removeBar);
-                        if (it) setDraftQty({...it, supplier: draft.supplier, type: it.kind}, 0, this.dataset.removeBar);
+                        if (it) setDraftQty({...it, supplier: draft.supplier, type: it.kind, source_qty: it.qty}, 0, this.dataset.removeBar);
                     });
                 });
                 card.querySelector('[data-action="copy"]').addEventListener('click', function() { copyText(draft.text || '', this); });
@@ -2419,12 +2504,17 @@
                     : (min.bars || []).filter(b => b.missing > 0).map(b => b.bar).join(', ');
                 warn = 'Заказ меньше минимального: не хватает ' + fmtMoney(min.missing) + ' (' + where + '). ';
             }
+            const review = draft && draftWarning(draft);
+            if (review) warn += review + '\nОтмечается только карточка «' + supplier + '». Другие останутся в черновиках.\n';
             if (!confirm(warn + 'Отметить заказ «' + supplier + '» как отправленный поставщику? Он перейдёт в «В пути» и будет вычитаться из рекомендаций.')) return;
             try {
-                await postJson('/api/orders/send', {supplier: supplier});
+                const body = {supplier};
+                if (review) body.confirmed_sources = draft.conflicting_sources;
+                await postJson('/api/orders/send', body);
                 await Promise.all([loadDrafts(), loadOrders()]);
                 if (currentBar) loadOrderBoard(currentBar);
             } catch (error) {
+                if (error.code === 'draft_conflict') await loadDrafts();
                 alert('Не удалось отметить заказ: ' + error.message);
             }
         }
@@ -2452,14 +2542,43 @@
             }
         }
 
+        function invoiceAmount(entry, unit) {
+            return entry.amount == null ? 'количество не указано' : escapeHtml(entry.amount) + ' ' + unit;
+        }
+
+        function orderReview(order, line) {
+            if (!orderBoardData || orderBoardData.bar !== currentBar || line.bar !== currentBar) return null;
+            const row = orderBoardData.items.find(i => i.product_id === line.product_id);
+            const open = row && (row.open_orders || []).find(o => o.order_id === order.id);
+            if (!open || !(open.history_incomplete || open.invoice_candidates?.length)) return null;
+            return {
+                matches: open.invoice_candidates || [],
+                ambiguous: !!(row.ambiguous_reconciliation && open.invoice_candidates?.length),
+                incomplete: open.history_incomplete,
+            };
+        }
+
+        function orderLineStatus(order, line) {
+            if (line.posted_at) return 'оприходовано ' + fmtDateHtml(line.posted_at);
+            const review = orderReview(order, line);
+            if (!review) return '';
+            const labels = review.matches.map(c => fmtDateHtml(c.date) + ' — '
+                + invoiceAmount(c, escapeHtml(line.unit || 'шт')));
+            if (review.ambiguous) labels.push('один приход подходит к нескольким заказам');
+            if (review.incomplete) labels.push('заказ старше периода операций');
+            return 'Сверьте приход в iiko · ' + labels.join(' · ');
+        }
+
         function orderStatusBadge(order) {
             // Задержка считается на сервере (московская дата, допуск ORDER_OVERDUE_GRACE_DAYS)
             let cls = order.status;
             let label = ORDER_STATUS_LABELS[order.status] || order.status;
             if (order.overdue_days > 0) { cls = 'overdue'; label = 'Задерживается ' + order.overdue_days + ' дн.'; }
             let html = `<span class="order-status ${cls}">${escapeHtml(label)}</span>`;
-            if (order.unmatched_days > 0) {
-                html += ` <span class="order-status overdue" title="Накладной в iiko нет уже ${order.unmatched_days} дн. после ожидаемой даты: проверьте или закройте без сверки">накладной нет ${order.unmatched_days} дн.</span>`;
+            if (order.items.some(it => orderReview(order, it))) {
+                html += ' <span class="order-status overdue">Нужна сверка</span>';
+            } else if (order.unmatched_days > 0) {
+                html += ` <span class="order-status overdue">Без сверки ${Number(order.unmatched_days)} дн.</span>`;
             }
             return html;
         }
@@ -2470,7 +2589,7 @@
                     <td>${escapeHtml(it.bar)}</td>
                     <td>${escapeHtml(it.name)}</td>
                     <td>${fmtQty(it.qty)} ${escapeHtml(it.unit || 'шт')}${(it.received_qty !== undefined && it.received_qty !== null && it.received_qty !== it.qty) ? ' <span style="color: var(--text-secondary); font-size: 11px;">(приехало ' + fmtQty(it.received_qty) + ')</span>' : ''}</td>
-                    <td style="font-size: 11px; color: var(--text-secondary);">${it.posted_at ? 'оприходовано ' + fmtDate(it.posted_at) : ''}</td>
+                    <td style="font-size: 11px; color: var(--text-secondary);">${orderLineStatus(order, it)}</td>
                 </tr>`).join('');
             return `<table><thead><tr><th>Бар</th><th>Позиция</th><th>Количество</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
         }
@@ -2543,7 +2662,10 @@
         }
 
         async function closeOrder(order) {
-            if (!confirm('Закрыть заказ «' + order.supplier + '» без сверки с накладной? Он перестанет считаться «в пути».')) return;
+            const shared = order.items.some(it => orderReview(order, it)?.ambiguous);
+            const warning = shared ? 'Один приход подходит к нескольким заказам. Проверьте, что он ещё не зачтён в другом заказе. ' : '';
+            if (!confirm(warning + 'Закрыть весь заказ «' + order.supplier
+                + '» без автоматической сверки? Из «В пути» будут убраны все его позиции по всем барам.')) return;
             try {
                 await postJson('/api/orders/' + encodeURIComponent(order.id) + '/close', {});
                 await loadOrders();

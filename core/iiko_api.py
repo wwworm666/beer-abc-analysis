@@ -1,4 +1,5 @@
 import hashlib
+import math
 import re
 import time
 import requests
@@ -18,9 +19,27 @@ _GROUPS_CACHE = {'data': None, 'timestamp': 0.0}
 _GROUPS_CACHE_TTL = 600  # 10 минут
 
 
+class IikoReadError(RuntimeError):
+    """Источник и причина без URL запроса, тела ответа и ключа сессии."""
+
+    def __init__(self, source, status='unavailable'):
+        self.source = source
+        self.status = status
+        super().__init__(source)
+
+
+def response_failed(data):
+    return (bool(data.get('error') or data.get('errors')) or data.get('success') is False
+            or str(data.get('result', '')).strip().upper() in ('ERROR', 'FAILED', 'FAILURE', 'FALSE'))
+
+
 class IikoAPI:
     """Класс для работы с iiko API"""
-    
+
+    # Расчёт ЗП включает строгую проверку на своём экземпляре. У графика,
+    # бота и клиентов без вызова __init__ остаётся обычное чтение.
+    require_complete_shifts = False
+
     def __init__(self):
         self.base_url = IIKO_BASE_URL
         self.login = IIKO_LOGIN
@@ -60,23 +79,25 @@ class IikoAPI:
                 if response.status_code == 200:
                     # Токен приходит в формате <string>токен</string>
                     self.token = response.text.strip().replace("<string>", "").replace("</string>", "")
-                    print(f"[OK] Uspeshno poluchen token: {self.token[:20]}...")
+                    if not self.token or '<' in self.token:
+                        self.token = None
+                        return False
+                    print("[OK] iiko auth")
                     return True
                 else:
                     print(f"[ERROR] Oshibka avtorizacii: {response.status_code}")
-                    print(f"   Otvet servera: {response.text}")
                     return False
 
             except (requests.exceptions.ConnectionError,
                     requests.exceptions.Timeout) as e:
-                print(f"[WARN] Setevoy sboy avtorizacii (popitka {attempt}/{max_attempts}): {e}")
+                print(f"[WARN] Setevoy sboy avtorizacii (popitka {attempt}/{max_attempts}): {type(e).__name__}")
                 if attempt < max_attempts:
                     time.sleep(1.5 * attempt)
                 else:
                     print(f"[ERROR] Avtorizaciya ne udalas posle {max_attempts} popytok")
                     return False
             except Exception as e:
-                print(f"[ERROR] Oshibka podklyucheniya: {e}")
+                print(f"[ERROR] Oshibka podklyucheniya: {type(e).__name__}")
                 return False
 
         return False
@@ -94,7 +115,7 @@ class IikoAPI:
             print("[OK] Token osvobozhden")
         except Exception as e:
             # Логируем: неосвобождённый слот лицензии важно видеть, а не глотать молча.
-            print(f"[WARN] Ne udalos osvobodit token (slot licenzii mozhet techt): {e}")
+            print(f"[WARN] Ne udalos osvobodit token (slot licenzii mozhet techt): {type(e).__name__}")
 
     # =====================================================
     # ATTENDANCE API (Явки сотрудников) - DEPRECATED
@@ -282,9 +303,13 @@ class IikoAPI:
         Returns:
             Список кассовых смен с полями: id, departmentId, pointOfSale, etc.
         """
-        if not self.token:
-            print("[ERROR] Нужна авторизация")
+        def failed(status='unavailable'):
+            if self.require_complete_shifts:
+                raise IikoReadError('Кассовые смены iiko', status)
             return []
+
+        if not self.token:
+            return failed()
 
         # V2 API для кассовых смен (возвращает JSON)
         url = f"{self.base_url}/v2/cashshifts/list"
@@ -304,22 +329,28 @@ class IikoAPI:
 
         try:
             response = requests.get(url, params=params, timeout=DEFAULT_TIMEOUT)
+            if response.status_code != 200:
+                print(f"[ERROR] iiko cashshifts HTTP {response.status_code}")
+                return failed()
+            data = response.json()
+        except IikoReadError:
+            raise
+        except ValueError:
+            return failed('incomplete')
+        except Exception as exc:
+            print(f"[ERROR] iiko cashshifts {type(exc).__name__}")
+            return failed()
 
-            if response.status_code == 200:
-                data = response.json()
-                shifts = data if isinstance(data, list) else data.get('response', [])
-                print(f"[OK] Загружено {len(shifts)} кассовых смен")
-                return shifts
-            else:
-                print(f"[ERROR] Ошибка получения кассовых смен: {response.status_code}")
-                print(f"   Ответ: {response.text[:500]}")
-                return []
+        if isinstance(data, dict):
+            if response_failed(data):
+                return failed('incomplete')
+            data = data.get('response')
+        if not isinstance(data, list) or any(not isinstance(row, dict) for row in data):
+            return failed('incomplete')
+        print(f"[OK] Загружено {len(data)} кассовых смен")
+        return data
 
-        except Exception as e:
-            print(f"[ERROR] Ошибка запроса: {e}")
-            return []
-
-    def get_groups_with_pos(self) -> Dict[str, str]:
+    def get_groups_with_pos(self, *, refresh=False) -> Dict[str, str]:
         """
         Получить маппинг pointOfSaleId -> название группы (торговой точки).
 
@@ -331,7 +362,7 @@ class IikoAPI:
             return {}
 
         # Кэш: статичный маппинг точек не нужно перечитывать на каждый запрос.
-        if _GROUPS_CACHE['data'] is not None and \
+        if not refresh and _GROUPS_CACHE['data'] is not None and \
                 (time.time() - _GROUPS_CACHE['timestamp']) < _GROUPS_CACHE_TTL:
             return _GROUPS_CACHE['data']
 
@@ -356,15 +387,16 @@ class IikoAPI:
                             pos_mapping[pos_id] = name
 
                 print(f"[OK] Загружено {len(pos_mapping)} точек продаж")
-                _GROUPS_CACHE['data'] = pos_mapping
-                _GROUPS_CACHE['timestamp'] = time.time()
+                if pos_mapping:
+                    _GROUPS_CACHE['data'] = pos_mapping
+                    _GROUPS_CACHE['timestamp'] = time.time()
                 return pos_mapping
             else:
                 print(f"[ERROR] Ошибка: {response.status_code}")
                 return {}
 
         except Exception as e:
-            print(f"[ERROR] {e}")
+            print(f"[ERROR] iiko groups {type(e).__name__}")
             return {}
 
     def get_employee_locations_from_shifts(
@@ -439,22 +471,28 @@ class IikoAPI:
             }}
         """
         if not self.token:
-            print("[ERROR] Нужна авторизация")
+            if self.require_complete_shifts:
+                raise IikoReadError('Авторизация iiko')
             return {}
 
-        # Получаем маппинг точек продаж
-        pos_mapping = self.get_groups_with_pos()
-
-        # Получаем закрытые кассовые смены
         shifts = self.get_cash_shifts(date_from, date_to, status='CLOSED')
-
         if not shifts:
             return {}
+
+        pos_mapping = self.get_groups_with_pos()
+        if self.require_complete_shifts:
+            if (pos_mapping and pos_mapping is _GROUPS_CACHE['data']
+                    and any(row.get('pointOfSaleId') not in pos_mapping for row in shifts)):
+                pos_mapping = self.get_groups_with_pos(refresh=True)
+            if not pos_mapping:
+                raise IikoReadError('Точки продаж iiko')
 
         employee_data = {}
         _late_debug_count = 0
 
         for i, shift in enumerate(shifts):
+            if self.require_complete_shifts:
+                self._check_closed_shift(shift, pos_mapping, date_from, date_to)
             emp_id = shift.get('responsibleUserId')
             if not emp_id:
                 continue
@@ -587,6 +625,29 @@ class IikoAPI:
         print(f"[OK] Получены метрики из смен для {len(employee_data)} сотрудников (late shifts total: {_late_debug_count}/{len(shifts)})")
         return employee_data
 
+    def _check_closed_shift(self, row, points, date_from, date_to):
+        """В строгом режиме пропуск строки или подстановка нулей исказили бы ведомость."""
+        point = points.get(row.get('pointOfSaleId'))
+        if not point or point == 'Unknown':
+            raise IikoReadError('Точки продаж iiko', 'incomplete')
+        try:
+            opened = self._parse_iso_datetime(row.get('openDate'))
+            closed = self._parse_iso_datetime(row.get('closeDate'))
+            # В API v2 payOrders — сумма заказов. Вариант с дополнительным
+            # payOrdersCash поддерживаем как раньше. salesCash уже внутри суммы.
+            amounts = [row['payOrders']]
+            if row.get('payOrdersCash') is not None:
+                amounts.append(row['payOrdersCash'])
+            valid = (isinstance(row.get('responsibleUserId'), str) and row['responsibleUserId'].strip()
+                     and str(row.get('status', 'CLOSED')).upper() in ('CLOSED', 'ACCEPTED', 'UNACCEPTED')
+                     and opened and closed and opened <= closed
+                     and date_from <= row['openDate'][:10] <= date_to
+                     and all(not isinstance(value, bool) and math.isfinite(float(value)) for value in amounts))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            valid = False
+        if not valid:
+            raise IikoReadError('Кассовые смены iiko', 'incomplete')
+
     def get_employees(self) -> List[Dict]:
         """Получить список сотрудников."""
         if not self.token:
@@ -608,8 +669,24 @@ class IikoAPI:
                 return []
 
         except Exception as e:
-            print(f"[ERROR] {e}")
+            print(f"[ERROR] iiko employees {type(e).__name__}")
             return []
+
+    def get_shift_employee(self, employee_id: str) -> Optional[dict]:
+        """Проверить отсутствующую в списке карточку по точному UUID смены."""
+        if not self.token or not re.fullmatch(r'[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}', employee_id):
+            return None
+        try:
+            response = requests.get(f'{self.base_url}/employees/byId/{employee_id}',
+                                    params={'key': self.token}, timeout=DEFAULT_TIMEOUT)
+        except requests.RequestException as exc:
+            raise IikoReadError('Сотрудники iiko') from exc
+        if response.status_code != 200:
+            return None
+        rows = self._parse_employees_xml(response.text)
+        if len(rows) == 1 and rows[0]['id'] == employee_id and (rows[0]['name'] or '').strip():
+            return rows[0]
+        return None
 
     def _parse_employees_xml(self, xml_text: str) -> List[Dict]:
         """Парсинг XML со списком сотрудников."""
@@ -618,7 +695,7 @@ class IikoAPI:
         try:
             root = ET.fromstring(xml_text)
 
-            for emp in root.findall('.//employee'):
+            for emp in ([root] if root.tag == 'employee' else root.findall('.//employee')):
                 employee = {}
 
                 id_elem = emp.find('id')

@@ -15,9 +15,8 @@ Self-runnable: `py -3 tests/test_order_store.py` (совместимо с pytest
 - «приехало» с корректировкой факта, отмена, запреты по статусам;
 - «в пути»: суммы по открытым заказам по бару/сети, факт вместо плана,
   оприходованные позиции и отменённые заказы не считаются;
-- сверка с приходами iiko: накладная по товару и складу бара не раньше дня
-  отправки → позиция posted, заказ posted когда все позиции; без изменений
-  файл не переписывается;
+- сверка с приходами iiko даёт подсказки по товару, складу и дате после
+  отправки. Открытые заказы и сам файл при чтении не меняются.
 - текст для чата: порядок баров как в сети, позиции по названию, целые без
   «.0», строка ожидаемой поставки с днём недели;
 - календарь: пропуск выходных, lead_time в днях доставки, горизонт, задержка.
@@ -265,7 +264,7 @@ def _inv(pid, store, day, doc='INCOMING_INVOICE', incoming='true'):
             'documentType': doc, 'date': day}
 
 
-def test_reconcile_with_incoming_invoices():
+def test_invoice_candidates_only_for_matching_open_positions():
     s = _store()
     data = s._load()
     data['orders'] = [
@@ -283,34 +282,29 @@ def test_reconcile_with_incoming_invoices():
         _inv('p1', STORE_BOL, '09.09.2026'),                      # другой склад — не считается
         _inv('p1', STORE_LIG, '09.09.2026', doc='INTERNAL_TRANSFER'),  # не накладная
         _inv('p1', STORE_LIG, '09.09.2026', incoming='false'),    # не приход
-        _inv('p1', STORE_LIG, '10.09.2026'),                      # позже 08.09 → o1
-        _inv('p1', STORE_LIG, '11.09.2026'),                      # позже 09.09 → o2 (10.09 уже занята o1)
+        dict(_inv('p1', STORE_LIG, '10.09.2026'), amount='4.0'),
+        _inv('p1', STORE_LIG, '11.09.2026'),
         _inv('p2', STORE_LIG, 'мусор'),                           # битая дата пропускается
     ]
-    assert s.reconcile_with_operations(ops, BAR_STORES) == 2
-    o1, o2, o3 = (s.get_order(i) for i in ('o1', 'o2', 'o3'))
-    assert o1['status'] == 'sent'                                  # p2 ещё не оприходован
-    assert o1['items'][0]['posted_at'] == '2026-09-10'             # ближайшая подходящая накладная
-    assert 'posted_at' not in o1['items'][1]
-    # одна накладная закрывает одну позицию: o2 получает следующую дату, а не ту же
-    assert o2['status'] == 'posted' and o2['posted_at'] and o2['items'][0]['posted_at'] == '2026-09-11'
-    assert o3['status'] == 'cancelled' and 'posted_at' not in o3['items'][0]
-    assert s.open_quantities(BAR_LIG) == {}
-    assert s.open_quantities(BAR_BOL) == {'p2': 2.0}
-
-    # повторная сверка ничего не меняет и файл не переписывает
-    mtime = os.path.getmtime(s.data_file)
-    assert s.reconcile_with_operations(ops, BAR_STORES) == 0
-    assert os.path.getmtime(s.data_file) == mtime
-    assert s.reconcile_with_operations([], BAR_STORES) == 0
-
-    # приход масла на Большой закрывает o1
-    assert s.reconcile_with_operations([_inv('p2', STORE_BOL, '12.09.2026')], BAR_STORES) == 1
-    assert s.get_order('o1')['status'] == 'posted'
+    mtime = os.stat(s.data_file).st_mtime_ns
+    for _ in range(2):
+        on_order, details, _, _ = s.open_state(operations=ops, bar_store_map=BAR_STORES)
+        assert on_order == {'p1': 12.0, 'p2': 2.0}
+        assert [o['order_id'] for o in details['p1']] == ['o1', 'o2']
+        for ref in details['p1']:
+            assert ref['invoice_candidates'] == [
+                {'bar': BAR_LIG, 'date': '2026-09-10', 'amount': 4.0},
+                {'bar': BAR_LIG, 'date': '2026-09-11', 'amount': 10.0}]
+        assert 'invoice_candidates' not in details['p2'][0]
+        assert s._load() == data and os.stat(s.data_file).st_mtime_ns == mtime
+    other = [_inv('p2', STORE_BOL, '12.09.2026')]
+    ref = s.open_state(BAR_BOL, operations=other, bar_store_map=BAR_STORES)[1]['p2'][0]
+    assert ref['invoice_candidates'][0]['date'] == '2026-09-12'
+    assert s.get_order('o1')['status'] == 'sent' and s.get_order('o2')['status'] == 'received'
 
 
-def test_reconcile_ignores_invoice_on_send_day_and_one_invoice_one_order():
-    """Накладная в день отправки — предыдущая поставка; одна накладная не закрывает два заказа."""
+def test_invoice_on_send_day_is_not_a_candidate():
+    """В iiko только дата. Накладная в день отправки относится к предыдущей поставке."""
     s = _store()
     data = s._load()
     data['orders'] = [
@@ -321,13 +315,16 @@ def test_reconcile_ignores_invoice_on_send_day_and_one_invoice_one_order():
     ]
     s._save(data)
     # накладная 10.09: подходит только a (отправлен 09.09); b отправлен 10.09 — это не его поставка
-    assert s.reconcile_with_operations([_inv('p1', STORE_LIG, '10.09.2026')], BAR_STORES) == 1
+    first = [_inv('p1', STORE_LIG, '10.09.2026')]
+    refs = s.open_state(BAR_LIG, operations=first, bar_store_map=BAR_STORES)[1]['p1']
+    assert refs[0]['invoice_candidates'][0]['date'] == '2026-09-10'
+    assert 'invoice_candidates' not in refs[1]
+    s.close('a', USER_A)
+    assert s.open_state(BAR_LIG, operations=first, bar_store_map=BAR_STORES)[0] == {'p1': 7.0}
+    later = [_inv('p1', STORE_LIG, '12.09.2026')]
+    second, = s.open_state(BAR_LIG, operations=later, bar_store_map=BAR_STORES)[1]['p1']
+    assert second['invoice_candidates'][0]['date'] == '2026-09-12'
     assert s.get_order('a')['status'] == 'posted' and s.get_order('b')['status'] == 'sent'
-    assert s.open_quantities(BAR_LIG) == {'p1': 7.0}
-    # та же накладная повторно не закрывает b; нужна новая, позже 10.09
-    assert s.reconcile_with_operations([_inv('p1', STORE_LIG, '10.09.2026')], BAR_STORES) == 0
-    assert s.reconcile_with_operations([_inv('p1', STORE_LIG, '12.09.2026')], BAR_STORES) == 1
-    assert s.get_order('b')['status'] == 'posted'
 
 
 def test_close_manually_and_flags():
@@ -395,7 +392,7 @@ def test_persistence_and_corrupted_file():
     broken = OrderStore(s.data_file)
     for call in (broken.get_drafts, broken.open_quantities, broken.list_orders,
                  lambda: broken.set_draft_item('Метро', _item('p1', BAR_LIG, 3), USER_A),
-                 lambda: broken.reconcile_with_operations([_inv('p1', STORE_LIG, '10.09.2026')], BAR_STORES)):
+                 lambda: broken.open_state(operations=[_inv('p1', STORE_LIG, '10.09.2026')], bar_store_map=BAR_STORES)):
         try:
             call()
             assert False, call

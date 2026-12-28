@@ -22,7 +22,7 @@
 ## Один адрес записи, два триггера (правка 2026-08-06)
 
 И кнопка, и ночная задача пишут ОДНУ вкладку «Июль_2026_Автоматическая» в
-таблице бухгалтерии `SALARY_SHEET_ID` и переписывают её целиком:
+таблице бухгалтерии `SALARY_SHEET_ID` и обновляют автоматический диапазон.
 
 - **Ночная выгрузка в 04:00** — `sync_to_master()` через
   `core/salary_scheduler.py`, payload собирается на сервере, месяц — текущий
@@ -47,8 +47,10 @@ caller does not have permission` (у него нет своего Диска). �
 1. Авторизация — сервис-аккаунт Google Cloud (JSON-ключ). API-ключа
    недостаточно: запись в Таблицы требует OAuth-учётки, а сервис-аккаунт —
    единственный вариант без интерактивного входа пользователя.
-2. Данные пишутся одним `batchUpdate` из общей раскладки — значения,
-   оформление, закрепление шапки и ширины колонок.
+2. Перед заменой сверяем значения и формулы с меткой прежней версии и
+   проверяем, свободны ли новые ячейки. Очистка старого диапазона, запись
+   и метка версии применяются в одном batchUpdate. После потери ответа
+   повторно читаем результат.
 3. Скоуп Drive — `drive.file`: сервис-аккаунт видит только то, что создал
    сам. Поэтому таблицу бухгалтерии он читает через Sheets API (она ему
    расшарена), а правами управляет только у собственных новых файлов.
@@ -58,12 +60,14 @@ caller does not have permission` (у него нет своего Диска). �
     GOOGLE_SA_JSON   путь к JSON-ключу сервис-аккаунта
                      (по умолчанию /app/secrets/google-sa.json)
     SALARY_SHEET_ID  id таблицы бухгалтерии — цель НОЧНОЙ выгрузки
+    SALARY_GSHEET_WRITES_ENABLED  0 — запрет публикации для всех способов запуска
     SALARY_SHARE_WITH  (опц.) email через запятую: кому шарить новые таблицы
                      кнопки. Задан — доступ по ссылке не включается
     SALARY_SHEET_FOLDER_ID  (опц.) папка Drive для новых таблиц
 
 ## Changelog
 
+- 2026-12-27 — один пакет на автоматическую вкладку, контроль версии и повтора.
 - 2026-08-06 — кнопка пишет ту же вкладку «..._Автоматическая», что ночная
   выгрузка: создание отдельного файла отвечало 403 (нет прав у сервис-аккаунта).
 - 2026-08-01 (2) — кнопка создаёт новую таблицу; ночная выгрузка пишет в
@@ -71,9 +75,13 @@ caller does not have permission` (у него нет своего Диска). �
 - 2026-08-01 — модуль создан (вторая кнопка экспорта, запрос владельца).
 """
 
+import hashlib
 import json
 import os
+import re
 
+from core import storage_paths
+from core.json_store import file_lock
 from core.salary_layout import (FILL_HEADER, FILL_RED_LABEL, FILL_TOTAL,
                                 FIRST_DATA_ROW, FMT_HOURS, FMT_MONEY,
                                 FONT_NAME, FONT_SIZE, HEADER_ROW, HEADERS,
@@ -84,6 +92,9 @@ SCOPES = ['https://www.googleapis.com/auth/spreadsheets',
           'https://www.googleapis.com/auth/drive.file']
 
 DEFAULT_KEY_PATH = '/app/secrets/google-sa.json'
+# Локальная граница одного пакета по рекомендации Sheets API, не квота сервера.
+MAX_BATCH_BYTES = 2_000_000
+VERSION_KEY = 'kultura.salary.version'
 
 # Ширины в Таблицах задаются в ПИКСЕЛЯХ, в Excel — в «символах» шрифта по
 # умолчанию. Перевод по формуле Excel: px = width * 7 + 5 (округляем).
@@ -297,6 +308,7 @@ def export_to_gsheet(payload: dict) -> dict:
 
     Возвращает {url, tab, spreadsheet_id}.
     """
+    _check_publication()
     if (os.environ.get('SALARY_SHEET_ID') or '').strip():
         return sync_to_master(payload)
     return create_new_spreadsheet(payload)
@@ -309,28 +321,32 @@ def create_new_spreadsheet(payload: dict) -> dict:
     и доступное хранилище. В проде этот путь отвечает 403 — там задан
     SALARY_SHEET_ID и используется запись в таблицу бухгалтерии.
     """
+    _check_publication()
     sheet = build_sheet(payload)
+    requests = build_requests(sheet, 0)
+    rows = requests[0]['updateCells']['rows']
+    frozen = requests[1]['updateSheetProperties']['properties']['gridProperties']
+    columns = [{} for _ in range(sheet.total_col)]
+    for op in requests[2:]:
+        dim = op['updateDimensionProperties']
+        for i in range(dim['range']['startIndex'], dim['range']['endIndex']):
+            columns[i] = dim['properties']
+    # Даже без общей таблицы создаём сразу заполненный файл, без второго
+    # запроса, при отказе которого в Drive оставалась пустая ведомость.
+    body = _checked_body({
+        'properties': {'title': f"Расчёт ЗП — {sheet.title}"},
+        'sheets': [{'properties': {
+            'title': sheet.title, 'gridProperties': dict(frozen, rowCount=len(rows), columnCount=sheet.total_col)},
+            'data': [{'rowData': rows, 'columnMetadata': columns}]}],
+    })
     spreadsheets = _service().spreadsheets()
-
     try:
-        created = spreadsheets.create(body={
-            'properties': {'title': f"Расчёт ЗП — {sheet.title}"},
-            'sheets': [{'properties': {'title': sheet.title}}],
-        }, fields='spreadsheetId,sheets.properties').execute()
-    except Exception as e:
-        # Типовой отказ: сервис-аккаунту нельзя создавать файлы (нет Диска /
-        # выключен Drive API). Правильный путь — писать в расшаренную таблицу
-        raise GSheetError(
-            'Не удалось создать новую таблицу: у сервис-аккаунта нет прав на '
-            'создание файлов. Задайте SALARY_SHEET_ID (id таблицы бухгалтерии, '
-            'расшаренной на сервис-аккаунт) — тогда выгрузка пойдёт в неё. '
-            f"См. docs/guides/google-sheets-export.md. ({e})") from e
+        created = spreadsheets.create(body=body, fields='spreadsheetId,sheets.properties').execute()
+    except Exception as exc:
+        raise GSheetError('Не удалось подтвердить создание файла. Проверьте Google Диск перед повтором. '
+                          'Для общей таблицы настройте SALARY_SHEET_ID.') from exc
     spreadsheet_id = created['spreadsheetId']
     sheet_id = created['sheets'][0]['properties']['sheetId']
-
-    spreadsheets.batchUpdate(
-        spreadsheetId=spreadsheet_id,
-        body={'requests': build_requests(sheet, sheet_id)}).execute()
 
     # Файл принадлежит сервис-аккаунту: без выдачи прав владелец его не
     # откроет. Best-effort — таблица уже создана и ссылка валидна.
@@ -342,52 +358,222 @@ def create_new_spreadsheet(payload: dict) -> dict:
             'spreadsheet_id': spreadsheet_id}
 
 
+def writes_enabled():
+    return os.environ.get('SALARY_GSHEET_WRITES_ENABLED', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+
+
+def _check_publication():
+    if not writes_enabled():
+        raise GSheetNotConfigured('Запись ведомостей в Google временно отключена. Доступен Excel.')
+
+
+def _checked_body(body):
+    # Считаем также оформление, размеры и метку. Не делим на два коммита:
+    # иначе при отказе второй части останется незавершённый месяц.
+    try:
+        size = len(json.dumps(body, allow_nan=False).encode('utf-8'))
+    except (TypeError, ValueError) as exc:
+        raise GSheetError('Проверьте числа и формулы ведомости.') from exc
+    if size > MAX_BATCH_BYTES:
+        raise GSheetError('Ведомость слишком велика для одной записи. Таблица не изменена.')
+    return body
+
+
+def _sheet_meta(api, spreadsheet_id, title):
+    meta = api.get(spreadsheetId=spreadsheet_id,
+                   fields='sheets(properties(sheetId,title,sheetType,gridProperties(rowCount,columnCount)),'
+                          'developerMetadata(metadataId,metadataKey,metadataValue))').execute()
+    tabs = meta['sheets']
+    for tab in tabs:
+        props = tab['properties']
+        if props['title'] != title:
+            continue
+        if props.get('sheetType', 'GRID') != 'GRID':
+            raise GSheetError('Автоматическая вкладка не является обычной таблицей.')
+        markers = [m for m in tab.get('developerMetadata', []) if m.get('metadataKey') == VERSION_KEY]
+        if len(markers) > 1:
+            raise GSheetError('На вкладке несколько меток ведомости. Проверьте её перед повтором.')
+        return props['sheetId'], props['gridProperties'], markers[0] if markers else None
+    # Явный свободный ID позволяет сослаться на вкладку в том же batchUpdate.
+    used = {tab['properties']['sheetId'] for tab in tabs}
+    return next(i for i in range(1, len(used) + 2) if i not in used), None, None
+
+
+def _read_cells(api, spreadsheet_id, title, sheet_id):
+    """Читаем только автоматическую вкладку и только исходные значения, включая формулы."""
+    response = api.get(spreadsheetId=spreadsheet_id, ranges=[f"'{title}'"],
+                       fields='sheets(properties(sheetId),data(rowData(values(userEnteredValue))))').execute()
+    tab = next((s for s in response['sheets'] if s['properties']['sheetId'] == sheet_id), None)
+    if tab is None:
+        raise GSheetError('Вкладка сменилась во время чтения. Проверьте таблицу.')
+    data = tab.get('data') or [{}]
+    return data[0].get('rowData', [])
+
+
+def _comparable(value):
+    """Убираем только шум float при сверке и расчёте версии. Пакет не округляем."""
+    if set(value) == {'numberValue'} and type(value['numberValue']) in (int, float):
+        # 5000 * .07 может вернуться как 350. Допуск намного меньше копейки.
+        n = round(value['numberValue'], 9)
+        return {'numberValue': int(n) if n == int(n) else n}
+    return value
+
+
+def _entered(rows, height, width):
+    # В ответе Google пустые ячейки и пустой конец строк могут отсутствовать.
+    return {(r, c): _comparable(cell['userEnteredValue'])
+            for r, row in enumerate(rows[:height])
+            for c, cell in enumerate(row.get('values', [])[:width])
+            if cell.get('userEnteredValue')}
+
+
+def _legacy_bounds(rows):
+    """До меток размер задавали шапка и итог. Пустой лист тоже допустим."""
+    def strings(row):
+        return [(cell.get('userEnteredValue') or {}).get('stringValue')
+                for cell in row.get('values', [])]
+
+    if not any(cell.get('userEnteredValue') for row in rows for cell in row.get('values', [])):
+        # Прежний values.clear оставлял форматирование и пустые RowData.
+        return 0, 0
+    header = strings(rows[1]) if len(rows) > 1 else []
+    if header[:len(HEADERS)] == HEADERS and 'ИТОГО' in header:
+        for r, row in enumerate(rows[2:], start=3):
+            if strings(row)[:1] == ['ИТОГО БАРМЕН']:
+                return r, header.index('ИТОГО') + 1
+    raise GSheetError('Не найден прежний диапазон ведомости. Проверьте автоматическую вкладку.')
+
+
+def _digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _contents_digest(rows, height, width):
+    # Тот же порядок строк и колонок при чтении Sheets с пропущенными пустыми
+    # ячейками. Размер входит в сумму, чтобы сдвиг границы не разрешил очистку.
+    cells = [(r, c, v) for (r, c), v in _entered(rows, height, width).items()]
+    return _digest([height, width, cells])
+
+
+def _version(rows):
+    height, width = len(rows), len(rows[1]['values'])
+    content = _contents_digest(rows, height, width)
+    # Формат Sheets может вернуть в другой форме. Отдельная сумма позволяет
+    # сверять только введённые значения и при этом обновлять новую раскладку.
+    style = _digest([[cell['userEnteredFormat'] for cell in row['values']] for row in rows])
+    return f'v1:{height}:{width}:{content}:{style}'
+
+
+def _marker_request(sheet_id, marker, version):
+    if marker:
+        return {'updateDeveloperMetadata': {
+            'dataFilters': [{'developerMetadataLookup': {'metadataId': marker['metadataId']}}],
+            'developerMetadata': {'metadataValue': version}, 'fields': 'metadataValue'}}
+    return {'createDeveloperMetadata': {'developerMetadata': {
+        'metadataKey': VERSION_KEY, 'metadataValue': version,
+        'location': {'sheetId': sheet_id}, 'visibility': 'DOCUMENT'}}}
+
+
+def _prepare_batch(api, spreadsheet_id, sheet, sheet_id, size, marker):
+    requests = build_requests(sheet, sheet_id)
+    update = requests[0]['updateCells']
+    rows = update['rows']
+    height, width = len(rows), sheet.total_col
+    if not sheet.n_emp or any(len(row['values']) != width for row in rows[1:]):
+        raise GSheetError('Проверьте состав и ширину ведомости.')
+    _checked_body(update)
+    version = _version(rows)
+    prefix = []
+    old_height, old_width = 0, 0
+    if size is None:
+        prefix.append({'addSheet': {'properties': {
+            'sheetId': sheet_id, 'title': sheet.title,
+            'gridProperties': {'rowCount': height, 'columnCount': width}}}})
+    else:
+        if marker:
+            bounds = re.fullmatch(r'v1:([1-9][0-9]*):([1-9][0-9]*):([0-9a-f]{64}):[0-9a-f]{64}',
+                                  marker.get('metadataValue') or '')
+            if not bounds:
+                raise GSheetError('Метка версии ведомости повреждена. Проверьте таблицу.')
+            old_height, old_width = int(bounds[1]), int(bounds[2])
+            if old_height > size['rowCount'] or old_width > size['columnCount']:
+                raise GSheetError('Размер листа не совпадает с меткой версии. Проверьте таблицу.')
+            actual = _read_cells(api, spreadsheet_id, sheet.title, sheet_id)
+            if _contents_digest(actual, old_height, old_width) != bounds[3]:
+                raise GSheetError('Значения или формулы изменены после записи. Проверьте вкладку.')
+            if marker['metadataValue'] == version:
+                return None, version, rows, (height, width)
+        else:
+            actual = _read_cells(api, spreadsheet_id, sheet.title, sheet_id)
+            old_height, old_width = _legacy_bounds(actual)
+        if height > old_height or width > old_width:
+            if any(r >= old_height or c >= old_width for r, c in _entered(actual, height, width)):
+                raise GSheetError('Ячейки для расширения ведомости заняты. Проверьте вкладку.')
+        # Растим сетку до записи. Сжатие сетки удалило бы посторонние ячейки.
+        grow = {key: count for key, count in [('rowCount', height), ('columnCount', width)]
+                if count > size[key]}
+        if grow:
+            prefix.append({'updateSheetProperties': {
+                'properties': {'sheetId': sheet_id, 'gridProperties': grow},
+                'fields': ','.join('gridProperties.' + key for key in grow)}})
+        if old_height > height or old_width > width:
+            # Только старый прямоугольник. У updateCells с range поля без
+            # соответствующих строк очищаются в той же транзакции.
+            prefix.append({'updateCells': {
+                'range': dict(update['range'], endRowIndex=old_height, endColumnIndex=old_width),
+                'rows': [], 'fields': update['fields']}})
+
+    requests.append(_marker_request(sheet_id, marker, version))
+    body = _checked_body({'requests': prefix + requests})
+    return body, version, rows, (old_height, old_width)
+
+
+def _confirmed(api, spreadsheet_id, title, sheet_id, version, rows, old_size):
+    actual_id, _, marker = _sheet_meta(api, spreadsheet_id, title)
+    if actual_id != sheet_id or not marker or marker.get('metadataValue') != version:
+        return False
+    actual = _read_cells(api, spreadsheet_id, title, sheet_id)
+    # При смене числа колонок и строк сверяем и прежний хвост, без соседних клеток.
+    for height, width in (old_size, (len(rows), len(rows[1]['values']))):
+        if _entered(actual, height, width) != _entered(rows, height, width):
+            return False
+    return True
+
+
 def sync_to_master(payload: dict) -> dict:
-    """Ночная выгрузка: переписать вкладку «..._Автоматическая» в таблице ЗП.
-
-    Цель — `SALARY_SHEET_ID` (таблица бухгалтерии). Вкладка отдельная от
-    ручной («июль2026»), поэтому переписывается целиком без подтверждений:
-    ручные строки бухгалтера живут в соседней вкладке и не задеваются.
-    """
-    sheet = build_sheet(payload)
-    sheet.title = auto_sheet_title(payload.get('month') or '')
-
+    """Один атомарный пакет на месяц для кнопки и планировщика."""
+    _check_publication()
     spreadsheet_id = (os.environ.get('SALARY_SHEET_ID') or '').strip()
     if not spreadsheet_id:
-        raise MasterSheetNotSet(
-            'Не задан SALARY_SHEET_ID — ночной выгрузке некуда писать '
-            '(см. docs/guides/google-sheets-export.md)')
-
-    spreadsheets = _service().spreadsheets()
+        raise MasterSheetNotSet('Не задан SALARY_SHEET_ID. См. docs/guides/google-sheets-export.md')
+    sheet = build_sheet(payload)
+    sheet.title = auto_sheet_title(sheet.month)
+    api = _service().spreadsheets()
+    # Два воркера не должны одновременно решать, что нужна новая вкладка/метка.
     try:
-        meta = spreadsheets.get(spreadsheetId=spreadsheet_id,
-                                fields='sheets.properties').execute()
-    except Exception as e:
-        raise GSheetError(
-            f"Таблица {spreadsheet_id} недоступна. Проверьте, что она "
-            f"расшарена на сервис-аккаунт с правом «Редактор». ({e})") from e
-
-    existing = {s['properties']['title']: s['properties'] for s in meta.get('sheets', [])}
-    prop = existing.get(sheet.title)
-    if prop:
-        sheet_id = prop['sheetId']
-        # Лист мог остаться от прошлого месяца с бОльшим числом сотрудников:
-        # чистим целиком, иначе справа останутся колонки-призраки
-        spreadsheets.values().clear(
-            spreadsheetId=spreadsheet_id, range=f"'{sheet.title}'", body={}).execute()
-    else:
-        added = spreadsheets.batchUpdate(
-            spreadsheetId=spreadsheet_id,
-            body={'requests': [{'addSheet': {'properties': {'title': sheet.title}}}]}
-        ).execute()
-        sheet_id = added['replies'][0]['addSheet']['properties']['sheetId']
-
-    spreadsheets.batchUpdate(
-        spreadsheetId=spreadsheet_id,
-        body={'requests': build_requests(sheet, sheet_id)}).execute()
-
-    return {'url': spreadsheet_url(spreadsheet_id, sheet_id),
-            'tab': sheet.title,
+        with file_lock(storage_paths.get_data_path('salary_gsheet.lock')):
+            sheet_id, size, marker = _sheet_meta(api, spreadsheet_id, sheet.title)
+            body, version, rows, old_size = _prepare_batch(api, spreadsheet_id, sheet, sheet_id, size, marker)
+            if body is not None:
+                try:
+                    api.batchUpdate(spreadsheetId=spreadsheet_id, body=body).execute()
+                except Exception as exc:
+                    # После тайм-аута сервер мог успеть применить весь пакет.
+                    # Ни создания второй вкладки, ни повторного batchUpdate.
+                    try:
+                        confirmed = _confirmed(api, spreadsheet_id, sheet.title, sheet_id,
+                                               version, rows, old_size)
+                    except Exception:
+                        confirmed = False
+                    if not confirmed:
+                        raise GSheetError(f'Не удалось подтвердить запись «{sheet.title}». '
+                                          'Проверьте вкладку перед повтором.') from exc
+    except GSheetError:
+        raise
+    except Exception as exc:
+        raise GSheetError(f'Не удалось проверить вкладку «{sheet.title}». '
+                          'Проверьте доступ и формат ведомости.') from exc
+    return {'url': spreadsheet_url(spreadsheet_id, sheet_id), 'tab': sheet.title,
             'spreadsheet_id': spreadsheet_id}
 
 

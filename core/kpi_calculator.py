@@ -325,6 +325,11 @@ class KpiTargetsReader:
             print(f"[KPI] Oshibka chteniya JSON: {e}")
             return {}
 
+    def targets_available(self) -> bool:
+        """Есть прочитанный справочник. Пустой список месяцев в нём допустим."""
+        data = self._load()
+        return isinstance(data, dict) and isinstance(data.get('months'), dict)
+
     def get_all_data(self) -> dict:
         """Полные данные как в файле (без нормализации «на смену»)."""
         return self._load()

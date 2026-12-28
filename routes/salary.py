@@ -27,12 +27,14 @@ core/salary_export.py) и отдаёт результат в формате та
 import io
 import re
 from datetime import datetime
-from flask import Blueprint, request, jsonify, send_file
+from flask import Blueprint, current_app, request, jsonify, send_file
 
 from extensions import shifts_mgr
 from core.auth_guard import current_user
 from core.shifts_manager import HandoverPenaltyConflict
 from core.salary_export import build_salary_workbook
+from core.salary_layout import build_sheet
+from core.salary_payload import SalarySourceError, build_payload_for_month
 from core.salary_gsheet import GSheetError, GSheetNotConfigured, export_to_gsheet
 
 salary_bp = Blueprint('salary', __name__)
@@ -195,7 +197,8 @@ def export_salary_gsheet():
     недоступно создание файлов. Этот путь остался фоллбэком, если
     SALARY_SHEET_ID не задан.
 
-    Ответы: 200 {url, tab} | 503 не настроено | 500.
+    Ответы: 200 {url, tab} | 400 некорректный период или данные | 409 расчёт
+    устарел | 503 источник недоступен или запись отключена | 500 ошибка записи.
     """
     payload = request.get_json(silent=True) or {}
     month = payload.get('month') or ''
@@ -214,6 +217,25 @@ def export_salary_gsheet():
     ok, why = _is_full_month(payload.get('date_from'), payload.get('date_to'), month)
     if not ok:
         return jsonify({'error': why}), 400
+
+    # Даже старая открытая страница могла прислать одни часы при недоступном
+    # iiko. Сверяем именно раскладку месяца, оставляя ручные поправки клиента.
+    try:
+        verified = build_payload_for_month(current_app._get_current_object(), month)
+    except SalarySourceError as exc:
+        return jsonify(exc.response(payload['date_from'], payload['date_to'])), 503
+    except Exception as exc:
+        print(f"[SALARY] Ошибка проверки источников {month}: {type(exc).__name__}")
+        error = SalarySourceError('Источники ведомости')
+        return jsonify(error.response(payload['date_from'], payload['date_to'])), 503
+    try:
+        preview = dict(payload, employees=[dict(row, adjustments={}) for row in payload['employees']])
+        matches = verified.get('employees') and build_sheet(preview) == build_sheet(verified)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return jsonify({'error': 'Некорректный состав ведомости. Повторите расчёт.'}), 400
+    if not matches:
+        return jsonify({'error': f'Данные за {month} изменились или отсутствуют. Повторите расчёт.',
+                        'source_status': 'stale'}), 409
 
     try:
         result = export_to_gsheet(payload)

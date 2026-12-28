@@ -59,7 +59,8 @@ BOT_REASON = 'инфраструктура бота'
 
 # Признаки похода в iiko в исходнике view-функции (прямо или через общий загрузчик).
 HEAVY_MARKERS = ('IikoAPI(', 'OlapReports(', 'load_dashboard_sales(', '_month_inputs(',
-                 'sync_once(', 'run_check(', 'start_background_refresh(')
+                 '_payroll_shifts(', 'build_payload_for_month(', 'sync_once(', 'run_check(',
+                 'start_background_refresh(')
 
 # POST-маршруты, которые только считают и ничего не пишут.
 READ_ONLY_POST = {

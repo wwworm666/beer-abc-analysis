@@ -1,9 +1,13 @@
-from flask import Blueprint, current_app, request, jsonify
+import hashlib
+import json
 import time
+
+from flask import Blueprint, current_app, request, jsonify
 from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from core.olap_reports import OlapReports
-from core.iiko_api import IikoAPI
+from core.iiko_api import IikoAPI, IikoReadError
+from core.salary_payload import SalarySourceError
 from core.employee_analysis import (EmployeeMetricsCalculator, get_employees_from_waiter_data,
                                    lookup_by_name, match_name)
 from core.employee_plans import get_employee_plan_by_shifts
@@ -570,6 +574,91 @@ def _handover_premium(days_detail, shift_locations, cash_filled_keys,
     return paid * HANDOVER_RATE, paid, without_cash, manual_days
 
 
+def _payroll_shifts(date_from, date_to):
+    """Общий строгий путь премий и KPI. Пустоту подтверждает ответ о сменах."""
+    iiko = IikoAPI()
+    iiko.require_complete_shifts = True
+    source = 'Авторизация iiko'
+    try:
+        if not iiko.authenticate():
+            raise SalarySourceError(source)
+        try:
+            source = 'Кассовые смены iiko'
+            metrics = iiko.get_employee_metrics_from_shifts(date_from, date_to)
+            if not isinstance(metrics, dict) or any(not isinstance(row, dict) or not row.get('shifts_count')
+                                                    for row in metrics.values()):
+                raise SalarySourceError(source, 'incomplete')
+            if not metrics:
+                return [], {}
+
+            source = 'Сотрудники iiko'
+
+            def covers_shifts(rows):
+                if not isinstance(rows, list):
+                    return False
+                known = {row.get('id') for row in rows if isinstance(row, dict)
+                         and isinstance(row.get('name'), str) and row['name'].strip()}
+                return metrics.keys() <= known and all(isinstance(row, dict) for row in rows)
+
+            now = time.time()
+            employees = EMPLOYEES_CACHE['data']
+            if now - EMPLOYEES_CACHE['timestamp'] >= EMPLOYEES_CACHE_TTL or not covers_shifts(employees):
+                employees = iiko.get_employees()
+                if not covers_shifts(employees):
+                    # Сотрудника с закрытой сменой уже может не быть в общем списке.
+                    # Не угадываем по ФИО и не добавляем архивные карточки в общий кэш.
+                    if not employees or not isinstance(employees, list) or not all(isinstance(e, dict) for e in employees):
+                        raise SalarySourceError(source, 'incomplete')
+                    missing = metrics.keys() - {e.get('id') for e in employees}
+                    employees = list(employees)
+                    for employee_id in sorted(missing):
+                        card = iiko.get_shift_employee(employee_id)
+                        if not card:
+                            raise SalarySourceError(source, 'incomplete')
+                        employees.append(card)
+                    if not covers_shifts(employees):
+                        raise SalarySourceError(source, 'incomplete')
+                else:
+                    EMPLOYEES_CACHE.update(data=employees, timestamp=now)
+            return employees, metrics
+        finally:
+            iiko.logout()
+    except IikoReadError as exc:
+        raise SalarySourceError(exc.source, exc.status) from exc
+    except SalarySourceError:
+        raise
+    except Exception as exc:
+        raise SalarySourceError(source) from exc
+
+
+def _shift_revision(metrics):
+    """Сверить основу двух расчётов, не передавая в ответе сами смены."""
+    raw = json.dumps(metrics, sort_keys=True, allow_nan=False, separators=(',', ':'))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _empty_payroll(source, message, date_from, date_to, *, shifts=None, **details):
+    return jsonify({'error': message, 'source': source, 'source_status': 'empty',
+                    'shift_revision': _shift_revision(shifts) if shifts is not None else None,
+                    'period': {'from': date_from, 'to': date_to}, **details}), 404
+
+
+def _kpi_result(future, name):
+    """Опциональный отчёт пропускаем только если он не запрашивался."""
+    if future is None:
+        return {}
+    source = f'KPI · {name} iiko'
+    try:
+        data = future.result()
+    except Exception as exc:
+        raise SalarySourceError(source) from exc
+    if data is None:
+        raise SalarySourceError(source)
+    if not isinstance(data, dict):
+        raise SalarySourceError(source, 'incomplete')
+    return data
+
+
 @employee_bp.route('/api/bonus-calculate', methods=['POST'])
 def bonus_calculate():
     """
@@ -600,33 +689,11 @@ def bonus_calculate():
         bonus_log(f"Raschyot bonusov za period: {date_from} - {date_to}")
 
         # 1. iiko: кассовые смены — выручка, локация, дата (единый источник)
-        now = time.time()
-        all_employee_metrics = {}
-
-        iiko = IikoAPI()
-        if iiko.authenticate():
-            try:
-                if EMPLOYEES_CACHE['data'] and (now - EMPLOYEES_CACHE['timestamp']) < EMPLOYEES_CACHE_TTL:
-                    employees_list = EMPLOYEES_CACHE['data']
-                    print(f"   [CACHE] Using cached employees ({len(employees_list)})")
-                else:
-                    employees_list = iiko.get_employees()
-                    EMPLOYEES_CACHE['data'] = employees_list
-                    EMPLOYEES_CACHE['timestamp'] = now
-                    print(f"   [CACHE] Fresh employees loaded ({len(employees_list)})")
-
-                all_employee_metrics = iiko.get_employee_metrics_from_shifts(date_from, date_to)
-                print(f"   [SHIFTS] Loaded metrics for {len(all_employee_metrics)} employees")
-            finally:
-                iiko.logout()
-        else:
-            employees_list = []
-            print("   [ERROR] Failed to authenticate to iiko")
-
+        employees_list, all_employee_metrics = _payroll_shifts(date_from, date_to)
         bonus_log(f"Stage shifts complete: employees={len(all_employee_metrics)}")
-
         if not all_employee_metrics:
-            return jsonify({'error': 'Нет данных за выбранный период'}), 404
+            return _empty_payroll('Кассовые смены iiko', 'Нет данных за выбранный период',
+                                  date_from, date_to, shifts=all_employee_metrics)
 
         # 2. Подготовка: планы ТТ из daily_plans.json (рассчитываются автоматически из месячных планов)
         # Формула: пт/сб = 2x, остальные дни = 1x
@@ -803,6 +870,8 @@ def bonus_calculate():
         print(f"[OK] Bonus calculated for {len(results)} employees, total bonus: {total_bonus:.0f}, penalty: {total_penalty}, net: {total_net:.0f}")
 
         return jsonify({
+            'source_status': 'ok',
+            'shift_revision': _shift_revision(all_employee_metrics),
             'employees': results,
             'total_bonus': round(total_bonus, 2),
             'total_penalty': total_penalty,
@@ -810,6 +879,8 @@ def bonus_calculate():
             'period': {'from': date_from, 'to': date_to}
         })
 
+    except SalarySourceError as exc:
+        return jsonify(exc.response(date_from, date_to)), 503
     except Exception as e:
         try:
             bonus_log(f"FAILED: {e}")
@@ -846,6 +917,8 @@ def shift_plan_weekdays():
                              json={'date_from': date_from, 'date_to': date_to})
     except NoDataForPeriod:
         return jsonify({'error': 'Нет кассовых смен за выбранный период'}), 404
+    except SalarySourceError as exc:
+        return jsonify(exc.response(date_from, date_to)), 503
     except Exception as e:
         print(f"[ERROR] /api/shift-plan-weekdays: {e}")
         return jsonify({'error': f'Расчёт премий не удался: {e}'}), 500
@@ -1031,10 +1104,6 @@ def _configured_dishes(kpi_config):
     return names
 
 
-class _KpiDataError(Exception):
-    """OLAP не отдал данные для KPI: ошибка с текстом для человека, а не нули."""
-
-
 def _kpi_employee_results(kpi_calc, month, kpi_config, date_from, date_to,
                           employees_list, all_employee_metrics, log=print, only_ids=None):
     """KPI каждого сотрудника за период внутри одного месяца — единственное место расчёта.
@@ -1046,7 +1115,7 @@ def _kpi_employee_results(kpi_calc, month, kpi_config, date_from, date_to,
     all_employee_metrics — {employee_id: метрики кассовых смен} за этот же период;
     only_ids — посчитать только этих (None — всех). Возвращает
     (результаты calculate_employee с total_hours и employee_id, блюда KPI, которых
-    не продал никто, скидки KPI, которых не провёл никто). Сбой OLAP — _KpiDataError.
+    не продал никто, скидки KPI, которых не провёл никто). Сбой OLAP — SalarySourceError.
     """
     wanted_dishes = _configured_dishes(kpi_config)
     wanted_discounts = _configured_discounts(kpi_config)
@@ -1060,8 +1129,12 @@ def _kpi_employee_results(kpi_calc, month, kpi_config, date_from, date_to,
     olap_date_to = (datetime.strptime(date_to, '%Y-%m-%d') + timedelta(days=1)).strftime('%Y-%m-%d')
 
     olap = OlapReports()
-    if not olap.connect():
-        raise _KpiDataError('Не удалось подключиться к iiko OLAP')
+    try:
+        connected = olap.connect()
+    except Exception as exc:
+        raise SalarySourceError('KPI · подключение к iiko OLAP') from exc
+    if not connected:
+        raise SalarySourceError('KPI · подключение к iiko OLAP')
 
     try:
         log("Stage OLAP started (kpi summary/categories + cancelled + loyalty"
@@ -1078,33 +1151,30 @@ def _kpi_employee_results(kpi_calc, month, kpi_config, date_from, date_to,
                                                      date_from, olap_date_to)
                                 if wanted_discounts else None)
 
-            kpi_olap = future_kpi.result()
-            cancelled_raw = future_cancelled.result()
-            loyalty_cards_data = future_loyalty.result() or {}
-            dish_sales_data = (future_dishes.result() or {}) if future_dishes else {}
-            discount_data = future_discounts.result() if future_discounts else {}
+            kpi_olap = _kpi_result(future_kpi, 'продажи')
+            cancelled_raw = _kpi_result(future_cancelled, 'отмены')
+            loyalty_cards_data = _kpi_result(future_loyalty, 'карты лояльности')
+            dish_sales_data = _kpi_result(future_dishes, 'продажи блюд')
+            discount_data = _kpi_result(future_discounts, 'чеки со скидками')
     finally:
         olap.disconnect()
 
     log("Stage OLAP complete")
 
-    if kpi_olap is None:
-        raise _KpiDataError('OLAP не вернул данные (таймаут или ошибка). Попробуйте ещё раз или уменьшите период.')
-    if discount_data is None:
-        # Без ответа по скидкам KPI «ЯндексКарты Лагер» молча стал бы ×0 у
-        # всех — частичный сбой показываем ошибкой, а не нулями
-        raise _KpiDataError('OLAP не вернул чеки со скидками (таймаут или ошибка). Попробуйте ещё раз.')
+    if not all(isinstance(kpi_olap.get(key), dict) for key in ('summary', 'categories')):
+        raise SalarySourceError('KPI · продажи iiko', 'incomplete')
+    if not isinstance(cancelled_raw.get('data'), list):
+        raise SalarySourceError('KPI · отмены iiko', 'incomplete')
 
     # Сворачиваем cancelled OLAP {data: [...]} → {waiter_name: count}
     cancelled_by_waiter = {}
-    if cancelled_raw and cancelled_raw.get('data'):
-        for record in cancelled_raw['data']:
+    for record in cancelled_raw['data']:
+        try:
             waiter = record.get('WaiterName', '')
             if waiter:
-                try:
-                    cancelled_by_waiter[waiter] = cancelled_by_waiter.get(waiter, 0) + int(record.get('OrderNum', 0) or 0)
-                except (ValueError, TypeError):
-                    continue
+                cancelled_by_waiter[waiter] = cancelled_by_waiter.get(waiter, 0) + int(record['OrderNum'])
+        except (AttributeError, KeyError, ValueError, TypeError, OverflowError) as exc:
+            raise SalarySourceError('KPI · отмены iiko', 'incomplete') from exc
 
     # 4. Маппинг employee_id -> имя
     emp_id_to_name = {emp.get('id'): emp.get('name') for emp in employees_list}
@@ -1274,7 +1344,7 @@ def _kpi_by_employee(date_from, date_to, staff, wanted_ids, detail=False):
                     kpi_calc, month, kpi_config, seg_from, seg_to,
                     employees_list, with_shifts,
                     log=lambda m: print(f"[EMPLOYEE KPI] {m}", flush=True))
-            except _KpiDataError as e:
+            except SalarySourceError as e:
                 warnings.append(f'KPI за {_month_label(month)} не посчитан: {e}')
                 for emp_id in wanted:
                     per_emp[emp_id].append({'month': month, 'status': 'error'})
@@ -1353,6 +1423,8 @@ def kpi_calculate():
         # 1. Проверяем наличие целей за месяц
         clear_kpi_cache()
         kpi_calc = KpiCalculator()
+        if not kpi_calc.reader.targets_available():
+            raise SalarySourceError('Настройки KPI', 'incomplete')
         month_targets = kpi_calc.reader.get_targets_for_month(month)
         kpi_config = kpi_calc.reader.get_kpi_config_for_month(month)
         # Блюда custom-KPI («продажи брискетов и щёчек») — их продажи тянем
@@ -1364,48 +1436,22 @@ def kpi_calculate():
         kpi_log(f"Stage targets loaded: locations={len(month_targets)}, dishes={len(wanted_dishes)}, "
                 f"discounts={len(wanted_discounts)}")
         if not month_targets:
-            # reason отличает «цели не заданы» от «iiko не вернул смен» (тоже 404):
-            # страница ЗП в первом случае считает остальное с KPI = 0, как ночная
-            # выгрузка и кабинет /me, а во втором показывает ошибку
-            return jsonify({'error': f'Нет KPI-целей за месяц {month}. Настройте цели в разделе «Настройка KPI-целей».',
-                            'reason': 'no_targets', 'month': month}), 404
+            # Зарплату можно считать без KPI. Клиенту нужны причина и подтверждённый период.
+            return _empty_payroll(
+                'Цели KPI', f'Нет KPI-целей за месяц {month}. Настройте цели в разделе «Настройка KPI-целей».',
+                date_from, date_to, reason='no_targets', month=month)
 
         # 2. iiko: список сотрудников + кассовые смены
-        now = time.time()
-        all_employee_metrics = {}
-
-        iiko = IikoAPI()
-        if iiko.authenticate():
-            try:
-                if EMPLOYEES_CACHE['data'] and (now - EMPLOYEES_CACHE['timestamp']) < EMPLOYEES_CACHE_TTL:
-                    employees_list = EMPLOYEES_CACHE['data']
-                    print(f"   [CACHE] Using cached employees ({len(employees_list)})")
-                else:
-                    employees_list = iiko.get_employees()
-                    EMPLOYEES_CACHE['data'] = employees_list
-                    EMPLOYEES_CACHE['timestamp'] = now
-                    print(f"   [CACHE] Fresh employees loaded ({len(employees_list)})")
-
-                all_employee_metrics = iiko.get_employee_metrics_from_shifts(date_from, date_to)
-                print(f"   [SHIFTS] Loaded metrics for {len(all_employee_metrics)} employees")
-            finally:
-                iiko.logout()
-        else:
-            employees_list = []
-            print("   [ERROR] Failed to authenticate to iiko")
-
+        employees_list, all_employee_metrics = _payroll_shifts(date_from, date_to)
         kpi_log(f"Stage shifts complete: employees={len(all_employee_metrics)}")
-
         if not all_employee_metrics:
-            return jsonify({'error': 'Нет данных о сменах за выбранный период'}), 404
+            return _empty_payroll('Кассовые смены iiko', 'Нет данных о сменах за выбранный период',
+                                  date_from, date_to, shifts=all_employee_metrics)
 
         # 3-5. OLAP и расчёт KPI каждого — общий код с «Дашбордом сотрудника»
-        try:
-            results, dishes_not_found, discounts_not_found = _kpi_employee_results(
-                kpi_calc, month, kpi_config, date_from, date_to,
-                employees_list, all_employee_metrics, log=kpi_log)
-        except _KpiDataError as e:
-            return jsonify({'error': str(e)}), 500
+        results, dishes_not_found, discounts_not_found = _kpi_employee_results(
+            kpi_calc, month, kpi_config, date_from, date_to,
+            employees_list, all_employee_metrics, log=kpi_log)
         total_premium = sum(r['total_premium'] for r in results)
 
         # Сортируем по убыванию премии
@@ -1420,6 +1466,8 @@ def kpi_calculate():
         print(f"[OK] KPI calculated for {len(results)} employees, total premium: {total_premium:.0f}")
 
         return jsonify({
+            'source_status': 'ok',
+            'shift_revision': _shift_revision(all_employee_metrics),
             'employees': results,
             'total_premium': round(total_premium, 2),
             'employee_count': len(results),
@@ -1435,6 +1483,8 @@ def kpi_calculate():
             'discounts_not_found': discounts_not_found,
         })
 
+    except SalarySourceError as exc:
+        return jsonify(exc.response(date_from, date_to)), 503
     except Exception as e:
         try:
             kpi_log(f"FAILED: {e}")

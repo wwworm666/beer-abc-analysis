@@ -83,6 +83,9 @@ def test_page_export_uses_same_day_shifts_as_page_taxi():
 # ------------------------------------------------------------ 2. нет целей KPI
 
 class _NoTargetsReader:
+    def targets_available(self):
+        return True
+
     def get_targets_for_month(self, month):
         return {}
 
@@ -118,6 +121,8 @@ def test_kpi_without_targets_says_why(client):
     assert resp.status_code == 404
     data = resp.get_json()
     assert data['reason'] == 'no_targets'
+    assert data['source_status'] == 'empty'
+    assert data['period'] == {'from': '2026-12-01', 'to': '2026-12-31'}
     assert data['month'] == '2026-12'
     assert 'Нет KPI-целей за месяц 2026-12' in data['error']
 

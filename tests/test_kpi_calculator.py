@@ -869,7 +869,7 @@ def test_kpi_route_warns_when_nobody_applied_the_discount(monkeypatch, tmp_path)
 def test_kpi_route_fails_loudly_when_discount_request_fails(monkeypatch, tmp_path):
     client, _ = _kpi_route(monkeypatch, tmp_path, None)
     resp = _post_october(client)
-    assert resp.status_code == 500
+    assert resp.status_code == 503 and resp.get_json()['source_status'] == 'unavailable'
     assert 'скидками' in resp.get_json()['error']
 
 

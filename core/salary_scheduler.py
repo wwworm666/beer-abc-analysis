@@ -16,7 +16,9 @@
 (решение владельца 2026-08-01).
 
 Время — env SALARY_SYNC_HOUR/MINUTE (default 04:00 локального времени).
-Выключается SALARY_SYNC_ENABLED=0.
+Для запуска после сверки нужен SALARY_SYNC_AFTER_REVIEW=1. Выключается
+SALARY_SYNC_ENABLED=0. Общий запрет SALARY_GSHEET_WRITES_ENABLED=0
+действует и для ручной выгрузки.
 
 ЗАЩИТА ОТ ДВОЙНОГО ЗАПУСКА (gunicorn --workers 2): каждый воркер стартует свой
 поток; в момент прогона первый берёт atomic lock-file (O_CREAT|O_EXCL) на дату,
@@ -44,7 +46,17 @@ _app = None
 
 
 def _enabled():
-    return (os.environ.get('SALARY_SYNC_ENABLED', '1') or '1').strip() not in ('0', 'false', 'no')
+    """После сверки ведомости ночную запись нужно разрешить явно."""
+    from core.salary_gsheet import writes_enabled
+    disabled = ('0', 'false', 'no', 'off')
+    return (os.environ.get('SALARY_SYNC_AFTER_REVIEW', '').strip() == '1'
+            and os.environ.get('SALARY_SYNC_ENABLED', '1').strip().lower() not in disabled
+            and writes_enabled())
+
+
+def nightly_active():
+    """Запущен ли поток выгрузки и разрешена ли ночная запись."""
+    return _started and _enabled()
 
 
 def _configured():
@@ -135,6 +147,10 @@ def _context_app():
 
 def sync_once(tag: str = 'manual') -> dict:
     """Выгрузить нужные месяцы. Возвращает {месяц: результат|ошибка}."""
+    if tag == 'nightly' and not _enabled():
+        print("[SALARY-SYNC] Ночная выгрузка отключена")
+        return {}
+
     from core.salary_gsheet import sync_to_master
     from core.salary_payload import build_payload_for_month
 
@@ -194,7 +210,8 @@ def start_scheduler(app):
             return
         _app = app
         if not _enabled():
-            print("[SALARY-SYNC] otklyuchena (SALARY_SYNC_ENABLED=0)")
+            print("[SALARY-SYNC] Ночная выгрузка отключена. Проверьте SALARY_SYNC_AFTER_REVIEW, "
+                  "SALARY_SYNC_ENABLED и SALARY_GSHEET_WRITES_ENABLED")
             return
         ok, why = _configured()
         if not ok:

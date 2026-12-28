@@ -156,7 +156,7 @@ def test_no_data_for_period_is_not_an_error():
     app = Flask(__name__)
 
     def view_404():
-        return jsonify({'error': 'Нет данных за выбранный период'}), 404
+        return jsonify({'error': 'Нет данных за выбранный период', 'source_status': 'empty'}), 404
 
     def view_500():
         return jsonify({'error': 'внутренняя ошибка'}), 500

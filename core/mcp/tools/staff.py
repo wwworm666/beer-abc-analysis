@@ -41,7 +41,8 @@
   и маршрут молча проигнорировал бы флаг.
 - Пометки:
   - `heavy` — маршрут в момент вызова ходит в iiko (IikoAPI / OLAP, в т.ч. через
-    `load_dashboard_sales`, `_month_inputs`, `sync_once`, `run_check`) или запускает
+    `load_dashboard_sales`, `_month_inputs`, `_payroll_shifts`, `build_payload_for_month`,
+    `sync_once`, `run_check`) или запускает
     фоновый пересчёт из iiko. Тест сверяет пометку с исходником view-функции;
   - `open_world` — синхронизации с iiko, запись в Google Таблицу, рассылка в Telegram;
   - `destructive` — удаление, штрафы, перезапись без истории (KPI-цели целиком,
@@ -379,7 +380,8 @@ _PAYROLL_TOOLS = [
         'GUID), имя — снимок. Часы оплаты, такси и KPI — в staff_schedule_hours_by_role и '
         'staff_kpi_calculate; период — один календарный месяц (ЗП), формулы — '
         'common_docs_read("employee"). Сравнить людей за квартал или год (план/факт смен, '
-        'выходные против остальных дней) — staff_shift_plan_weekdays одним вызовом.',
+        'выходные против остальных дней) — staff_shift_plan_weekdays одним вызовом. '
+        'Только 404 с source_status=empty подтверждает отсутствие смен. При 503 расчёт не готов.',
         'POST', '/api/bonus-calculate', _schema(_PERIOD_PROPS, _PERIOD_REQ),
         body='json', idempotent=True, heavy=True),
     _tool(
@@ -423,7 +425,8 @@ _PAYROLL_TOOLS = [
         'dishes_not_found — блюда KPI, которых нет в продажах (переименованы в iiko); '
         'discounts_not_found — скидки KPI «сколько раз провели скидку» (yandex_lager_count — '
         'чеки со скидкой «ЯндексКарты Лагер»), которых за период не провёл никто. koef без '
-        'потолка и равный вес KPI — решения владельца, не ошибки.',
+        'потолка и равный вес KPI заданы владельцем. 503 означает сбой источника. '
+        'Не подставляй нули при недоступных отчётах.',
         'POST', '/api/kpi-calculate', _schema(_PERIOD_PROPS, _PERIOD_REQ),
         body='json', idempotent=True, heavy=True),
     _tool(
@@ -517,18 +520,18 @@ _PAYROLL_TOOLS = [
         },)),
     _tool(
         'staff_salary_export_gsheet', 'Экспорт ЗП в Google Таблицу бухгалтерии',
-        'Кнопка «Обновить Google» на /salary: ПЕРЕПИСЫВАЕТ целиком вкладку '
-        '«<Месяц>_<ГГГГ>_Автоматическая» в таблице бухгалтерии переданным расчётом; ручная '
-        'вкладка бухгалтера («июль2026») не трогается. Только за целый календарный месяц: '
-        'date_from и date_to — первый и последний день month, иначе 400. Тело — тот же payload, '
-        'что у staff_salary_export_xlsx, плюс период; 503 — Google не настроен. Пишется в журнал '
-        'графика (salary_gsheet_export). ' + OWNER_ONLY,
+        'Кнопка «Обновить Google» на /salary. Заменяет автоматический диапазон месяца '
+        'в общей таблице одним пакетом. Принимает payload staff_salary_export_xlsx и границы '
+        'полного месяца date_from и date_to. Повторно считает месяц на сервере и сверяет '
+        'раскладку, сохраняя adjustments. 409 — данные изменились, 503 — источник недоступен '
+        'или выгрузка отключена. При неподтверждённой записи проверь вкладку перед повтором. '
+        'Ручной лист бухгалтера сохраняется. Запись в журнале salary_gsheet_export. ' + OWNER_ONLY,
         'POST', '/api/salary/export-gsheet',
         _schema(dict(_salary_payload_props(),
                      date_from=_date('Первый день месяца month.'),
                      date_to=_date('Последний день месяца month.')),
                 ('month', 'employees', 'date_from', 'date_to')),
-        body='json', read_only=False, destructive=True, idempotent=True, open_world=True),
+        body='json', read_only=False, destructive=True, idempotent=True, open_world=True, heavy=True),
     _tool(
         'staff_salary_sync_gsheet', 'Выгрузка ЗП в Google — запустить сейчас',
         'Прогоняет сейчас то, что планировщик делает ночью: сам считает ЗП на сервере (премии и '
@@ -1135,7 +1138,7 @@ INSTRUCTIONS = '\n'.join([
     '- iiko: кассовые смены (выручка смены, точка, опоздания, число смен) и OLAP (KPI,',
     '  аналитика). План дня — конвейер планов (веса дней), не iiko.',
     '- Тяжёлые вызовы (живой iiko, 10-70 с; сервер пускает не больше двух сразу):',
-    '  staff_bonus_calculate, staff_shift_plan_weekdays, staff_kpi_calculate,',
+    '  staff_bonus_calculate, staff_shift_plan_weekdays, staff_kpi_calculate, staff_salary_export_gsheet,',
     '  staff_employees_list, аналитика',
     '  staff_employee_*, staff_kpi_dishes, staff_schedule_plans, staff_schedule_summary,',
     '  staff_me_refresh, staff_open_check_run_now и все синхронизации. По одному на период.',

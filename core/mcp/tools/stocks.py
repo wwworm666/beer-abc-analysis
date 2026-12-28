@@ -259,6 +259,9 @@ _ORDER_ITEM_PROPS = {
     'qty': _num('Количество в единице товара (unit: шт, кг, л). Кеги — литры, кратно объёму бочки '
                 '(keg_liters доски, «1 кега по 30 л» = 30). 0 — убрать позицию из черновика.',
                 minimum=0, maximum=MAX_ORDER_QTY),
+    'source_qty': _num('Для правки существующей строки в конкретной карточке — её исходное qty из '
+                       'stocks_order_drafts. supplier тогда точное имя карточки. При расхождении 409.',
+                       exclusiveMinimum=0, maximum=MAX_ORDER_QTY),
     'name': _str('Название для текста заказа поставщику (иначе в тексте будет product_id).'),
     'unit': _str('Единица товара (поле unit доски: шт, л, кг); по умолчанию шт.'),
     'kind': _str('Вид позиции: bottle — фасовка, draft — кега, kitchen — кухня.',
@@ -358,22 +361,40 @@ _YML_OVERRIDE = {
 }
 
 
+_SUPPLIER_FIELDS = {
+    'aliases': {'type': 'array', 'items': {'type': 'string'},
+                'description': 'ПОЛНЫЙ список написаний category из iiko (заменяет прежний). '
+                               'Добавить одно — stocks_supplier_alias_add.'},
+    'lead_time_days': _int('Срок поставки в днях доставки, не календарных (1..60).',
+                           minimum=MIN_LEAD_TIME_DAYS, maximum=MAX_LEAD_TIME_DAYS),
+    'delivery_weekdays': {'type': 'array', 'minItems': 1,
+                          'items': {'type': 'integer', 'minimum': 0, 'maximum': 6},
+                          'description': 'Дни доставки: 0 = пн … 6 = вс; хотя бы один.'},
+    'pack_size': _int('Кратность упаковки для фасовки и кухни (1..10000); у кег не '
+                      'используется — там объём бочки.', minimum=1, maximum=MAX_PACK_SIZE),
+    'self_pickup': _bool('Самовывоз (Метро, Лента): список покупок, а не сообщение поставщику.'),
+    'min_order_sum': _int('Минимальный заказ, руб. (0 — нет минимума).',
+                          minimum=0, maximum=MAX_MIN_ORDER_SUM),
+    'min_order_scope': _str('Охват минимума: bar — на каждую доставку в бар, order — на весь '
+                            'заказ по всем барам.', enum=list(MIN_ORDER_SCOPES)),
+    'note': _str('Заметка для людей (до 500 символов, длиннее обрезается).',
+                 maxLength=SUPPLIER_NOTE_LIMIT),
+}
+
 # ------------------------------------------------------------------ инструменты
 TOOLS: List[ToolSpec] = [
     # ---------------- routes/stocks.py — страница /stocks «Заказы и остатки»
     _tool(
         'stocks_order_board', 'Доска «К заказу»',
-        'Что заказать сегодня по бару: фасовка, кеги и кухня в одной таблице с рекомендацией, '
-        'срочностью и фразой-причиной (то же, что вкладка «К заказу» на /stocks). Формула: '
-        'recommended = ceil(max(0, расход/день × (horizon_days + 3) − (max(0, остаток) + в пути)) / кратность) × '
-        'кратность; horizon_days — до поставки, следующей за ближайшей, по календарю поставщика; ноль '
-        'для dead/slow, партии с истекающим (< 14 дн.) сроком и сорта вне ротации; группа поставщика '
-        'растягивает горизонт до минимального заказа — подробно common_docs_read(\'stocks\'), раздел '
-        '«К заказу». Единицы — unit позиции (шт, кг, л; кеги в литрах, кратно бочке), цены и суммы в '
-        'руб.; верхний уровень: счётчики, suppliers (минимальный заказ по группам), updated_at снимка. '
-        'Тяжёлый: снимок iiko (кэш 120 с); items по срочности. Доска бара — сотни позиций: сужай '
-        'supplier, only_to_order=1, limit (расчёт не меняют; filter.matched — сколько подошло, '
-        'счётчики — по всей доске).',
+        'Доска «К заказу» по бару. Фасовка, кеги и кухня по срочности. Снимок iiko, кэш 120 с. '
+        'recommended = ceil(max(0, расход/день × (horizon_days + 3) − (max(0, остаток) + в пути)) / '
+        'кратность) × кратность. Горизонт до второй поставки, минимум и исключения см. '
+        'common_docs_read(\'stocks\'). Количества в unit позиции (шт, кг, л, кеги в литрах), суммы в руб. '
+        'Чтение не закрывает заказы. При needs_reconciliation сверить open_orders[].invoice_candidates '
+        'с накладными вручную. Тогда recommended, effective_stock и line_sum равны null. '
+        'При draft_conflict сверить draft_sources по поставщикам и барам в stocks_order_drafts, '
+        'draft_qty не определено. Фильтры supplier, only_to_order=1 и limit сужают items, '
+        'filter.matched — сколько подошло. Счётчики относятся ко всей доске.',
         _obj({'bar': _bar_ru(),
               'supplier': _str('Только позиции одного поставщика: имя из stocks_suppliers_list или '
                                'написание category iiko (регистр и кавычки не важны); в suppliers '
@@ -477,7 +498,8 @@ TOOLS: List[ToolSpec] = [
         'управляющие): позиции по барам с qty, unit, price и line_sum, total_sum и sum_by_bar в руб., '
         'no_price_count, min_order (минимум поставщика: ok, missing, по барам), expected_at — желаемая '
         'поставка при отправке сегодня, text — готовое сообщение поставщику, автор последней правки. '
-        'Формат и правила — common_docs_read(\'orders\').',
+        'conflicting_sources — один товар в одном баре у нескольких поставщиков. Сначала уточнить '
+        'количества у владельца. Формат и правила — common_docs_read(\'orders\').',
         path='/api/orders/draft', examples=[{}],
     ),
     _tool(
@@ -521,7 +543,19 @@ TOOLS: List[ToolSpec] = [
         _obj({'supplier': _str('Точное имя поставщика из stocks_order_drafts (drafts[].supplier).'),
               'expected_at': _str('Ожидаемая дата поставки YYYY-MM-DD; без неё — ближайший день '
                                   'доставки по сроку и дням доставки поставщика.', format='date'),
-              'note': _ORDER_NOTE},
+              'note': _ORDER_NOTE,
+              'confirmed_sources': {
+                  'type': 'array',
+                  'description': 'Только после явной сверки владельцем — весь список conflicting_sources '
+                                 'выбранной карточки из stocks_order_drafts в исходном порядке. '
+                                 'При конфликте или изменении строк без сверки запрос вернёт 409.',
+                  'items': _obj({
+                      'supplier': _str('Точное имя карточки.'),
+                      'product_id': _ORDER_ITEM_PROPS['product_id'],
+                      'bar': _ORDER_ITEM_PROPS['bar'],
+                      'qty': _ORDER_ITEM_PROPS['qty'],
+                  }, required=['supplier', 'product_id', 'bar', 'qty']),
+              }},
              required=['supplier']),
         method='POST', path='/api/orders/send', body='json', read_only=False, destructive=True,
     ),
@@ -611,23 +645,11 @@ TOOLS: List[ToolSpec] = [
         _obj({
             'name': _str('Имя поставщика (как в stocks_suppliers_list); нового — создаёт. Регистр и '
                          'кавычки при поиске не важны.'),
-            'aliases': {'type': 'array', 'items': {'type': 'string'},
-                        'description': 'ПОЛНЫЙ список написаний category из iiko (заменяет прежний). '
-                                       'Добавить одно — stocks_supplier_alias_add.'},
-            'lead_time_days': _int('Срок поставки в днях доставки, не календарных (1..60).',
-                                   minimum=MIN_LEAD_TIME_DAYS, maximum=MAX_LEAD_TIME_DAYS),
-            'delivery_weekdays': {'type': 'array', 'minItems': 1,
-                                  'items': {'type': 'integer', 'minimum': 0, 'maximum': 6},
-                                  'description': 'Дни доставки: 0 = пн … 6 = вс; хотя бы один.'},
-            'pack_size': _int('Кратность упаковки для фасовки и кухни (1..10000); у кег не '
-                              'используется — там объём бочки.', minimum=1, maximum=MAX_PACK_SIZE),
-            'self_pickup': _bool('Самовывоз (Метро, Лента): список покупок, а не сообщение поставщику.'),
-            'min_order_sum': _int('Минимальный заказ, руб. (0 — нет минимума).',
-                                  minimum=0, maximum=MAX_MIN_ORDER_SUM),
-            'min_order_scope': _str('Охват минимума: bar — на каждую доставку в бар, order — на весь '
-                                    'заказ по всем барам.', enum=list(MIN_ORDER_SCOPES)),
-            'note': _str('Заметка для людей (до 500 символов, длиннее обрезается).',
-                         maxLength=SUPPLIER_NOTE_LIMIT),
+            **_SUPPLIER_FIELDS,
+            'expected': dict(_obj(_SUPPLIER_FIELDS),
+                             description='Для существующей записи — исходные значения только изменяемых '
+                                         'полей из stocks_suppliers_list. При конфликте 409, сверить оба '
+                                         'значения с владельцем. Для одного переименования передать {}.'),
             'rename_to': _str('Новое имя поставщика; нельзя занять чужое имя или написание.'),
         }, required=['name']),
         method='PUT', path='/api/suppliers/<path:name>', path_params=['name'], body='json',

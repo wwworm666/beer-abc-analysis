@@ -334,6 +334,79 @@ def test_order_keeps_prices_and_sum_after_send():
         assert [it.get('price') for it in stored['items']] == [150.0, None]
 
 
+def test_minimum_edit_preserves_aliases_and_single_draft():
+    with _client() as (c, store):
+        directory = ro.get_supplier_directory()
+        aliases = ['ООО "Май"', 'Май розница']
+        directory.delete('ООО "Май"')
+        directory.upsert('Север', {'aliases': aliases, 'min_order_sum': 1000}, USER)
+        url = '/api/orders/draft'
+        assert _post(c, url, _item(qty=4, supplier=aliases[0]))[0] == 200
+        assert _post(c, url, _item(qty=2, bar=BAR_BOL, supplier=aliases[1]))[0] == 200
+        directory.upsert('Север', {'aliases': ', '.join(aliases), 'min_order_sum': '2000'}, USER)
+        assert _post(c, url, _item(qty=5, supplier=aliases[1]))[0] == 200
+        assert directory.get('Север')['aliases'] == aliases
+        drafts = c.get(url).get_json()['drafts']
+        assert [d['supplier'] for d in drafts] == ['Север']
+        assert {i['bar']: i['qty'] for i in drafts[0]['items']} == {BAR_LIG: 5, BAR_BOL: 2}
+        assert drafts[0]['min_order']['sum'] == 2000
+
+
+def test_conflicting_sources_guard_updates_batch_and_send():
+    with _client() as (c, store):
+        url = '/api/orders/draft'
+        send = '/api/orders/send'
+        store.set_draft_items('Метро', [_item(qty=4), _item(bar=BAR_BOL, qty=2)], USER)
+        # Исторические записи из двух карточек. Проверяем и устаревшие клиенты.
+        store.set_draft_item('Лента', _item(qty=5), USER)
+        before = store.get_drafts()
+        drafts = c.get(url).get_json()['drafts']
+        sources = drafts[0]['conflicting_sources']
+        assert [(s['supplier'], s['qty']) for s in sources] == [('Лента', 5), ('Метро', 4)]
+        assert drafts[1]['conflicting_sources'] == sources
+        assert all(s['product_id'] == 'p1' and s['bar'] == BAR_LIG for s in sources)
+        for path, body in (
+            (url, _item(qty=9)),
+            (url, _item(qty=0, source_qty=7)),
+            (url + '/batch', {'items': [_item(pid='p2', supplier='Третий'), _item(qty=9)]}),
+            (send, {'supplier': 'Метро'}),
+            (send, {'supplier': 'Метро', 'confirmed_sources': sources[:1]}),
+        ):
+            code, data = _post(c, path, body)
+            assert code == 409 and data['code'] == 'draft_conflict', data
+            assert store.get_drafts() == before and not store.list_orders()
+        assert _post(c, url, _item(qty=6, source_qty=4))[0] == 200
+        assert _post(c, send, {'supplier': 'Метро', 'confirmed_sources': sources})[0] == 409
+        new_sources = c.get(url).get_json()['drafts'][0]['conflicting_sources']
+        code, result = _post(c, send, {'supplier': 'Метро', 'confirmed_sources': new_sources})
+        assert code == 200, result
+        assert {it['bar']: it['qty'] for it in result['order']['items']} == {BAR_LIG: 6, BAR_BOL: 2}
+        assert store.draft_quantities(BAR_LIG) == {'p1': 5}
+        assert _post(c, send, {'supplier': 'Лента', 'confirmed_sources': new_sources})[0] == 409
+        assert _post(c, send, {'supplier': 'Лента'})[0] == 200
+
+
+def test_supplier_changed_since_board_load_keeps_old_source():
+    with _client() as (c, store):
+        url = '/api/orders/draft'
+        store.set_draft_item('Север', _item(qty=4), USER)
+        before = store.get_drafts()
+        assert _post(c, url, _item(supplier='Май', qty=5))[0] == 409
+        assert _post(c, url, _item(supplier='Май', qty=0))[0] == 409
+        assert _post(c, url + '/batch', {'items': [_item(pid='p2'), _item(pid='p2', supplier='Май')]})[0] == 409
+        assert store.get_drafts() == before
+        # Старое имя после изменения справочника теперь алиас. Удалить его можно
+        # только адресно из этой карточки, не меняя другую позицию в том же баре.
+        store.set_draft_item('Май', _item(qty=5), USER)
+        ro.get_supplier_directory().upsert('Север', {'aliases': ['Май']}, USER)
+        assert _post(c, url, _item(supplier='Май', qty=0, source_qty=5))[0] == 200
+        assert store.get_drafts() == before
+        assert _post(c, url, _item(supplier='Май', qty=3, source_qty=5))[0] == 409
+        assert store.get_drafts() == before
+        assert _post(c, url, _item(supplier='Май', qty=5))[0] == 200
+        assert list(store.get_drafts()) == ['Север']
+
+
 if __name__ == '__main__':
     import inspect
     failed = 0

@@ -191,12 +191,20 @@
         ts.textContent = snap.refreshed_at
             ? 'данные на ' + (Snap ? Snap.fmtStamp(snap.refreshed_at) : '')
             : 'за ' + (me.month_label || me.month) + (frozen ? ' снимка нет' : ' ещё не собран');
+        if (me.refresh && me.refresh.last_error) {
+            var warning = document.createElement('div');
+            warning.className = 'me-empty is-warn';
+            warning.setAttribute('role', 'status');
+            warning.textContent = me.refresh.last_error;
+            notice.appendChild(warning);
+        }
         renderRefreshBtn(btn, me.refresh || {});
 
         if (snap.status !== 'ok' || !me.money) {
-            notice.innerHTML = '<div class="me-empty">'
-                + esc(ident.message || 'Показатели за этот месяц пока не посчитаны.')
-                + '</div>';
+            var empty = document.createElement('div');
+            empty.className = 'me-empty';
+            empty.textContent = ident.message || 'Показатели за этот месяц пока не посчитаны.';
+            notice.appendChild(empty);
             return;
         }
         if (!Snap) return;

@@ -217,7 +217,7 @@ def _recommend_at(row, extra_days):
     Полка при этом считается пустой, а не «минус три»: недостачу заказом не
     закрывают, её ищут в учёте.
     """
-    if row['blocked']:
+    if row['blocked'] or row.get('needs_reconciliation'):
         return 0
     return _calc_recommendation(row['effective_stock'], row['avg_sales'],
                                 row['horizon_days'] + extra_days, row['pack_size'],
@@ -656,7 +656,7 @@ def _draft_sum(draft_items, only_bar=None, exclude_bar=None):
 
 
 def _orders_context(snapshot, bar, target_store_id):
-    """Заказы поставщикам для доски: сверка с приходами и количества «в пути»/в черновике.
+    """Только чтение общих заказов и черновиков. Совпадения с приходами требуют сверки.
 
     Возвращает (on_order, open_orders, draft_qty, draft_items, error):
         on_order     — сумма по открытым заказам (sent/received, ещё не оприходовано)
@@ -674,9 +674,10 @@ def _orders_context(snapshot, bar, target_store_id):
     """
     try:
         store = get_order_store()
-        store.reconcile_with_operations(snapshot.get('operations') or [], _bar_store_map())
         scope_bar = bar if target_store_id else None
-        on_order, open_orders, drafts, draft_items = store.open_state(scope_bar)
+        on_order, open_orders, drafts, draft_items = store.open_state(
+            scope_bar, operations=snapshot.get('operations') or [], bar_store_map=_bar_store_map(),
+            window_from=window_meta(snapshot)['window_from'])
         return on_order, open_orders, drafts, draft_items, None
     except Exception as e:  # noqa: BLE001 — доска важнее сверки заказов, но молчать нельзя
         print(f"[ORDERS] orders context unavailable: {e}")
@@ -1512,9 +1513,9 @@ def get_order_board():
                        заказ должен дожить до следующей возможности получить товар
 
     Где:
-        on_order         — уже заказано и не оприходовано в iiko (открытые
-                           заказы core/order_store: «отправлено» и «приехало»);
-                           страница не просит второй раз то, что в пути (S-12)
+        on_order         — сумма незакрытых позиций. Если найден возможный
+                           приход, показываем кандидатов для ручной сверки.
+                           До неё effective_stock и recommended равны null.
         avg_sales        — расход/день по складу выбранного бара за окно
                            (core/stock_consumption.aggregate_consumption:
                            продажи и списания; перемещения между барами в расход
@@ -1576,6 +1577,12 @@ def get_order_board():
         on_order_map, open_orders_map, draft_map, draft_items_map, orders_error = _orders_context(
             snapshot, bar, target_store_id)
         directory = get_supplier_directory().view()
+        sources_by_product = {}
+        for name, entries in sorted(draft_items_map.items()):
+            for entry in entries:
+                if not target_store_id or entry['bar'] == bar:
+                    sources_by_product.setdefault(entry['product_id'], []).append(
+                        {'bar': entry['bar'], 'supplier': name, 'qty': entry['qty']})
         # Цена единицы для суммы заказа: последняя приходная накладная, иначе себестоимость
         # остатка (core/purchase_price). Нужна минимальному заказу поставщика в рублях.
         prices = resolve_prices(snapshot['operations'], snapshot['balances'], products.keys())
@@ -1588,6 +1595,13 @@ def get_order_board():
             st = stats[product_id]
             avg_sales = st['avg_per_day']
             on_order = float(on_order_map.get(product_id, 0.0))
+            candidates = [order['invoice_candidates'] for order in open_orders_map.get(product_id, [])
+                          if order.get('invoice_candidates')]
+            # Для одной позиции и бара наборы приходов после отправки вложены
+            # друг в друга. Два совпадения в баре могут ссылаться на один приход.
+            candidate_bars = [matches[0]['bar'] for matches in candidates]
+            history_incomplete = any(o.get('history_incomplete') for o in open_orders_map.get(product_id, []))
+            needs_check = bool(candidates) or history_incomplete
 
             nearest_expiry = None
             days_to_expiry = None
@@ -1625,8 +1639,9 @@ def get_order_board():
             last_out = st.get('last_out')
             stale = bool(data.get('no_stock_row')) and (
                 last_out is None or (today - last_out).days > NO_STOCK_RECENT_DAYS)
-            # Полка плюс то, что в пути: именно из этого считается дефицит.
-            effective_stock = shelf_stock + on_order
+            # Приход мог войти в остаток. Для срочности берём полку, пока
+            # человек не проверит открытый заказ. Рекомендацию не выдаём.
+            effective_stock = shelf_stock if needs_check else shelf_stock + on_order
             price_info = prices.get(product_id) or {}
             row = {
                 'product_id': product_id, 'data': data, 'st': st, 'supplier': supplier,
@@ -1636,6 +1651,9 @@ def get_order_board():
                 'shelf_stock': shelf_stock, 'keg_liters': keg_liters, 'keg_source': keg_source,
                 'no_stock_row': bool(data.get('no_stock_row')), 'last_out': last_out,
                 'blocked': stale,
+                'needs_reconciliation': needs_check,
+                'history_incomplete': history_incomplete,
+                'ambiguous_reconciliation': len(set(candidate_bars)) < len(candidate_bars),
                 'horizon_days': horizon_days, 'days_to_delivery': days_to_delivery,
                 'first_delivery': first_delivery, 'next_delivery': next_delivery,
                 'days_to_expiry': days_to_expiry, 'nearest_expiry': nearest_expiry,
@@ -1658,8 +1676,10 @@ def get_order_board():
         for supplier, group_rows in by_supplier.items():
             params = params_by_supplier[supplier]
             other_sum = _draft_sum(draft_items_map.get(supplier), exclude_bar=bar)
+            needs_check = any(r['needs_reconciliation'] for r in group_rows)
             state = _min_order_state(group_rows, params, other_bars_sum=other_sum,
-                                     apply_fill=bool(target_store_id))
+                                     apply_fill=bool(target_store_id) and not needs_check)
+            state['needs_reconciliation'] = needs_check
             state['supplier'] = supplier
             state['draft_bar_sum'] = _draft_sum(draft_items_map.get(supplier), only_bar=bar)
             state['draft_total_sum'] = _draft_sum(draft_items_map.get(supplier))
@@ -1673,6 +1693,10 @@ def get_order_board():
             cover_days = row['horizon_days'] + extra_days
             target_stock = row['avg_sales'] * (cover_days + SAFETY_DAYS)
             last_in = st.get('last_in')
+            sources = sources_by_product.get(row['product_id'], [])
+            # Отдельные бары в сводке не конфликтуют друг с другом.
+            draft_conflict = (len({s['bar'] for s in sources}) != len(sources)
+                              or any(s['supplier'] != row['supplier'] for s in sources))
 
             items.append({
                 'product_id': row['product_id'],
@@ -1695,7 +1719,9 @@ def get_order_board():
                 'kegs': (int(round(recommended / row['keg_liters']))
                          if row['keg_liters'] and recommended else None),
                 'open_orders': open_orders_map.get(row['product_id'], []),
-                'draft_qty': draft_map.get(row['product_id'], 0.0),
+                'draft_qty': None if draft_conflict else draft_map.get(row['product_id'], 0.0),
+                'draft_sources': sources,
+                'draft_conflict': draft_conflict,
                 'avg_sales': round(row['avg_sales'], 2),
                 'weekly_sales': round(row['avg_sales'] * DAYS_PER_WEEK, 2),
                 'days_in_period': st['days_in_period'],
@@ -1725,6 +1751,18 @@ def get_order_board():
                                   if last_in else None),
             })
             it = items[-1]
+            it['needs_reconciliation'] = row['needs_reconciliation']
+            it['ambiguous_reconciliation'] = row['ambiguous_reconciliation']
+            if it['needs_reconciliation']:
+                reason = 'Сверьте приход с заказом. Товар уже мог попасть в остаток.'
+                if row['ambiguous_reconciliation']:
+                    reason = 'Сверьте несколько заказов. Один приход может подходить к каждому из них.'
+                elif row['history_incomplete']:
+                    reason = 'Заказ старше периода операций. Сверьте приход в iiko вручную.'
+                it.update(effective_stock=None, recommended=None, recommended_base=None, line_sum=None,
+                          reason_code='reconcile', section='decide',
+                          reason=reason)
+                continue
             it['reason_code'], it['reason'] = _reason({
                 'unit': data['unit'], 'stock': row['stock'], 'shelf': row['shelf_stock'],
                 'on_order': row['on_order'], 'blocked': row['blocked'], 'last_out': row['last_out'],
@@ -1788,9 +1826,12 @@ def get_order_board():
             'active_count': sum(1 for i in items if i['velocity'] in ('regular', 'fast')),
             'slow_count': sum(1 for i in items if i['velocity'] == 'slow'),
             'dead_count': sum(1 for i in items if i['velocity'] == 'dead'),
-            'recommended_total': sum(i['recommended'] for i in items),
+            'recommended_total': sum(i['recommended'] or 0 for i in items),
+            'reconciliation_count': sum(i['needs_reconciliation'] for i in items),
+            'ambiguous_reconciliation_count': sum(r['ambiguous_reconciliation'] for r in rows),
             'on_order_count': sum(1 for i in items if i['on_order'] > 0),
-            'draft_count': sum(1 for i in items if i['draft_qty'] > 0),
+            'draft_count': sum(1 for i in items if i['draft_sources']),
+            'draft_conflict_count': sum(i['draft_conflict'] for i in items),
             'decide_count': sum(1 for i in items if i['section'] == 'decide'),
             'idle_count': sum(1 for i in items if i['section'] == 'idle'),
             'no_stock_count': sum(1 for i in items if i['no_stock_row']),

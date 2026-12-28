@@ -126,7 +126,10 @@ def employee_dashboard():
 @pages_bp.route('/salary')
 def salary_page():
     """Страница расчёта ЗП сотрудников (премии + штрафы + KPI + часы)"""
-    return render_template('bonus.html')
+    from core.salary_gsheet import writes_enabled
+    from core.salary_scheduler import nightly_active
+    return render_template('bonus.html', google_writes=writes_enabled(),
+                           google_nightly=nightly_active())
 
 
 @pages_bp.route('/goals')

@@ -1,3 +1,4 @@
+import math
 import os
 import requests
 import json
@@ -5,7 +6,7 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from core.iiko_api import IikoAPI
+from core.iiko_api import IikoAPI, response_failed
 
 # Верхние группы номенклатуры iiko, по которым фильтруются отчёты. Фильтр идёт
 # по ИМЕНИ группы: если её переименуют в iiko, запрос молча вернёт пусто — поэтому
@@ -14,6 +15,26 @@ TOP_PARENT_DRAFT = "Напитки Розлив"
 TOP_PARENT_BOTTLES = "Напитки Фасовка"
 # Кухня — строго группа «ЕДА», как на дашборде (core/dashboard_analysis.py).
 TOP_PARENT_KITCHEN = "ЕДА"
+
+
+def _checked_olap(data, *fields):
+    """Отчёты с группировкой по AuthUser. Пустой список допустим, потеря поля — нет."""
+    if not isinstance(data, dict) or response_failed(data) or not isinstance(data.get('data'), list):
+        raise ValueError('Неполный ответ OLAP')
+    required = {'AuthUser', *fields}
+    numbers = required & {'DishAmountInt', 'DishDiscountSumInt', 'UniqOrderId.OrdersCount',
+                          'OrderNum', 'DiscountSum', 'ProductCostBase.ProductCost', 'ProductCostBase.MarkUp'}
+    for row in data['data']:
+        if not isinstance(row, dict) or not required.issubset(row):
+            raise ValueError('Неполная строка OLAP')
+        for key in numbers:
+            value = row[key]
+            # У позиции без себестоимости может не быть наценки.
+            if value is None and key in ('ProductCostBase.MarkUp', 'ProductCostBase.ProductCost'):
+                continue
+            if isinstance(value, bool) or not math.isfinite(float(value)):
+                raise ValueError('Некорректный показатель OLAP')
+    return data
 
 
 class OlapReports:
@@ -493,7 +514,8 @@ class OlapReports:
 
             if response.status_code == 200:
                 print("[OK] Otchet po razlivnomu s oficiiantami uspeshno poluchen!")
-                return self._alias_auth_to_waiter(response.json())
+                return self._alias_auth_to_waiter(_checked_olap(
+                    response.json(), 'DishDiscountSumInt', 'DishAmountInt', 'ProductCostBase.ProductCost'))
             else:
                 print(f"[ERROR] Oshibka polucheniya otcheta: {response.status_code}")
                 print(f"   Otvet servera: {response.text}")
@@ -1654,7 +1676,8 @@ class OlapReports:
 
             if response.status_code == 200:
                 print("[OK] Otchet po fasovke s oficiantami uspeshno poluchen!")
-                return self._alias_auth_to_waiter(response.json())
+                return self._alias_auth_to_waiter(_checked_olap(
+                    response.json(), 'DishDiscountSumInt', 'DishAmountInt', 'ProductCostBase.ProductCost'))
             else:
                 print(f"[ERROR] Oshibka polucheniya otcheta: {response.status_code}")
                 print(f"   Otvet servera: {response.text}")
@@ -1701,7 +1724,8 @@ class OlapReports:
 
             if response.status_code == 200:
                 print("[OK] Otchet po kukhne s oficiantami uspeshno poluchen!")
-                return self._alias_auth_to_waiter(response.json())
+                return self._alias_auth_to_waiter(_checked_olap(
+                    response.json(), 'DishDiscountSumInt', 'DishAmountInt', 'ProductCostBase.ProductCost'))
             else:
                 print(f"[ERROR] Oshibka polucheniya otcheta: {response.status_code}")
                 print(f"   Otvet servera: {response.text}")
@@ -1748,14 +1772,13 @@ class OlapReports:
 
             if response.status_code == 200:
                 print("[OK] Otchet po otmenam/vozvratam uspeshno poluchen!")
-                return self._alias_auth_to_waiter(response.json())
+                return self._alias_auth_to_waiter(_checked_olap(response.json(), 'OrderNum'))
             else:
                 print(f"[ERROR] Oshibka polucheniya otcheta: {response.status_code}")
-                print(f"   Otvet servera: {response.text}")
                 return None
 
         except Exception as e:
-            print(f"[ERROR] Oshibka: {e}")
+            print(f"[ERROR] OLAP cancelled {type(e).__name__}")
             return None
 
     def _build_kitchen_olap_request_with_waiter(self, date_from, date_to, bar_name=None):
@@ -1928,7 +1951,8 @@ class OlapReports:
             )
 
             if response.status_code == 200:
-                result = response.json()
+                result = _checked_olap(response.json(), 'UniqOrderId.OrdersCount', 'DishDiscountSumInt',
+                                       'DiscountSum', 'DishAmountInt')
                 print("[OK] Agregirovannye metriki polucheny!")
 
                 # Преобразуем в dict по именам сотрудников (AuthUser = "Авторизовал")
@@ -2140,15 +2164,15 @@ class OlapReports:
                     headers=headers, timeout=60
                 )
                 if response.status_code == 200:
-                    data = response.json()
+                    data = _checked_olap(response.json(), *request_body['groupByRowFields'],
+                                         *request_body['aggregateFields'])
                     print(f"[OK] OLAP KPI {label}: {len(data.get('data', []))} rows")
                     return data
                 else:
                     print(f"[ERROR] OLAP KPI {label}: HTTP {response.status_code}")
-                    print(f"   Response: {response.text[:300]}")
                     return None
             except Exception as e:
-                print(f"[ERROR] OLAP KPI {label}: {e}")
+                print(f"[ERROR] OLAP KPI {label}: {type(e).__name__}")
                 return None
 
         from concurrent.futures import ThreadPoolExecutor
@@ -2162,7 +2186,7 @@ class OlapReports:
         # Сбой любого из двух запросов — ошибка всего расчёта, а не нули: без
         # categories доли кухни/розлива и «Доля чеков с едой» молча стали бы 0
         # и KPI заплатил бы ×0 (правило «частичный сбой — ошибка, а не нули»,
-        # docs/olap-agent.md). Роут отвечает 500 «OLAP не вернул данные».
+        # docs/olap-agent.md). Роут отвечает 503.
         if summary_raw is None or categories_raw is None:
             return None
 
@@ -2194,6 +2218,10 @@ class OlapReports:
                         'checks': int(row.get('UniqOrderId.OrdersCount', 0) or 0),
                     })
 
+        # Два отчёта используют один фильтр продаж. В одной группировке
+        # сотрудник не может исчезнуть при наличии продаж в другой.
+        if summary.keys() != categories.keys():
+            return None
         print(f"[OK] OLAP KPI parsed: {len(summary)} employees in summary, "
               f"{len(categories)} in categories")
 
@@ -2215,14 +2243,14 @@ class OlapReports:
             {waiter_name: {dish_name: {'count': float, 'revenue': float}}} —
             имена блюд как в ответе OLAP; сопоставление с настройкой делает
             вызывающая сторона (routes/employee.py) через normalize_dish_name.
-            Пустой dict — блюда не заданы или запрос не удался.
+            Пустой dict — нет продаж или блюда не заданы. None — сбой.
         """
         names = [n for n in (dish_names or []) if isinstance(n, str) and n.strip()]
         if not names:
             return {}
         if not self.token:
             print("[ERROR] Snachala nuzhno podklyuchitsya (vizovite connect())")
-            return {}
+            return None
 
         print(f"\n[OLAP] Zaprashivayu prodazhi blyud po sotrudnikam: {len(names)} poziciy")
 
@@ -2265,12 +2293,12 @@ class OlapReports:
                                      headers={"Content-Type": "application/json"},
                                      timeout=60)
             if response.status_code != 200:
-                print(f"[ERROR] OLAP prodazhi blyud: HTTP {response.status_code}: {response.text[:300]}")
-                return {}
-            rows = response.json().get('data', []) or []
+                print(f"[ERROR] OLAP prodazhi blyud: HTTP {response.status_code}")
+                return None
+            rows = _checked_olap(response.json(), 'DishName', 'DishAmountInt', 'DishDiscountSumInt')['data']
         except Exception as e:
-            print(f"[ERROR] OLAP prodazhi blyud: {e}")
-            return {}
+            print(f"[ERROR] OLAP prodazhi blyud: {type(e).__name__}")
+            return None
 
         by_waiter = {}
         for row in rows:
@@ -2282,7 +2310,7 @@ class OlapReports:
                 count = float(row.get('DishAmountInt', 0) or 0)
                 revenue = float(row.get('DishDiscountSumInt', 0) or 0)
             except (TypeError, ValueError):
-                continue
+                return None
             cell = by_waiter.setdefault(waiter, {}).setdefault(dish, {'count': 0.0, 'revenue': 0.0})
             cell['count'] += count
             cell['revenue'] += revenue
@@ -2358,11 +2386,11 @@ class OlapReports:
                                      headers={"Content-Type": "application/json"},
                                      timeout=60)
             if response.status_code != 200:
-                print(f"[ERROR] OLAP cheki so skidkami: HTTP {response.status_code}: {response.text[:300]}")
+                print(f"[ERROR] OLAP cheki so skidkami: HTTP {response.status_code}")
                 return None
-            rows = response.json().get('data', []) or []
+            rows = _checked_olap(response.json(), 'ItemSaleEventDiscountType', 'UniqOrderId.OrdersCount')['data']
         except Exception as e:
-            print(f"[ERROR] OLAP cheki so skidkami: {e}")
+            print(f"[ERROR] OLAP cheki so skidkami: {type(e).__name__}")
             return None
 
         by_waiter = {}
@@ -2374,7 +2402,7 @@ class OlapReports:
             try:
                 checks = int(float(row.get('UniqOrderId.OrdersCount', 0) or 0))
             except (TypeError, ValueError):
-                continue
+                return None
             cell = by_waiter.setdefault(waiter, {})
             cell[discount] = cell.get(discount, 0) + checks
 
@@ -2868,11 +2896,11 @@ class OlapReports:
             bar_name: str - название бара или None для всех баров
 
         Returns:
-            dict - {waiter_name: count_of_new_cards}
+            dict - {waiter_name: count_of_new_cards}, None при сбое
         """
         if not self.token:
             print("[ERROR] Snachala nuzhno podklyuchitsya (vizovite connect())")
-            return {}
+            return None
 
         print(f"\n[OLAP] Zaprashivayu novye karty loyalnosti (po telefonu)...")
         print(f"   Period: {date_from} - {date_to}")
@@ -2934,7 +2962,7 @@ class OlapReports:
             )
 
             if response.status_code == 200:
-                result = response.json()
+                result = _checked_olap(response.json(), 'Delivery.CustomerPhone')
                 print("[OK] Danye po kartam loyalnosti polucheny!")
 
                 # Считаем уникальные телефоны по сотрудникам
@@ -2952,12 +2980,11 @@ class OlapReports:
                 return {name: len(cards) for name, cards in waiter_cards.items()}
             else:
                 print(f"[ERROR] Oshibka: {response.status_code}")
-                print(f"   Otvet: {response.text}")
-                return {}
+                return None
 
         except Exception as e:
-            print(f"[ERROR] Oshibka: {e}")
-            return {}
+            print(f"[ERROR] OLAP loyalty {type(e).__name__}")
+            return None
 
     def get_new_guests_count(self, date_from, date_to, bar_name=None):
         """

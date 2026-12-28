@@ -11,20 +11,22 @@ category из iiko, срок поставки в днях доставки, дн
                                             которые ни к кому не привязаны
     PUT    /api/suppliers/<name>          — создать/обновить {aliases, lead_time_days,
                                             delivery_weekdays, pack_size, self_pickup,
-                                            min_order_sum, min_order_scope, note, rename_to?}
+                                            min_order_sum, min_order_scope, note, rename_to?, expected?}
     DELETE /api/suppliers/<name>          — удалить
     POST   /api/suppliers/<name>/aliases  — {alias} добавить одно написание
 """
+from contextlib import nullcontext
 from functools import wraps
 
 from flask import Blueprint, jsonify, request
 
 from core.auth_guard import current_user
-from core.order_store import OrderStoreUnavailable, get_order_store
+from core.order_store import DraftConflict, OrderStoreUnavailable, get_order_store
 from core.supplier_directory import (DEFAULT_LEAD_TIME_DAYS, DEFAULT_MIN_ORDER_SCOPE,
                                      DEFAULT_MIN_ORDER_SUM, DEFAULT_PACK_SIZE, MAX_LEAD_TIME_DAYS,
                                      MAX_MIN_ORDER_SUM, MIN_LEAD_TIME_DAYS, NO_SUPPLIER,
-                                     SupplierDirectoryUnavailable, categories_in_use, clean_name,
+                                     SupplierConflict, SupplierDirectoryUnavailable, categories_in_use,
+                                     clean_name,
                                      get_supplier_directory, normalize_name)
 from core.supplier_calendar import DEFAULT_DELIVERY_WEEKDAYS
 
@@ -108,21 +110,32 @@ def upsert_supplier(name):
     rename_to = clean_name(body.get('rename_to')) or None
     directory = get_supplier_directory()
     before = directory.get(name)
+    moving = rename_to and before and before['name'] != rename_to
+    record = None
     try:
-        record = directory.upsert(name, fields, current_user(), rename_to=rename_to)
+        move = get_order_store().moving_supplier(before['name'], rename_to) if moving else nullcontext()
+        checks = {'expected': body['expected']} if 'expected' in body else {}
+        with move as renamed:
+            record = directory.upsert(name, fields, current_user(), rename_to=rename_to, **checks)
+    except DraftConflict as e:
+        return _error(str(e), 409, code='draft_conflict', conflicting_sources=e.sources)
+    except SupplierConflict as e:
+        return _error(str(e), 409, code='supplier_conflict', conflicts=e.conflicts)
+    except OrderStoreUnavailable as e:
+        return _error(str(e), 503, code='orders_unavailable')
+    except OSError:
+        if record is None:
+            return _error('Проверка или запись поставщика недоступна. Обновите данные.', 503)
+        # Два независимых файла: после записи справочника возможен отказ диска.
+        renamed = None
     except ValueError as e:
         return _error(str(e))
     payload = _payload(directory)
     payload['supplier'] = record
-    # Переименование: черновики и заказы под старым именем переезжают под новое,
-    # иначе они остались бы «по умолчанию» и отдельной карточкой.
-    if before and before['name'] != record['name']:
-        try:
-            payload['orders_renamed'] = get_order_store().rename_supplier(before['name'], record['name'])
-        except OrderStoreUnavailable as e:
-            print(f"[SUPPLIERS] orders not renamed: {e}")
-            payload['orders_renamed'] = None
-            payload['warning'] = 'Поставщик переименован, но файл заказов недоступен: черновики и заказы остались под старым именем'
+    if moving:
+        payload['orders_renamed'] = renamed
+        if renamed is None:
+            payload['warning'] = 'Имя изменено. Проверьте перенос черновиков и заказов перед следующей правкой.'
     return jsonify(payload)
 
 

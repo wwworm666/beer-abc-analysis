@@ -295,6 +295,7 @@ def build_month(app, month: str, *, tag: str = 'manual') -> Dict:
     """
     import time
     from core.me_identity import norm_name as _norm
+    from core.salary_payload import shifts_differ
 
     started = time.time()
     report = {'month': month, 'written': False, 'employees': 0,
@@ -312,6 +313,21 @@ def build_month(app, month: str, *, tag: str = 'manual') -> Dict:
         kpi_data, status['kpi'] = _call_source(app, 'kpi_calculate',
                                                date_from, date_to)
 
+        if 'error' not in (status['bonus'], status['kpi']) and shifts_differ(bonus_data, kpi_data):
+            status.update(bonus='error', kpi='error', hours='skipped', olap_metrics='skipped')
+            report['source_status'] = status
+            report['error'] = 'Кассовые смены iiko изменились во время расчёта. Повторите обновление.'
+            return report
+        if 'error' in (status['bonus'], status['kpi']):
+            failed = []
+            for key, answer, label in [('bonus', bonus_data, 'Премии'), ('kpi', kpi_data, 'KPI')]:
+                if status[key] == 'error':
+                    failed.append((answer or {}).get('source') or label)
+            status.update(hours='skipped', olap_metrics='skipped')
+            report['source_status'] = status
+            report['error'] = 'Не удалось обновить расчёт. Проверьте источники — ' + ', '.join(dict.fromkeys(failed)) + '.'
+            return report
+
         from extensions import shifts_mgr
         hours_emps = shifts_mgr.get_hours_by_role_for_period(date_from, date_to)
         roles_raw = shifts_mgr.get_roles()
@@ -325,11 +341,9 @@ def build_month(app, month: str, *, tag: str = 'manual') -> Dict:
         if bonus_emps or kpi_emps:
             olap_raw, status['olap_metrics'] = _fetch_metric_reports(date_from, date_to)
 
-        if status['bonus'] == 'error' or status['kpi'] == 'error' \
-                or status['olap_metrics'] == 'error':
+        if status['olap_metrics'] == 'error':
             report['source_status'] = status
-            report['error'] = ('istochnik dannyh sboynul, mesyac ne perezapisan: '
-                               + ', '.join(f'{k}={v}' for k, v in status.items()))
+            report['error'] = 'Не удалось получить показатели iiko OLAP.'
             return report
 
         snapshot = _assemble(month, date_from, date_to, bonus_emps, kpi_emps,
@@ -364,17 +378,19 @@ def _call_source(app, view_name, date_from, date_to):
     404 «нет данных за период» — НЕ сбой: в начале месяца продажи ещё не закрыты,
     премии честно нулевые, а часы и такси всё равно берутся из графика.
     """
-    from core.salary_payload import NoDataForPeriod, _call_view
+    from core.salary_payload import NoDataForPeriod, SalarySourceError, _call_view
     from routes import employee as emp_routes
 
     view = getattr(emp_routes, view_name)
     body = {'date_from': date_from, 'date_to': date_to}
     try:
         return _call_view(app, view, f'/api/{view_name}', method='POST', json=body), 'ok'
-    except NoDataForPeriod:
-        return {}, 'no_data'
+    except NoDataForPeriod as empty:
+        return empty.data, 'no_data'
+    except SalarySourceError as exc:
+        return {'source': exc.source}, 'error'
     except Exception as e:
-        print(f"[ME-SNAPSHOT] {view_name} sboy: {e}")
+        print(f"[ME-SNAPSHOT] {view_name} sboy: {type(e).__name__}")
         return {}, 'error'
 
 
@@ -935,8 +951,17 @@ def run_build(app, months: List[str] = None, *, tag: str = 'manual') -> Dict:
     finally:
         errors = [f"{m}: {r['error']}" for m, r in reports.items() if r.get('error')]
         finished_at = msk_now().isoformat(timespec='seconds')
-        write_refresh_state(last_finished_at=finished_at, running=False,
-                           last_error='; '.join(errors) if errors else None)
+        # В личном кабинете показываем только сбой выбранного месяца. Не
+        # публикуем текст произвольного исключения или детали соседнего месяца.
+        month_errors = read_refresh_state().get('month_errors') or {}
+        for month, report in reports.items():
+            if report.get('written'):
+                month_errors.pop(month, None)
+            else:
+                month_errors[month] = (report['error'] if report.get('source_status')
+                                       else 'Не удалось обновить расчёт.')
+        write_refresh_state(last_finished_at=finished_at, running=False, month_errors=month_errors,
+                            last_error='; '.join(errors) if errors else None)
         _progress(finished_at=finished_at, current_month=None,
                   error='; '.join(errors) if errors else None)
     return reports

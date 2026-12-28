@@ -32,6 +32,7 @@ os.environ['SESSION_COOKIE_SECURE'] = '0'
 from flask import Flask  # noqa: E402
 import routes.suppliers as rsup  # noqa: E402
 from routes.suppliers import suppliers_bp  # noqa: E402
+from core.order_store import OrderStore  # noqa: E402
 from core.supplier_directory import (SupplierDirectory, SupplierDirectoryUnavailable, normalize_name,  # noqa: E402
                                      make_record, seed_records, categories_in_use, NO_SUPPLIER,
                                      DEFAULT_LEAD_TIME_DAYS, DEFAULT_PACK_SIZE, SEED_SUPPLIERS,
@@ -221,7 +222,9 @@ def test_categories_in_use():
 @contextmanager
 def _client(nomenclature=None):
     d = _dir()
-    saved = (rsup.get_supplier_directory, rsup.current_user)
+    store = OrderStore(os.path.join(os.path.dirname(d.data_file), 'orders.json'))
+    saved = (rsup.get_supplier_directory, rsup.current_user, rsup.get_order_store)
+    rsup.get_order_store = lambda: store
     rsup.get_supplier_directory = lambda: d
     rsup.current_user = lambda: USER
     import core.stock_snapshot as ss
@@ -232,7 +235,7 @@ def _client(nomenclature=None):
     try:
         yield app.test_client(), d
     finally:
-        rsup.get_supplier_directory, rsup.current_user = saved
+        rsup.get_supplier_directory, rsup.current_user, rsup.get_order_store = saved
         ss.get_stocks_nomenclature = saved_nom
 
 
@@ -308,6 +311,122 @@ def test_api_without_nomenclature():
     with _client(None) as (c, _):
         payload = c.get('/api/suppliers').get_json()
         assert payload['nomenclature_available'] is False and payload['unmapped_categories'] == []
+
+
+def test_alias_string_not_characters_on_edit_rename_and_clear():
+    with _client() as (c, d):
+        url = '/api/suppliers/Север'
+        aliases = ['ООО "Май"', 'Май розница']
+        d.delete('ООО "Май"')
+        d.upsert('Север', {'aliases': aliases, 'min_order_sum': 1000}, USER)
+        r = c.put(url, json={'aliases': '  ООО "Май", Май розница;\nООО «МАЙ» ', 'min_order_sum': '2000'})
+        assert r.status_code == 200, r.get_json()
+        record = SupplierDirectory(d.data_file).get('Север')
+        assert record['aliases'] == aliases and record['min_order_sum'] == 2000
+        assert d.view().resolve('ООО «Май»') == d.view().resolve('май розница') == 'Север'
+        for patch in ({'lead_time_days': 4}, {'aliases': None}):
+            assert c.put(url, json=patch).get_json()['supplier']['aliases'] == aliases
+        assert c.put(url, json={'aliases': 'ООО "Май"; Метро'}).status_code == 400
+        assert d.get('Север')['aliases'] == aliases
+        for empty in ['', []]:
+            d.upsert('Север', {'aliases': aliases}, USER)
+            assert c.put(url, json={'aliases': empty}).get_json()['supplier']['aliases'] == []
+        rec = d.upsert('Север', {'aliases': 'ООО "Май"\nМай розница'}, USER, rename_to='Юг')
+        assert rec['aliases'] == [*aliases, 'Север']
+
+
+def test_supplier_compare_only_edited_fields_under_lock():
+    with _client() as (c, d):
+        name = 'Север'
+        url = '/api/suppliers/' + name
+        d.upsert(name, {'lead_time_days': 2, 'min_order_sum': 1000, 'aliases': ['Май']}, USER)
+        other = SupplierDirectory(d.data_file)
+        other.upsert(name, {'lead_time_days': 5}, USER)
+        other.add_alias(name, 'ИП Май', USER)
+        payload = {'min_order_sum': '2000', 'expected': {'min_order_sum': 1000}}
+        assert c.put(url, json=payload).status_code == 200
+        after = SupplierDirectory(d.data_file).get(name)
+        assert (after['min_order_sum'], after['lead_time_days'], after['aliases']) == (2000, 5, ['Май', 'ИП Май'])
+        payload.update(min_order_sum='3000', note='не терять')
+        payload['expected']['note'] = ''
+        r = c.put(url, json=payload)
+        assert r.status_code == 409
+        assert r.get_json()['conflicts'] == {'min_order_sum': {'current': 2000, 'proposed': 3000}}
+        assert d.get(name)['min_order_sum'] == 2000 and d.get(name)['note'] == ''
+        payload['expected']['min_order_sum'] = 2000
+        assert c.put(url, json=payload).status_code == 200
+        assert d.get(name)['note'] == 'не терять'
+        r = c.put(url, json={'aliases': '', 'expected': {'aliases': ['Май']}})
+        assert r.status_code == 409
+        assert r.get_json()['conflicts']['aliases'] == {'current': ['Май', 'ИП Май'], 'proposed': []}
+        for bad in ([], None, {}, {'note': ''}, {'min_order_sum': None}):
+            assert c.put(url, json={'min_order_sum': 30, 'expected': bad}).status_code == 400
+        assert d.get(name)['min_order_sum'] == 3000
+        other.delete(name)
+        assert c.put(url, json=payload).status_code == 409
+        assert d.get(name) is None
+
+
+def test_rename_conflict_and_concurrent_write_are_guarded_together():
+    with _client() as (client, directory):
+        store = rsup.get_order_store()
+        url = '/api/suppliers/Север'
+        directory.upsert('Север', {'aliases': ['Сев']}, USER)
+        line = {'product_id': 'p1', 'bar': 'Лиговский', 'qty': 4}
+        store.set_draft_item('Север', line, USER)
+        store.set_draft_item('Юг', dict(line, qty=5), USER)
+        before = store.get_drafts()
+        response = client.put(url, json={'rename_to': 'Юг', 'expected': {}})
+        assert response.status_code == 409 and response.get_json()['code'] == 'draft_conflict'
+        assert store.get_drafts() == before
+        assert directory.get('Север')['name'] == 'Север' and directory.get('Юг') is None
+        store.clear_drafts('Юг')
+        store.set_draft_item('Юг', dict(line, bar='Большой пр. В.О', qty=2), USER)
+        checked = []
+        save = directory._save
+
+        def assert_locked(data):
+            checked.append(store._lock.locked())
+            save(data)
+
+        directory._save = assert_locked
+        response = client.put(url, json={'rename_to': 'Юг', 'expected': {}})
+        assert response.status_code == 200 and checked == [True]
+        assert directory.get('Север')['name'] == directory.get('Сев')['name'] == 'Юг'
+        assert list(store.get_drafts()) == ['Юг']
+        assert store.draft_quantities('Лиговский') == {'p1': 4}
+        assert store.draft_quantities('Большой пр. В.О') == {'p1': 2}
+
+
+def test_failed_supplier_comparison_does_not_move_any_order():
+    with _client() as (client, directory):
+        store = rsup.get_order_store()
+        directory.upsert('Север', {'min_order_sum': 1000}, USER)
+        store.set_draft_item('Север', {'product_id': 'p1', 'bar': 'Лиговский', 'qty': 4}, USER)
+        before = store.get_drafts()
+        r = client.put('/api/suppliers/Север', json={'min_order_sum': 2000,
+                                                    'expected': {'min_order_sum': 500}, 'rename_to': 'Юг'})
+        assert r.status_code == 409 and r.get_json()['code'] == 'supplier_conflict'
+        assert store.get_drafts() == before
+        assert directory.get('Север')['min_order_sum'] == 1000 and directory.get('Юг') is None
+
+
+def test_order_move_write_failure_warns_after_name_was_saved():
+    with _client() as (client, directory):
+        store = rsup.get_order_store()
+        directory.upsert('Север', {}, USER)
+        store.set_draft_item('Север', {'product_id': 'p1', 'bar': 'Лиговский', 'qty': 4}, USER)
+        before = store.get_drafts()
+
+        def unavailable(_):
+            raise OSError('Недостаточно места на тестовом диске')
+
+        store._save = unavailable
+        r = client.put('/api/suppliers/Север', json={'rename_to': 'Юг', 'expected': {}})
+        assert r.status_code == 200
+        assert r.get_json()['orders_renamed'] is None and r.get_json()['warning']
+        assert directory.get('Север')['name'] == 'Юг'
+        assert store.get_drafts() == before
 
 
 if __name__ == '__main__':

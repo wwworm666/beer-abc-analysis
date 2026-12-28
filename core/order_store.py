@@ -28,18 +28,17 @@ price — цена единицы на момент добавления поз�
 от того, доступен ли iiko в момент отправки. Цена в текст поставщику не попадает: это
 наша закупочная оценка, а не его прайс.
 
-Статусы заказа: sent → received (вручную, «Приехало») → posted (автоматически,
-когда в iiko появилась приходная накладная по позиции и складу позже дня
-отправки; или вручную «Закрыть без сверки») ; cancelled. Пока заказ не posted,
-его количество вычитается из рекомендации как «в пути / приехало, ещё не
-оприходовано»: бухгалтерия проводит накладные с задержкой (решение владельца
-2026-09-10). Время — московское (core/msk_time), как у остальных модулей.
+Статусы заказа — sent, received («Приехало»), posted (закрыт), cancelled.
+Накладная по товару и складу после отправки требует сверки. Одной даты
+недостаточно для зачёта. Чтение доски не меняет файл, прежние закрытия
+сохраняются, ручные действия доступны. Время московское (core/msk_time).
 """
 import json
 import math
 import os
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime
 from typing import Dict, Iterable, List, Optional
 
@@ -59,7 +58,7 @@ DEFAULT_HISTORY_DAYS = 30
 SCHEMA_VERSION = 1
 MAX_QTY = 100000.0                                 # защита от 1e400/inf: больше не бывает
 ORDER_ID_HEX = 12                                  # ord-YYYYMMDD-<12 hex>: 48 бит, коллизии не ждём
-ORDER_UNMATCHED_WARN_DAYS = 7                      # «накладной нет N дн.»: столько дней после
+ORDER_UNMATCHED_WARN_DAYS = 7                      # «без сверки N дн.»: столько дней после
                                                    # ожидаемой даты открытый заказ подсвечивается
 
 _WEEKDAYS_RU = ('пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс')
@@ -71,6 +70,37 @@ class OrderStoreUnavailable(RuntimeError):
 
 def draft_key(product_id: str, bar: str) -> str:
     return f'{product_id}|{bar}'
+
+
+class DraftConflict(RuntimeError):
+    """Источники количества различаются или уже изменились."""
+
+    def __init__(self, sources):
+        super().__init__('Сверьте поставщика и количество во вкладке «К отправке». Черновик изменился или есть несколько источников.')
+        self.sources = sources
+
+
+def draft_sources(drafts):
+    """По товару и бару сохраняем все источники, включая старые написания."""
+    result = {}
+    for supplier, draft in sorted(drafts.items()):
+        for item in draft['items'].values():
+            key = draft_key(item['product_id'], item['bar'])
+            result.setdefault(key, []).append({
+                'supplier': supplier, 'product_id': item['product_id'], 'bar': item['bar'],
+                'qty': _qty(item.get('qty')),
+            })
+    return result
+
+
+def conflicting_sources(draft, sources):
+    return [row for key in sorted(draft['items']) if len(sources.get(key, ())) > 1 for row in sources[key]]
+
+
+def _check_rename(drafts, old, new):
+    if old != new and old in drafts and new in drafts:
+        if drafts[old]['items'].keys() & drafts[new]['items'].keys():
+            raise DraftConflict(conflicting_sources(drafts[old], draft_sources(drafts)))
 
 
 def _now() -> str:
@@ -181,7 +211,7 @@ def overdue_days(order: dict, today: Optional[date] = None) -> int:
 
 
 def unmatched_days(order: dict, today: Optional[date] = None) -> int:
-    """Сколько дней открытый заказ ждёт накладной сверх ORDER_UNMATCHED_WARN_DAYS
+    """Сколько дней открытый заказ ждёт проверки сверх ORDER_UNMATCHED_WARN_DAYS
     после ожидаемой даты (или дня отправки, если даты нет); 0 — рано тревожиться."""
     if order.get('status') not in OPEN_STATUSES:
         return 0
@@ -190,6 +220,35 @@ def unmatched_days(order: dict, today: Optional[date] = None) -> int:
         return 0
     waiting = ((today or _today()) - base).days
     return waiting if waiting > ORDER_UNMATCHED_WARN_DAYS else 0
+
+
+def _invoice_index(operations):
+    """Сведения для ручной сверки, без распределения приходов по заказам."""
+    by_product = {}
+    for row in operations:
+        if (row.get('documentType') != INCOMING_INVOICE
+                or str(row.get('incoming')).lower() != 'true'):
+            continue
+        product, store = row.get('product'), row.get('primaryStore')
+        if not product or not store:
+            continue
+        try:
+            day = datetime.strptime(str(row.get('date')), '%d.%m.%Y').date()
+        except ValueError:
+            continue
+        # Не обрезаем фактическое количество по лимиту ввода в черновике.
+        # Если количество отсутствует, накладная всё равно требует сверки.
+        try:
+            amount = float(row.get('amount'))
+            if not math.isfinite(amount):
+                amount = None
+        except (ValueError, TypeError, OverflowError):
+            amount = None
+        if amount is None or amount > 0:
+            by_product.setdefault((product, store), []).append((day, amount))
+    for entries in by_product.values():
+        entries.sort(key=lambda entry: entry[0])
+    return by_product
 
 
 class OrderStore:
@@ -258,31 +317,48 @@ class OrderStore:
         supplier = (supplier or '').strip()
         if not supplier:
             raise ValueError('supplier обязателен')
-        normalized = [self._normalize_item(it) for it in items]
+        return self.set_draft_groups({supplier: items}, user, check_sources=False).get(supplier)
+
+    def set_draft_groups(self, groups, user, *, check_sources=True):
+        """Одно чтение и одна запись для всех поставщиков. С доски нельзя затереть
+        чужой источник. Карточка поставщика указывает его имя и исходный объём.
+        """
         stamp = _now()
         login, name = _user_login(user), _user_name(user)
         with self._lock, file_lock(self._lock_path):
             data = self._load()
-            draft = data['drafts'].get(supplier) or {'supplier': supplier, 'items': {}}
-            for it in normalized:
-                key = draft_key(it['product_id'], it['bar'])
-                if it['qty'] <= 0:
-                    draft['items'].pop(key, None)
-                    continue
-                it['updated_at'] = stamp
-                it['updated_by'] = login
-                it['updated_by_name'] = name
-                draft['items'][key] = it
-            if draft['items']:
-                draft['updated_at'] = stamp
-                draft['updated_by'] = login
-                draft['updated_by_name'] = name
-                data['drafts'][supplier] = draft
-            else:
-                data['drafts'].pop(supplier, None)
-                draft = None
+            drafts = data['drafts']
+            sources = draft_sources(drafts) if check_sources else {}
+            touched = set()
+            for supplier, items in groups.items():
+                draft = drafts.get(supplier) or {'supplier': supplier, 'items': {}}
+                for raw in items:
+                    it = self._normalize_item(raw)
+                    key = draft_key(it['product_id'], it['bar'])
+                    if check_sources:
+                        current = sources.get(key, [])
+                        if 'source_qty' in raw:
+                            # Явная правка в карточке. Удалённую строку не воссоздаём.
+                            previous = draft['items'].get(key)
+                            if not previous or _qty(previous.get('qty')) != raw['source_qty']:
+                                raise DraftConflict(current)
+                        elif any(src['supplier'] != supplier for src in current):
+                            raise DraftConflict(current)
+                        if key in touched:
+                            raise DraftConflict(current)
+                        touched.add(key)
+                    if it['qty'] <= 0:
+                        draft['items'].pop(key, None)
+                        continue
+                    it.update(updated_at=stamp, updated_by=login, updated_by_name=name)
+                    draft['items'][key] = it
+                if draft['items']:
+                    draft.update(updated_at=stamp, updated_by=login, updated_by_name=name)
+                    drafts[supplier] = draft
+                else:
+                    drafts.pop(supplier, None)
             self._save(data)
-        return draft
+        return drafts
 
     def set_draft_item(self, supplier: str, item: dict, user: Optional[dict]) -> Optional[dict]:
         return self.set_draft_items(supplier, [item], user)
@@ -315,14 +391,24 @@ class OrderStore:
         return self._draft_quantities(self._load(), bar)
 
     def rename_supplier(self, old: str, new: str) -> int:
-        """Переименовать поставщика в черновиках и заказах (после переименования в
-        справочнике); возвращает число затронутых записей. Черновики сливаются."""
+        """Переименовать в заказах и непересекающихся черновиках."""
+        with self.moving_supplier(old, new) as changed:
+            return changed
+
+    @contextmanager
+    def moving_supplier(self, old: str, new: str):
+        """Проверить пересечения до записи справочника и удерживать блокировку
+        заказов до конца переноса. Порядок блокировок — заказы, затем справочник.
+        Ошибка проверки справочника оставляет файл заказов без изменений.
+        """
         old, new = (old or '').strip(), (new or '').strip()
         if not old or not new or old == new:
-            return 0
+            yield 0
+            return
         changed = 0
         with self._lock, file_lock(self._lock_path):
             data = self._load()
+            _check_rename(data['drafts'], old, new)
             src = data['drafts'].pop(old, None)
             if src:
                 dst = data['drafts'].get(new)
@@ -337,9 +423,9 @@ class OrderStore:
                 if order.get('supplier') == old:
                     order['supplier'] = new
                     changed += 1
+            yield changed
             if changed:
                 self._save(data)
-        return changed
 
     # ----- заказы --------------------------------------------------------
 
@@ -352,16 +438,26 @@ class OrderStore:
                 return candidate
 
     def send(self, supplier: str, user: Optional[dict], expected_at: Optional[str] = None,
-             note: Optional[str] = None) -> dict:
+             note: Optional[str] = None, *, confirmed_sources=None) -> dict:
         """Превратить черновик поставщика в отправленный заказ."""
         supplier = (supplier or '').strip()
         if expected_at:
             date.fromisoformat(expected_at)  # ValueError на мусор
         with self._lock, file_lock(self._lock_path):
             data = self._load()
-            draft = data['drafts'].pop(supplier, None)
+            draft = data['drafts'].get(supplier)
             if not draft or not draft.get('items'):
                 raise ValueError(f'Черновик поставщика «{supplier}» пуст')
+            conflicts = conflicting_sources(draft, draft_sources(data['drafts']))
+            if conflicts or confirmed_sources is not None:
+                # Принять можно лишь точный набор показанных человеку строк.
+                # Сравнение и смена статуса проходят под одной файловой блокировкой.
+                if (not isinstance(confirmed_sources, list)
+                        or any(not isinstance(src, dict) or isinstance(src.get('qty'), bool)
+                               for src in confirmed_sources)
+                        or confirmed_sources != conflicts):
+                    raise DraftConflict(conflicts)
+            data['drafts'].pop(supplier)
             stamp = _now()
             order = {
                 'id': self._new_order_id({o.get('id') for o in data['orders']}),
@@ -488,13 +584,14 @@ class OrderStore:
     def _item_open_qty(it: dict) -> float:
         return _qty(it.get('received_qty') if it.get('received_qty') is not None else it.get('qty'))
 
-    def open_state(self, bar: Optional[str] = None):
+    def open_state(self, bar: Optional[str] = None, *, operations=(), bar_store_map=None, window_from=None):
         """Одно чтение файла → (on_order, open_orders, draft_qty, draft_items).
 
         on_order    — {product_id: qty} по открытым заказам (sent/received), не
                       оприходованные позиции;
         open_orders — {product_id: [{order_id, supplier, qty, expected_at, status}]};
-        draft_qty   — {product_id: qty} черновика;
+                      invoice_candidates перечисляет более поздние приходы.
+                      history_incomplete — начало периода наблюдений позже отправки.
         draft_items — {supplier: [{product_id, bar, qty, price}]} по всем барам:
                       минимальный заказ поставщика может считаться на весь заказ, а не
                       на один бар (docs/suppliers.md), поэтому доске нужны и чужие бары.
@@ -503,11 +600,15 @@ class OrderStore:
         менял в этот момент.
         """
         data = self._load()
+        invoices = _invoice_index(operations)
+        start = _parse_day(window_from)
+        stores = bar_store_map or {}
         on_order: Dict[str, float] = {}
         open_orders: Dict[str, List[dict]] = {}
         for order in data['orders']:
             if order.get('status') not in OPEN_STATUSES:
                 continue
+            sent_day = _parse_day(order.get('sent_at'))
             for it in order['items']:
                 if bar is not None and it.get('bar') != bar:
                     continue
@@ -515,10 +616,23 @@ class OrderStore:
                     continue
                 qty = self._item_open_qty(it)
                 on_order[it['product_id']] = on_order.get(it['product_id'], 0.0) + qty
-                open_orders.setdefault(it['product_id'], []).append({
+                summary = {
                     'order_id': order['id'], 'supplier': order['supplier'], 'qty': qty,
                     'expected_at': order.get('expected_at'), 'status': order['status'],
-                })
+                }
+                key = (it['product_id'], stores.get(it.get('bar')))
+                if start and qty > 0 and (not sent_day or sent_day < start):
+                    # Более старый приход мог уже попасть в остаток и исчезнуть
+                    # из окна операций. Такой заказ нельзя прибавлять к полке.
+                    summary['history_incomplete'] = True
+                if sent_day and qty > 0 and key in invoices:
+                    # Только после дня отправки. Совпадение не расходует накладную:
+                    # один и тот же приход может требовать сверки с двумя заказами.
+                    candidates = [{'bar': it['bar'], 'date': day.isoformat(), 'amount': amount}
+                                  for day, amount in invoices[key] if day > sent_day]
+                    if candidates:
+                        summary['invoice_candidates'] = candidates
+                open_orders.setdefault(it['product_id'], []).append(summary)
         draft_items: Dict[str, List[dict]] = {}
         for supplier, draft in data['drafts'].items():
             draft_items[supplier] = [
@@ -535,69 +649,6 @@ class OrderStore:
     def open_orders_for(self, bar: Optional[str] = None) -> Dict[str, List[dict]]:
         """{product_id: [{order_id, supplier, qty, expected_at, status}]} по открытым заказам."""
         return self.open_state(bar)[1]
-
-    def reconcile_with_operations(self, operations: Iterable[dict],
-                                  bar_store_map: Dict[str, str]) -> int:
-        """Отметить оприходованные позиции по приходным накладным iiko.
-
-        Позиция считается оприходованной, если есть приход INCOMING_INVOICE по её
-        товару и складу её бара с датой ПОЗЖЕ дня отправки заказа (накладная в
-        день отправки — это предыдущая поставка: даты у iiko без времени, а
-        поставка раньше следующего дня не бывает). Каждая дата накладной закрывает
-        не больше одной позиции: заказы обходятся от старых к новым, дата
-        вычёркивается из доступных. Заказ становится posted, когда оприходованы
-        все позиции. Возвращает число изменённых заказов; без изменений файл не
-        пишется. Количество по накладной не сверяется (ограничение первой версии).
-        """
-        invoices: Dict[tuple, List[date]] = {}
-        for r in operations:
-            if str(r.get('incoming', 'false')).lower() != 'true':
-                continue
-            if r.get('documentType') != INCOMING_INVOICE:
-                continue
-            pid, store = r.get('product'), r.get('primaryStore')
-            if not pid or not store:
-                continue
-            try:
-                d = datetime.strptime(str(r.get('date')), '%d.%m.%Y').date()
-            except (TypeError, ValueError):
-                continue
-            invoices.setdefault((pid, store), []).append(d)
-        if not invoices:
-            return 0
-        for dates in invoices.values():
-            dates.sort()
-        changed = 0
-        with self._lock, file_lock(self._lock_path):
-            data = self._load()
-            open_orders = [o for o in data['orders'] if o.get('status') in OPEN_STATUSES]
-            open_orders.sort(key=lambda o: o.get('sent_at') or '')
-            for order in open_orders:
-                sent_day = _parse_day(order.get('sent_at'))
-                if sent_day is None:
-                    continue
-                touched = False
-                for it in order['items']:
-                    if it.get('posted_at'):
-                        continue
-                    store = bar_store_map.get(it.get('bar'))
-                    dates = invoices.get((it['product_id'], store))
-                    if not dates:
-                        continue
-                    match = next((d for d in dates if d > sent_day), None)
-                    if match is None:
-                        continue
-                    dates.remove(match)               # одна накладная — одна позиция
-                    it['posted_at'] = match.isoformat()
-                    touched = True
-                if touched:
-                    changed += 1
-                    if all(it.get('posted_at') for it in order['items']):
-                        order['status'] = STATUS_POSTED
-                        order['posted_at'] = _now()
-            if changed:
-                self._save(data)
-        return changed
 
 
 _store: Optional[OrderStore] = None

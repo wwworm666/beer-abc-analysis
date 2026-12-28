@@ -41,7 +41,6 @@
 """
 
 import calendar
-import json
 
 DEFAULT_ROLE_RATE = 300      # ставка роли по умолчанию (как в bonus.html)
 DEFAULT_BASE_PREMIUM = 5000  # тариф KPI, если фонд не задан
@@ -90,6 +89,20 @@ def _sorted_kpi_keys(obj):
     return sorted(keys, key=lambda k: int(k[3:]))
 
 
+class SalarySourceError(RuntimeError):
+    """Безопасное сообщение для формы, ночной выгрузки и личного снимка."""
+
+    def __init__(self, source, status='unavailable'):
+        self.source = source
+        self.status = status
+        reason = 'неполные данные' if status == 'incomplete' else 'нет ответа'
+        super().__init__(f'{source} — {reason}. Повторите расчёт.')
+
+    def response(self, date_from, date_to):
+        return {'error': str(self), 'source': self.source, 'source_status': self.status,
+                'period': {'from': date_from, 'to': date_to}}
+
+
 class NoDataForPeriod(Exception):
     """За период ещё нет закрытых данных iiko (404 от расчёта).
 
@@ -97,6 +110,17 @@ class NoDataForPeriod(Exception):
     Обрабатывается внутри `build_payload_for_month` — источник просто даёт
     пустой результат, а месяц выгружается по тому, что есть в графике.
     """
+
+    def __init__(self, source, shift_revision=None):
+        super().__init__(source)
+        self.data = {'shift_revision': shift_revision}
+
+
+def shifts_differ(bonus, kpi):
+    # Без настроенных целей KPI второй запрос смен не нужен. При наличии
+    # обеих версий нельзя смешать два состояния даже в рамках одного месяца.
+    revision = (kpi or {}).get('shift_revision')
+    return revision is not None and revision != (bonus or {}).get('shift_revision')
 
 
 def _call_view(app, view, path, **kwargs):
@@ -106,15 +130,20 @@ def _call_view(app, view, path, **kwargs):
     внутреннего вызова из планировщика.
     """
     with app.test_request_context(path, **kwargs):
-        resp = view()
-    if isinstance(resp, tuple):        # (response, status)
-        resp, status = resp[0], resp[1]
-        if status == 404:
-            raise NoDataForPeriod(f"{path}: нет данных за период")
-        if status >= 400:
-            raise RuntimeError(f"{path} вернул {status}: "
-                               f"{resp.get_data(as_text=True)[:200]}")
-    return json.loads(resp.get_data(as_text=True))
+        resp = app.make_response(view())
+    data = resp.get_json(silent=True)
+    data = data if isinstance(data, dict) else {}
+    status = data.get('source_status')
+    source = data.get('source') or ('KPI' if 'kpi' in path else 'Премии')
+    body = kwargs.get('json') or {}
+    if status in ('ok', 'empty') and body.get('date_from') and body.get('date_to'):
+        if data.get('period') != {'from': body['date_from'], 'to': body['date_to']}:
+            raise SalarySourceError(source, 'incomplete')
+    if resp.status_code == 404 and status == 'empty':
+        raise NoDataForPeriod(source, data.get('shift_revision'))
+    if resp.status_code != 200 or status != 'ok' or not isinstance(data.get('employees'), list):
+        raise SalarySourceError(source, 'unavailable' if status == 'unavailable' else 'incomplete')
+    return data
 
 
 def _emp_id(rec):
@@ -216,13 +245,16 @@ def build_payload_for_month(app, month: str) -> dict:
     try:
         bonus_data = _call_view(app, bonus_calculate, '/api/bonus-calculate',
                                 method='POST', json=body)
-    except NoDataForPeriod:
-        bonus_data = {}
+    except NoDataForPeriod as empty:
+        bonus_data = empty.data
     try:
         kpi_data = _call_view(app, kpi_calculate, '/api/kpi-calculate',
                               method='POST', json=body)
-    except NoDataForPeriod:
-        kpi_data = {}
+    except NoDataForPeriod as empty:
+        kpi_data = empty.data
+    if shifts_differ(bonus_data, kpi_data):
+        raise SalarySourceError('Кассовые смены iiko изменились во время расчёта', 'incomplete')
+
     hours_emps = shifts_mgr.get_hours_by_role_for_period(date_from, date_to)
     roles_raw = shifts_mgr.get_roles()
 
