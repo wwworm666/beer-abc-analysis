@@ -259,6 +259,34 @@ def _sync(notifier, store):
                            path=os.path.join(TMP, f'state_{_n[0]}.json'), notifier=notifier)
 
 
+def test_new_bar_history_is_visible_without_replaying_it_to_subscribers():
+    now = datetime(2026, 12, 29, 5)
+    store = _store(now)
+    fake = Fake()
+    state = {'notify_since': '2026-09-28T08:30', 'bars': {
+        'marata': {'connected_at': '2026-12-29T04:30'},
+        'bolshoy': {'synced_at': '2026-12-29T03:19'},
+    }}
+    archive = [_item('old', created='2026-12-28T00:01', text='Архив Марата')]
+    store.upsert_imported('yandex', 'marata', archive, history_cutoff='2026-08-29', complete=True, by=BY)
+    with _Env(**TOKEN):
+        assert fake.run(store, state, '2026-12-29T05:00')['candidates'] == 0
+        assert 'Архив Марата' in rn.format_latest(store.all())
+        assert not store.all()[0].get('tg_notified_at')
+        # Следующий запрос догрузил историю и один новый отзыв на границе подключения.
+        more = [_item('late', created='2026-12-29T04:29', text='Архив Марата'),
+                _item('new', created='2026-12-29T04:30', text='Новый отзыв Марата')]
+        store.upsert_imported('yandex', 'marata', archive + more, history_cutoff='2026-08-29',
+                              complete=True, by=BY)
+        store.upsert_imported('yandex', 'bolshoy', [_item('other', created='2026-12-28T10:00')],
+                              history_cutoff='2026-08-29', complete=True, by=BY)
+        assert fake.run(store, state, '2026-12-29T08:00')['sent_messages'] == 2
+        assert fake.run(store, state, '2026-12-29T11:00')['sent_messages'] == 0
+    assert {r['external_id'] for r in store.all() if r.get('tg_notified_at')} == {'new', 'other'}
+    assert sum('Новый отзыв Марата' in text for _, text in fake.sent) == 1
+    assert not any('Архив Марата' in text for _, text in fake.sent)
+
+
 def test_sync_without_notifier_sends_nothing():
     state = _sync(None, _store(datetime(2026, 9, 28, 8, 30)))
     assert state['status'] == 'ok' and 'notify' not in state
@@ -268,7 +296,9 @@ def test_sync_with_notifier_and_failing_notifier():
     fake = Fake()
     store = _store(datetime(2026, 9, 28, 8, 30))
     state = _sync(fake.run, store)
-    assert state['status'] == 'ok' and state['notify']['sent_messages'] == 4 and len(fake.sent) == 4
+    assert state['status'] == 'ok'
+    assert state['notify']['sent_messages'] == len(fake.sent) == len(ys.BAR_BY_PERMANENT_ID)
+    assert sum('Марата' in body for _, body in fake.sent) == 1
 
     def boom(*a):
         raise RuntimeError('telegram down')

@@ -27,7 +27,8 @@ def page(items_by_category, upload='2026-09-28T09:38:57.8Z', update='2026-09-25T
 
 def test_all_bars_have_a_maps_card():
     assert maps.ORG_BY_BAR == {'bar1': 48832698165, 'bar2': 161689116864,
-                               'bar3': 31434555884, 'bar4': 149836365055}
+                               'bar3': 31434555884, 'bar4': 149836365055,
+                               'bar5': 166662899489}
     assert maps.maps_url(48832698165) == 'https://yandex.ru/maps/org/48832698165/prices/'
 
 
@@ -136,10 +137,10 @@ def test_routes_show_state_and_check_button(tmp_path, monkeypatch):
     assert client.get('/api/yml/feeds/bar1').get_json()['maps']['state'] == 'unknown'
     assert client.post('/api/yml/maps/check', data='x').status_code == 415
     assert client.post('/api/yml/maps/check', json={'bar_id': 'bar9'}).status_code == 404
+    monkeypatch.delitem(maps.ORG_BY_BAR, 'bar5')
     checked = client.post('/api/yml/maps/check', json={})
     assert checked.status_code == 200 and list(checked.get_json()['bars']) == list(feeds.FEED_ORDER)
-    # бар без карточки на Картах (yandex_org_id пуст, 2026-12 «Марата») не проверяется,
-    # страница прячет блок Карт: state no_card
+    # Даже если у всех действующих баров есть карточки, оставляем проверку нового бара без неё.
     for bar_id in [b for b in feeds.FEED_ORDER if b not in maps.ORG_BY_BAR]:
         assert checked.get_json()['bars'][bar_id] == {'error': None, 'attempt_at': None}
         assert client.get('/api/yml/feeds/' + bar_id).get_json()['maps'] == {'state': 'no_card'}

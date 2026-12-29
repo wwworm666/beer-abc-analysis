@@ -2,7 +2,7 @@
 
 Решение владельца 2026-10-09 (docs/yandex-reviews.md):
     - раз в CHECK_EVERY_HOURS (3 ч) — быстрая проверка: первая страница каждого
-      бара (4 запроса), остальные страницы — только если на Картах отзывов больше,
+      подключённого бара, остальные страницы — только если на Картах отзывов больше,
       чем у нас (core/yandex_reviews_sync.sync_all('quick'));
     - раз в сутки в FULL_HOUR:FULL_MINUTE по Москве (08:30) — полный проход всех
       страниц: ответы на старые отзывы, правки, пропавшие (sync_all('full'));
@@ -15,8 +15,9 @@
 Что делать на такте (due_kind), по состоянию загрузки:
     1. полного прохода не было с последнего «08:30» (сегодня, если уже прошло,
        иначе вчера) -> full;
-    2. с начала последней проверки прошло меньше 3 ч -> ничего;
-    3. удачного полного прохода с последнего «08:30» нет (он не удался) -> full
+    2. после удачного прохода подключена новая карточка -> quick;
+    3. с начала последней проверки прошло меньше 3 ч -> ничего;
+    4. удачного полного прохода с последнего «08:30» нет (он не удался) -> full
        (повтор не чаще раза в 3 ч), иначе -> quick.
 Первый запуск после перехода с кабинета — сразу full: в состоянии ещё нет полного
 прохода с Карт.
@@ -83,12 +84,16 @@ def last_full_slot(now: datetime) -> datetime:
 
 def due_kind(state: dict, now: datetime) -> Optional[str]:
     """'full' | 'quick' | None — что делать на этом такте (правила — докстринг модуля)."""
-    from core.yandex_reviews_sync import FULL, QUICK, STATE_SOURCE
+    from core.yandex_reviews_sync import BAR_BY_PERMANENT_ID, FULL, QUICK, STATE_SOURCE
     maps = state.get('source') == STATE_SOURCE
     slot = last_full_slot(now)
     full_attempt = _parse(state.get('last_full_attempt_at')) if maps else None
     if full_attempt is None or full_attempt < slot:
         return FULL
+    # Первый такт после подключения бара. При капче и сбоях соблюдаем обычную паузу.
+    if state.get('status') == 'ok' and any(bar not in (state.get('bars') or {})
+                                           for bar in BAR_BY_PERMANENT_ID.values()):
+        return QUICK
     last = _parse(state.get('last_attempt_at'))
     if last is not None and now - last < CHECK_EVERY:
         return None

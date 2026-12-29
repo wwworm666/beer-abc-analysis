@@ -8,7 +8,7 @@
 Два условия (evaluate), по состоянию загрузки core/yandex_reviews_sync.py:
     stale   бар не читался удачно дольше STALE_AFTER_HOURS (24 ч). Отсчёт — от
             последнего удачного чтения бара (bars.<бар>.synced_at), а если его не
-            было — от первой проверки Карт (source_since).
+            было — от подключения бара (connected_at), у первых баров от source_since.
     behind  на Картах отзывов больше, чем у нас (count > ours), дольше
             BEHIND_AFTER_HOURS (6 ч) подряд: с bars.<бар>.behind_since. Проверка
             раз в 3 часа сама догружает недостающие страницы — если за 6 часов
@@ -61,15 +61,17 @@ def evaluate(state: dict, now: datetime) -> dict:
     """Бары в тревоге: {stale: [{bar, since, never}], behind: [{bar, count, ours, since}]}.
 
     since — от чего отсчёт; never — у бара не было ни одного удачного чтения
-    (отсчёт от source_since). Порядок баров — как в BAR_BY_PERMANENT_ID.
+    (отсчёт от подключения бара или начала проверки сети). Порядок баров — как в BAR_BY_PERMANENT_ID.
     """
     result = {'stale': [], 'behind': []}
     if state.get('source') != sync.STATE_SOURCE:
         return result
     bars = state.get('bars') if isinstance(state.get('bars'), dict) else {}
     for bar in sync.BAR_BY_PERMANENT_ID.values():
+        if bar not in bars:  # карточку добавили после последней проверки сети
+            continue
         b = bars.get(bar) if isinstance(bars.get(bar), dict) else {}
-        ref = b.get('synced_at') or state.get('source_since')
+        ref = b.get('synced_at') or b.get('connected_at') or state.get('source_since')
         ref_dt = _parse(ref)
         if ref_dt is not None and now - ref_dt > timedelta(hours=STALE_AFTER_HOURS):
             result['stale'].append({'bar': bar, 'since': ref, 'never': not b.get('synced_at')})
@@ -95,7 +97,7 @@ def format_alert(kind: str, items: list, state: dict) -> str:
         for item in items:
             when = _fmt_when(item['since'])
             line = (f'{sync.BAR_NAMES.get(item["bar"], item["bar"])} — '
-                    + (f'ни одной с начала загрузки с Карт ({when})' if item['never']
+                    + (f'ни одной с подключения бара ({when})' if item['never']
                        else f'последняя удачная {when}'))
             error = _bar_error(state, item['bar'])
             lines.append(html.escape(line + (f'. Ошибка: {error}' if error else '')))

@@ -221,6 +221,7 @@ def test_only_supplied_fields_are_updated():
 
 PIDS = list(ys.BAR_BY_PERMANENT_ID)
 KREM = 31434555884                      # kremenchugskaya
+MARATA = 166662899489                   # «Культура», Социалистическая ул., 21
 
 
 def _rv(i, when='2026-10-01T10:00:00Z', reply=None):
@@ -293,7 +294,69 @@ def test_sync_full_ok_and_public_state():
     assert pub['alerts'] == {'stale': [], 'behind': []}
     # Повтор через 10 дней: граница истории прежняя, дублей нет.
     state2, _ = _sync(maps, store, now=NOW + timedelta(days=10), path=path)
-    assert state2['history_cutoff'] == '2026-08-29' and len(store.all()) == 12
+    assert state2['history_cutoff'] == '2026-08-29' and len(store.all()) == 3 * len(PIDS)
+
+
+def test_marata_reviews_are_not_truncated_to_the_maps_counter():
+    """На Картах у Марата в одном блоке восемь разных отзывов при счётчике шесть."""
+    reviews = [_rv(f'm-{i}', '2026-12-24T11:04:00Z', reply='Спасибо' if i < 3 else None)
+               for i in range(8)]
+    maps = Maps({MARATA: reviews}, count_extra={MARATA: -2})
+    now = datetime(2026, 12, 29, 4)
+    store = _store(now)
+    state, path = _sync(maps, store, now=now, kind='quick')
+    assert maps.pages(MARATA) == [1]
+    assert state['status'] == 'ok'
+    b = ys.public_state(path, now=now)['bars']['marata']
+    assert (b['count'], b['received'], b['ours'], b['full_at']) == (6, 8, 8, None)
+    # Не считаем расходящийся набор полным и не помечаем пропавших.
+    maps.reviews[MARATA].pop()
+    _sync(maps, store, now=now + timedelta(hours=3), path=path)
+    rows = store.listing({'bar': 'marata', 'source': 'yandex', 'month': '2026-12'})['reviews']
+    assert len(rows) == len(store.all()) == 8
+    assert {row['bar'] for row in rows} == {'marata'}
+    assert sum(row['status'] == 'answered' for row in rows) == 3
+    assert not any(row.get('gone_at') for row in store.all())
+
+
+def test_new_maps_card_gets_one_immediate_check_and_its_own_stale_clock(tmp_path):
+    """Файл с четырьмя барами уже есть. Первый сбой пятого не значит месяцы простоя."""
+    now = datetime(2026, 12, 29, 4)
+    path = str(tmp_path / 'state.json')
+    legacy = {'source': 'maps', 'source_since': '2026-10-09T15:00', 'status': 'ok',
+              'last_attempt_at': '2026-12-29T03:19', 'last_full_attempt_at': '2026-12-28T08:30',
+              'last_full_at': '2026-12-28T08:36',
+              'bars': {bar: {'synced_at': '2026-12-29T03:19'} for org, bar in ys.BAR_BY_PERMANENT_ID.items()
+                       if org != MARATA}}
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(legacy, f)
+    assert sched.due_kind(legacy, now) == 'quick'
+    assert wd.evaluate(legacy, now)['stale'] == []
+    assert sched.due_kind(dict(legacy, status='captcha'), now) is None
+    maps = Maps({}, fail={MARATA: mr.MapsReviewsError('503')})
+    state, _ = _sync(maps, now=now, path=path, kind='quick')
+    assert state['status'] == 'partial'
+    assert sched.due_kind(state, now + timedelta(minutes=15)) is None
+    assert wd.evaluate(state, now)['stale'] == []
+    assert sched.due_kind(state, now + timedelta(hours=24)) == 'full'
+    state, _ = _sync(maps, now=now + timedelta(hours=24), path=path, kind='full')
+    assert wd.evaluate(state, now + timedelta(hours=24))['stale'] == []
+    assert wd.evaluate(state, now + timedelta(hours=24, minutes=1))['stale'] == [
+        {'bar': 'marata', 'since': '2026-12-29T04:00', 'never': True}]
+    maps.fail.clear()
+    assert sched.due_kind(state, now + timedelta(hours=27)) == 'full'
+    state, _ = _sync(maps, now=now + timedelta(hours=27), path=path, kind='full')
+    assert state['status'] == 'ok' and sched.due_kind(state, now + timedelta(hours=27)) is None
+    assert wd.evaluate(state, now + timedelta(hours=27))['stale'] == []
+
+
+def test_missing_card_is_visible_in_the_reviews_banner(monkeypatch):
+    monkeypatch.delitem(ys.BAR_BY_PERMANENT_ID, MARATA)
+    _, path = _sync(Maps({}))
+    public = ys.public_state(path, now=NOW)
+    assert public['status'] == 'partial'
+    assert public['error'] == 'Для «Марата» не указана карточка Яндекс Карт.'
+    assert public['alerts'] == {'stale': [], 'behind': []}
 
 
 def test_first_run_after_cabinet_keeps_history_and_matches_ids():
@@ -332,7 +395,7 @@ def test_quick_reads_first_page_and_loads_rest_only_when_behind():
     maps.asked.clear()
     later = NOW + timedelta(hours=3)
     state, _ = _sync(maps, store, now=later, path=path, kind='quick')
-    assert state['status'] == 'ok' and all(maps.pages(pid) == [1] for pid in PIDS)    # 4 запроса
+    assert state['status'] == 'ok' and all(maps.pages(pid) == [1] for pid in PIDS)    # по запросу на бар
     assert state['last_full_at'] == '2026-09-28T08:30' and state['kind'] == 'quick'
     b = state['bars']['kremenchugskaya']
     assert (b['count'], b['received'], b['ours'], b['pages']) == (120, 50, 120, 1)
@@ -394,7 +457,7 @@ def test_captcha_stops_the_run_and_errors():
     store = _store()
     state, _ = _sync(maps, store)
     assert state['status'] == 'partial' and '503' in state['bars'][ys.BAR_BY_PERMANENT_ID[PIDS[1]]]['error']
-    assert len(store.all()) == 9 and 'last_success_at' not in state
+    assert len(store.all()) == 3 * (len(PIDS) - 1) and 'last_success_at' not in state
     maps = Maps(_maps(), fail={pid: mr.MapsReviewsError('Карты не ответили (Timeout)') for pid in PIDS})
     state, _ = _sync(maps)
     assert state['status'] == 'error' and state['error'].startswith('Не прочитаны: ')

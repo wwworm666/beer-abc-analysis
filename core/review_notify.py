@@ -22,7 +22,8 @@
 Что считается новым отзывом: загруженный (origin 'import' — из Яндекса или из
 бота) и ещё не отправленный (нет tg_notified_at); для пути проверки Карт — ещё и
 добавленный в хранилище не раньше notify_since (начало первой сверки с
-уведомлениями: 358 отзывов истории не рассылаются); для подбора — добавленный за
+уведомлениями: 358 отзывов истории не рассылаются). У добавленной позже карточки
+Карт отзывы до connected_at остаются в истории без рассылки. Для подбора — добавленный за
 последние PENDING_WINDOW_HOURS (72 часа: старше — уже есть на сайте, лавину после
 долгого простоя не шлём). Отметка tg_notified_at в самом отзыве — повтор не шлёт дубль.
 
@@ -141,14 +142,21 @@ def _notify_lock(store):
         _notify_guard.release()
 
 
-def candidates(reviews: Iterable[dict], since: str) -> List[dict]:
+def candidates(reviews: Iterable[dict], since: str, *, bars: Optional[dict] = None) -> List[dict]:
     """Новые отзывы для рассылки: загруженные, добавлены не раньше since, не отправлены.
 
     Порядок — по дате отзыва, затем id (детерминированно).
     """
-    out = [r for r in reviews
-           if r.get('origin') == 'import' and not r.get('tg_notified_at')
-           and (r.get('added_at') or '') >= since]
+    out = []
+    for r in reviews:
+        if r.get('origin') != 'import' or r.get('tg_notified_at') or (r.get('added_at') or '') < since:
+            continue
+        if r.get('source') == 'yandex':
+            # История нового бара загружается сегодня, но оставлена до подключения.
+            bar = (bars or {}).get(r.get('bar')) or {}
+            if (r.get('created_at') or '') < (bar.get('connected_at') or ''):
+                continue
+        out.append(r)
     return sorted(out, key=lambda r: (r.get('created_at') or '', r.get('id') or ''))
 
 
@@ -364,7 +372,7 @@ def notify_new_reviews(store, state: dict, now_str: str, *,
     """
     since = state.setdefault('notify_since', state.get('started_at') or now_str)
     with _notify_lock(store):
-        found = candidates(store.all(), since)
+        found = candidates(store.all(), since, bars=state.get('bars'))
         summary = {'candidates': len(found), 'sent_messages': 0, 'queued_chats': 0, 'overflow': 0,
                    'skipped': None, 'since': since}
         if not found:

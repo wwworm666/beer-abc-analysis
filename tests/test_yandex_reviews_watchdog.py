@@ -27,10 +27,11 @@ sys.path.insert(0, ROOT)
 import pytest  # noqa: E402
 
 from core import review_notify as rn  # noqa: E402
+from core import yandex_reviews_sync as sync  # noqa: E402
 from core import yandex_reviews_watchdog as wd  # noqa: E402
 
 NOW = datetime(2026, 10, 10, 15, 0)
-ALL = ('kremenchugskaya', 'bolshoy', 'varshavskaya', 'ligovskiy')
+ALL = tuple(sync.BAR_BY_PERMANENT_ID.values())
 
 
 @pytest.fixture

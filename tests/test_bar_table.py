@@ -84,6 +84,9 @@ def test_external_ids_in_format():
             assert date.fromisoformat(bar['opened']).isoformat() == bar['opened'], bar['key']
     store_ids = [b['store_id'] for b in vc.SITE_BARS if b['store_id']]
     assert len(set(store_ids)) == len(store_ids)
+    org_ids = [b['yandex_org_id'] for b in vc.SITE_BARS if b['yandex_org_id'] is not None]
+    assert all(type(org_id) is int and org_id > 0 for org_id in org_ids)
+    assert len(set(org_ids)) == len(org_ids), 'Одна карточка Карт привязана к нескольким барам'
 
 
 def test_spellings_lead_to_their_bar():

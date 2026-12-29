@@ -24,8 +24,7 @@ id совпадает с уже сохранёнными (ID_MATCH_MIN_SHARE; п
 иначе разные id задвоили бы все отзывы и разослали их в бот как новые.
 Новых отзывов за 3 часа единицы, поэтому при правильных id совпадает почти всё.
 
-Бары — по id организации на Картах (тот же permanent_id, что в кабинете;
-подтверждено владельцем 2026-09-28), не по названию.
+Загрузка связывает бар с карточкой по id организации на Картах (permanent_id).
 
 Состояние — yandex_reviews_sync.json рядом с отзывами (постоянный том):
     source          'maps' — файл пишет загрузка с Карт. Файл без него остался от
@@ -43,7 +42,8 @@ id совпадает с уже сохранёнными (ID_MATCH_MIN_SHARE; п
     history_cutoff  'YYYY-MM-DD' — граница истории (ставится один раз, см. ниже)
     notify_since    с какого момента новые отзывы шлются в бот (core/review_notify.py)
     error           текст для экрана или null
-    bars            {bar: {org_id, count (сколько отзывов на Картах), count_source,
+    bars            {bar: {org_id, connected_at (подключение к работающей сети),
+                     count (сколько отзывов на Картах), count_source,
                      received (сколько получено), ours (живых отзывов бара у нас
                      после загрузки), pages, stats, error, synced_at (последнее
                      удачное чтение), full_at (последний полный проход бара),
@@ -82,7 +82,7 @@ SYNC_BY = 'Яндекс Карты'           # подпись загрузки 
 QUICK, FULL = 'quick', 'full'
 KINDS = (QUICK, FULL)
 
-# Организация на Картах -> наш бар. Подтверждено владельцем 2026-09-28. Номера — поле
+# Организация на Картах -> наш бар. Номера — поле
 # yandex_org_id таблицы баров core/venues_config.SITE_BARS; бар без номера не загружается.
 BAR_BY_PERMANENT_ID = {b['yandex_org_id']: b['key'] for b in SITE_BARS if b['yandex_org_id']}
 BAR_NAMES = {b['key']: b['name'] for b in BARS}
@@ -139,13 +139,20 @@ def public_state(path: Optional[str] = None, now: Optional[datetime] = None) -> 
             bars[bar] = {k: b.get(k) for k in ('count', 'received', 'ours', 'error', 'synced_at',
                                                'full_at', 'behind_since')}
     status = (s.get('status') or 'never') if maps else 'never'
+    error = s.get('error') if maps else None
     if not enabled():
         status = 'disabled'
+    elif status in ('ok', 'partial'):
+        missing = [f'«{b["name"]}»' for b in SITE_BARS if b['key'] not in BAR_BY_PERMANENT_ID.values()]
+        if missing:
+            status = 'partial'
+            note = 'Для ' + ', '.join(missing) + ' не указана карточка Яндекс Карт.'
+            error = ' '.join(filter(None, (error, note)))
     return {'status': status, 'kind': s.get('kind') if maps else None,
             'started_at': s.get('started_at') if maps else None,
             'finished_at': s.get('finished_at') if maps else None,
             'last_success_at': s.get('last_success_at'), 'last_full_at': s.get('last_full_at'),
-            'error': s.get('error') if maps else None, 'history_cutoff': s.get('history_cutoff'),
+            'error': error, 'history_cutoff': s.get('history_cutoff'),
             'bars': bars, 'schedule': schedule,
             'alerts': watchdog.evaluate(s, now) if maps and enabled() else {'stale': [], 'behind': []}}
 
@@ -232,7 +239,8 @@ def _sync_locked(kind, store, fetch, sleep, clock, path, notifier) -> dict:
     now = clock_now()
     now_s = _now_str(now)
     state = load_state(path)
-    if state.get('source') != STATE_SOURCE:
+    already_on_maps = state.get('source') == STATE_SOURCE
+    if not already_on_maps:
         old_bars = state.get('bars') if isinstance(state.get('bars'), dict) else {}
         state = {k: state[k] for k in _CARRY_FROM_CABINET if state.get(k)}
         state.update(source=STATE_SOURCE, source_since=now_s,
@@ -244,17 +252,21 @@ def _sync_locked(kind, store, fetch, sleep, clock, path, notifier) -> dict:
         state['last_full_attempt_at'] = now_s
     if not state.get('history_cutoff'):
         state['history_cutoff'] = (now.date() - timedelta(days=HISTORY_WINDOW_DAYS)).isoformat()
+    # Фиксируем начало отсчёта до первого запроса, даже если на другом баре будет капча.
+    bars_state = state.setdefault('bars', {})
+    for org_id, bar in BAR_BY_PERMANENT_ID.items():
+        bars_state.setdefault(bar, {'org_id': org_id, 'connected_at': now_s if already_on_maps else None})
     atomic_write_json(path, state)
 
     store = store or get_review_store()
     fetch = fetch or maps_reviews.fetch_page
-    bars_state = state.setdefault('bars', {})
     failed, loaded, captcha = [], 0, None
     for index, (org_id, bar) in enumerate(BAR_BY_PERMANENT_ID.items()):
         if index:
             sleep(maps_reviews.PAUSE_SEC)
         prev = bars_state.get(bar) if isinstance(bars_state.get(bar), dict) else {}
-        b = {'org_id': org_id, 'count': prev.get('count'), 'count_source': prev.get('count_source'),
+        b = {'org_id': org_id, 'connected_at': prev.get('connected_at'),
+             'count': prev.get('count'), 'count_source': prev.get('count_source'),
              'received': None, 'ours': prev.get('ours'), 'pages': 0, 'stats': None, 'error': None,
              'synced_at': prev.get('synced_at'), 'full_at': prev.get('full_at'),
              'behind_since': prev.get('behind_since')}
