@@ -450,3 +450,47 @@ def test_lost_reply_numeric_round_trip_and_real_change(receiver, monkeypatch):
     with pytest.raises(gs.GSheetError, match='изменены'):
         gs.sync_to_master(payload)
     assert len(api.calls) == 1
+
+
+@pytest.mark.parametrize('existing', [True, False])
+def test_google_shortens_one_cell_total_after_write(receiver, monkeypatch, existing):
+    """Google возвращает =SUM(F3) вместо отправленного =SUM(F3:F3)."""
+    api = receiver
+    if not existing:
+        api.tabs.pop()
+    original = api.get
+
+    def read_back(**kwargs):
+        def execute():
+            response = original(**kwargs).execute()
+            if kwargs.get('ranges') and api.calls:
+                rows = response['sheets'][0]['data'][0]['rowData']
+                for i, row in enumerate(rows, start=1):
+                    for cell in row.get('values', []):
+                        value = cell.get('userEnteredValue', {})
+                        if value.get('formulaValue') == f'=SUM(F{i}:F{i})':
+                            value['formulaValue'] = f'=SUM(F{i})'
+            return response
+        return _request(execute)
+
+    monkeypatch.setattr(api, 'get', read_back)
+    api.lose_reply = True
+    assert gs.sync_to_master(_short())['tab'] == TITLE
+    api.lose_reply = False
+    assert gs.export_to_gsheet(_short())['tab'] == TITLE
+    assert len(api.calls) == 1
+    assert len(api.tabs[1]['developerMetadata']) == 1
+    assert gs.sync_to_master(_payload())['tab'] == TITLE
+    assert len(api.calls) == 2 and api.tabs[0] == api.manual
+
+
+@pytest.mark.parametrize('changed', ['=SUM(F4)', '=SUM(G3)', '=SUM(F3:F4)', '=SUM(F3)+0', '=F3'])
+def test_one_cell_total_still_protects_manual_formulas(receiver, changed):
+    gs.sync_to_master(_short())
+    rows = receiver.tabs[1]['data'][0]['rowData']
+    cell = rows[2]['values'][6]
+    assert cell['userEnteredValue'] == {'formulaValue': '=SUM(F3:F3)'}
+    cell['userEnteredValue'] = {'formulaValue': changed}
+    with pytest.raises(gs.GSheetError, match='формулы изменены'):
+        gs.sync_to_master(_payload())
+    assert len(receiver.calls) == 1 and receiver.tabs[0] == receiver.manual

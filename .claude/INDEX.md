@@ -3,6 +3,8 @@
 > Карта по проекту. Source of truth — корневой [docs/](../docs/).
 > Каждый модуль — отдельный .md.
 
+[Сверка формул в Google Таблицах](../docs/guides/google-sheets-export.md#проверка-и-остановка-записи) — повторная выгрузка за одного сотрудника и проверка ранее записанной версии (29 декабря 2026 г.).
+
 [Проверка и откат F01–F05 от 28 декабря 2026 г.](../docs/review/2026-12-27/fixes/first-cycle-results.md) — [зарплата](../docs/employee.md), [публикация ведомости](../docs/guides/google-sheets-export.md), [личный кабинет](../docs/me.md), [доска заказов](../docs/orders.md) и [поставщики](../docs/suppliers.md).
 
 Клиентский плагин **Культура OS** перенесён в архив. [Материалы плагина и памятка для ChatGPT на iPhone](../docs/kultura-plugin.md).

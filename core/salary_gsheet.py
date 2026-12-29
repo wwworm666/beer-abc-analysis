@@ -411,7 +411,14 @@ def _read_cells(api, spreadsheet_id, title, sheet_id):
 
 
 def _comparable(value):
-    """Убираем только шум float при сверке и расчёте версии. Пакет не округляем."""
+    """Приводим к виду из метки v1 только при сверке. Сам пакет не меняем."""
+    if set(value) == {'formulaValue'} and isinstance(value['formulaValue'], str):
+        # Для одного сотрудника Sheets возвращает =SUM(F3) вместо =SUM(F3:F3).
+        # Сохраняем исходную запись диапазона, чтобы прежние метки оставались верны.
+        single = re.fullmatch(r'=SUM\(([A-Z]+[1-9][0-9]*)\)', value['formulaValue'])
+        if single:
+            ref = single.group(1)
+            return {'formulaValue': f'=SUM({ref}:{ref})'}
     if set(value) == {'numberValue'} and type(value['numberValue']) in (int, float):
         # 5000 * .07 может вернуться как 350. Допуск намного меньше копейки.
         n = round(value['numberValue'], 9)
