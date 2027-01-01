@@ -29,9 +29,11 @@
 from __future__ import annotations
 
 import json
+import re
+from dataclasses import replace
 from datetime import date, datetime
 from io import BytesIO
-from typing import Any, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
@@ -39,10 +41,14 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 
-from core.olap_catalog import Catalog, Field
+from core.olap_catalog import SHAREABLE_MEASURES, Catalog, Field
+from core.olap_view import apply_view, displayed, validate_view
 from core.olap_constructor import (BLANK_LABEL, EMPTY_LABEL, EXPORT_MAX_ROWS,
                                    EXPORT_PIVOT_MAX_LEAVES, ConstructorError, ReportSpec,
-                                   build_pivot, execute, norm_key, report_meta, to_number)
+                                   build_pivot, execute, norm_key, parse_layout, pivot_snapshot,
+                                   report_meta, to_number)
+
+EXCEL_MAX_COLUMNS = 16384
 
 NUMBER_FORMATS = {
     'MONEY': '#,##0.00',
@@ -60,7 +66,7 @@ def _safe_cell(ws, value) -> WriteOnlyCell:
     if isinstance(value, str):
         value = ILLEGAL_CHARACTERS_RE.sub('', value)
     cell = WriteOnlyCell(ws, value=value)
-    if isinstance(value, str) and cell.data_type == 'f':
+    if isinstance(value, str) and cell.data_type in ('f', 'e'):
         cell.data_type = 's'
     return cell
 
@@ -82,7 +88,7 @@ def _dim_value(value, item: Optional[Field]):
                 return value
         if item.type == 'DATETIME' and isinstance(value, str):
             try:
-                return datetime.fromisoformat(value[:19])
+                return datetime.fromisoformat(value)
             except ValueError:
                 return value
     return value
@@ -94,7 +100,7 @@ def _dim_format(item: Optional[Field]) -> Optional[str]:
     if item.type == 'DATE':
         return 'DD.MM.YYYY'
     if item.type == 'DATETIME':
-        return 'DD.MM.YYYY HH:MM:SS'
+        return 'DD.MM.YYYY HH:MM:SS.000'
     return None
 
 
@@ -148,13 +154,18 @@ def _plain(value, item: Optional[Field]) -> str:
 
 
 def _col_label(ck: list, col_items: List[Field]) -> str:
-    return ' · '.join(_plain(value, col_items[i]) for i, value in enumerate(ck))
+    label = ' · '.join(_plain(value, col_items[i]) for i, value in enumerate(ck))
+    return label + (' · Итого' if len(ck) < len(col_items) else '')
 
 
-def _write_pivot(ws, spec: ReportSpec, catalog: Catalog, pivot: dict) -> None:
+def _write_pivot(ws, spec: ReportSpec, catalog: Catalog, pivot: dict, view: dict) -> None:
     row_items = [catalog.get(fid) for fid in spec.rows]
     col_items = [catalog.get(fid) for fid in spec.columns]
     meas_items = [catalog.get(fid) for fid in spec.measures]
+    shares = view.get('shares', 'none')
+    if shares != 'none':
+        meas_items = [replace(item, name=item.name + ', доля', type='PERCENT')
+                      if item.id in SHAREABLE_MEASURES else item for item in meas_items]
     col_keys = pivot['columns']
     widths = [max(14, len(item.name) + 2) for item in row_items] or [14]
     measure_widths = [max(12, len(item.name) + 2) for item in meas_items]
@@ -165,6 +176,7 @@ def _write_pivot(ws, spec: ReportSpec, catalog: Catalog, pivot: dict) -> None:
         widths += measure_widths
     _set_widths(ws, widths)
     lead = len(row_items) or 1
+    ws.freeze_panes = get_column_letter(lead + 1) + ('3' if col_keys else '2')
 
     if col_keys:
         top = [_text_cell(ws, '') for _ in range(lead)]
@@ -179,14 +191,16 @@ def _write_pivot(ws, spec: ReportSpec, catalog: Catalog, pivot: dict) -> None:
         header += [_text_cell(ws, item.name, bold=True) for item in meas_items]
     ws.append(header)
 
-    def values_cells(node: dict, bold: bool) -> list:
+    def values_cells(node: dict, parent: Optional[dict], bold: bool) -> list:
         cells = []
-        if col_keys:
-            for cell in node.get('c') or [None] * len(col_keys):
-                for i, item in enumerate(meas_items):
-                    cells.append(_measure_cell(ws, cell[i] if cell else None, item, bold))
-        for i, item in enumerate(meas_items):
-            cells.append(_measure_cell(ws, node['t'][i], item, bold))
+        for col in list(range(len(col_keys))) + [-1]:
+            for i, item in enumerate(meas_items):
+                value = displayed(node, parent, pivot, col, i, shares)
+                emphasized = bold or (col >= 0 and len(col_keys[col]) < len(col_items))
+                if value is None:
+                    cells.append(_text_cell(ws, '—', bold=emphasized))
+                else:
+                    cells.append(_measure_cell(ws, value, item, emphasized))
         return cells
 
     def walk(node: dict, depth: int, path: list) -> None:
@@ -205,20 +219,32 @@ def _write_pivot(ws, spec: ReportSpec, catalog: Catalog, pivot: dict) -> None:
                                            indent=0))
                 else:
                     line.append(_text_cell(ws, ''))
-            ws.append(line + values_cells(child, is_group))
+            ws.append(line + values_cells(child, node, is_group))
             if is_group:
                 walk(child, depth + 1, path + [key])
 
     if spec.rows:
         walk(pivot['tree'], 0, [])
     total = [_text_cell(ws, 'Итого', bold=True)] + [_text_cell(ws, '') for _ in range(lead - 1)]
-    ws.append(total + values_cells(pivot['tree'], True))
+    ws.append(total + values_cells(pivot['tree'], None, True))
+
+
+def _write_list(ws, spec: ReportSpec, catalog: Catalog, pivot: dict) -> None:
+    fields = [catalog.get(fid) for fid in spec.dims]
+    _set_widths(ws, [max(14, len(field.name) + 2) for field in fields])
+    ws.freeze_panes = 'A2'
+    ws.append([_text_cell(ws, field.name, bold=True) for field in fields])
+    for row in pivot['list_rows']:
+        ws.append([_text_cell(ws, _dim_value(value, item), fmt=_dim_format(item))
+                   for value, item in zip(row, fields, strict=True)])
+    ws.auto_filter.ref = 'A1:' + get_column_letter(len(fields)) + str(len(pivot['list_rows']) + 1)
 
 
 def _write_data(ws, spec: ReportSpec, catalog: Catalog, data: List[dict]) -> None:
     dim_items = [catalog.get(fid) for fid in spec.dims]
     meas_items = [catalog.get(fid) for fid in spec.measures]
     _set_widths(ws, [max(14, len(item.name) + 2) for item in dim_items + meas_items])
+    ws.freeze_panes = 'A2'
     ws.append([_text_cell(ws, item.name, bold=True) for item in dim_items + meas_items])
     for row in data:
         line = [_text_cell(ws, _dim_value(norm_key(row.get(item.id)), item),
@@ -247,43 +273,97 @@ def _write_params(ws, meta: dict, catalog: Catalog, spec: ReportSpec,
         ('Данные iiko на', (meta.get('fetched_at') or '—') + ' МСК'),
         ('Выгружено', meta['generated_at'] + ' МСК'),
     ]
+    for warning in meta.get('warnings', []):
+        lines.append(('Предупреждение', warning))
+    if spec.list_only:
+        lines.append(('Вид', 'Уникальные сочетания полей без показателей'))
+    view = meta.get('view') or {}
+    if view:
+        label = {'col': 'Доля в подытоге столбца', 'row': 'Доля в подытоге строки',
+                 'none': 'Значения'}[view.get('shares', 'none')]
+        lines.append(('Отображение', label + '. Исходные значения на листе «Данные».'))
+        if view.get('sort'):
+            lines.append(('Сортировка', json.dumps(view['sort'], ensure_ascii=False)))
+        if view.get('expanded') or not view.get('default_open', True):
+            lines.append(('Группы', 'Сохранено раскрытие групп на экране.'))
     if pivot_note:
         lines.append(('Лист «Отчёт»', pivot_note))
     if meta.get('catalog_note'):
         lines.append(('Каталог полей', meta['catalog_note']))
+
+    def parameter(key, value):
+        # В ячейке Excel помещается 32 767 единиц UTF-16. В JSON запроса
+        # с сотнями названий даже одно условие может быть длиннее.
+        text = str(value)
+        step = 16000
+        for offset in range(0, max(1, len(text)), step):
+            title = key if not offset else key + ' (продолжение)'
+            ws.append([_text_cell(ws, title, bold=True), _text_cell(ws, text[offset:offset + step])])
+
     for key, value in lines:
-        ws.append([_text_cell(ws, key, bold=True), _text_cell(ws, value)])
+        parameter(key, value)
     ws.append([])
     for request in meta['requests']:
         ws.append([_text_cell(ws, 'Запрос iiko: ' + request['name'], bold=True),
                    _text_cell(ws, request['purpose'])])
-        ws.append([_text_cell(ws, 'POST /v2/reports/olap'),
-                   _text_cell(ws, json.dumps(request['body'], ensure_ascii=False))])
+        endpoint = ('GET /v2/reports/olap/byPresetId' if request.get('method') == 'GET'
+                    else 'POST /v2/reports/olap')
+        parameter(endpoint, json.dumps(request['body'], ensure_ascii=False))
 
 
 def export_report(payload: dict) -> Tuple[bytes, str]:
     """Построить отчёт по заявке и вернуть (содержимое .xlsx, имя файла)."""
-    spec, catalog, steps, bodies, answers = execute(payload, 'pivot')
-    main = answers.get('cells') or answers['main']
-    data = main.get('data') or []
-    if len(data) > EXPORT_MAX_ROWS:
-        raise ConstructorError(
-            'В отчёте ' + str(len(data)) + ' строк — больше, чем помещается в выгрузку (' +
-            str(EXPORT_MAX_ROWS) + '). Сузьте период или уберите поле.', code='too_many_rows')
-    pivot, pivot_note = None, None
-    try:
-        pivot = build_pivot(spec, catalog, answers, max_leaves=EXPORT_PIVOT_MAX_LEAVES,
-                            max_cells=EXPORT_MAX_ROWS * 20)
-    except ConstructorError as error:
-        if error.code not in ('too_many_rows', 'too_many_cells'):
-            raise
-        pivot_note = ('Сводная не построена: ' + error.message + ' Все строки — на листе '
-                      '«Данные».')
+    if payload.get('format', 'pivot') != 'pivot':
+        raise ConstructorError('В Excel доступна сводная с полными данными. Уберите format=flat.')
+    view = validate_view(payload.get('view'), *parse_layout(payload))
+    expected = payload.get('snapshot_id')
+    if 'snapshot_id' in payload and (not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected)):
+        raise ConstructorError('Неверный идентификатор сводной.')
+
+    # В соседнем процессе может лежать ещё прежний ответ iiko. Если он не
+    # совпал с экраном, даём ровно одну попытку получить актуальные данные.
+    request = payload
+    while True:
+        spec, catalog, steps, bodies, answers = execute(request, 'pivot')
+        main = answers['main']
+        data = main.get('data') or []
+        if len(data) > EXPORT_MAX_ROWS:
+            raise ConstructorError(
+                'В отчёте ' + str(len(data)) + ' строк. Предел выгрузки ' + str(EXPORT_MAX_ROWS) +
+                '. Сузьте период или уберите поле.', code='too_many_rows')
+        pivot, pivot_note = None, None
+        try:
+            pivot = build_pivot(spec, catalog, answers, max_leaves=EXPORT_PIVOT_MAX_LEAVES,
+                                max_cells=EXPORT_MAX_ROWS * 20)
+        except ConstructorError as error:
+            if error.code not in ('too_many_rows', 'too_many_cells'):
+                raise
+            pivot_note = 'Сводная не построена. ' + error.message + ' Все строки на листе «Данные».'
+        if not expected or (pivot is not None and pivot_snapshot(spec, pivot) == expected):
+            break
+        if main.get('cached') and not request.get('refresh'):
+            request = dict(payload, refresh=True)
+            continue
+        raise ConstructorError('Данные iiko изменились. Обновите отчёт и повторите выгрузку.',
+                               status=409, code='snapshot_changed')
+
+    if pivot is not None:
+        width = max(1, len(spec.rows)) + (len(pivot['columns']) + 1) * len(spec.measures)
+        if width > EXCEL_MAX_COLUMNS:
+            pivot_note = ('В сводной ' + str(width) + ' столбцов с итогами. Предел Excel — 16 384. '
+                          'Все строки сохранены на листе «Данные».')
+            pivot = None
+        elif view:
+            apply_view(pivot, view, catalog)
     meta = report_meta(spec, catalog, steps, bodies, answers)
+    meta['warnings'] = pivot['warnings'] if pivot else []
+    meta['view'] = view
     book = Workbook(write_only=True)
     sheet = book.create_sheet('Отчёт')
-    if pivot is not None:
-        _write_pivot(sheet, spec, catalog, pivot)
+    if pivot is not None and pivot.get('list_only'):
+        _write_list(sheet, spec, catalog, pivot)
+    elif pivot is not None:
+        _write_pivot(sheet, spec, catalog, pivot, view)
     else:
         sheet.append([_safe_cell(sheet, pivot_note)])
     _write_data(book.create_sheet('Данные'), spec, catalog, data)

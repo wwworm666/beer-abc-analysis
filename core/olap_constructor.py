@@ -20,33 +20,18 @@
        работает шаблон OLAP-отчёта iikoOffice и все отчёты сервиса. Страница
        конструктора всегда шлёт include_deleted=true и показывает эти фильтры
        обычными фишками: их видно и можно снять.
-    3. Строки и столбцы уходят в iiko одним списком groupByRowFields, а раскладка по
-       столбцам делается здесь. Так ответ iiko всегда плоский и одинаково читается.
-    4. Сортировка, топ-N и условия на показатели в iiko не отправляются — в теле
-       OLAP-запроса их нет (docs/iiko-api/olap-otchety-v2.md), это делает модуль.
+    3. Оси передаются в iiko раздельно. Это сохраняет контекст процентов и даёт
+       подытоги для сочетания префиксов обеих осей в одном ответе.
+    4. Сортировка, топ-N и условия на показатели доступны в плоском списке.
+       Сводная и Excel отвергают эти параметры, чтобы не потерять условия.
 
 Итоги (build_pivot)
-    У показателя kind 'sum' (core/olap_catalog.py) итог группы = сумма её строк —
-    считается здесь, точно. У kind 'server' (уникальные чеки, средние, проценты,
-    длительности) сумма строк неверна, поэтому итоги берутся из iiko: запрос с
-    buildSummary=true возвращает summary — блоки [ключи, значения], где ключи —
-    ПРЕФИКС полей группировки в порядке запроса (документация iiko, «Что в ответе»).
-    Префикс даёт не все нужные итоги, отсюда план запросов:
-
-        нет показателей 'server'  -> 1 запрос (строки + столбцы), без summary;
-        нет столбцов              -> 1 запрос (строки), summary: итоги групп строк;
-        нет строк                 -> 1 запрос (столбцы), summary: общий итог;
-        есть и строки, и столбцы  -> 2 запроса одной сессией, параллельно:
-            'cells' (столбцы + строки): ячейки, итоги столбцов и итоги групп строк
-                                        внутри каждого столбца;
-            'rows'  (только строки):    колонка «Итого» — итоги строк и групп по всем
-                                        столбцам и общий итог.
-
-    Если iiko не вернул нужный блок summary, в итоговой ячейке показателя 'server'
-    стоит прочерк (null) и в warnings — пояснение; сумму строк вместо неё не
-    подставляем никогда. Сверка: общий итог iiko по показателям 'sum' сравнивается с
-    суммой строк; расхождение больше копейки — предупреждение (значит, разбор summary
-    разошёлся с форматом iiko).
+    Если есть хотя бы один показатель kind='server', запрашиваем buildSummary.
+    Блоки [ключи, значения] приходят для каждой пары префиксов строк и столбцов.
+    Например, «Группа блюда × Бар» может быть промежуточным итогом и по строкам,
+    и по столбцам. Данные и все итоги должны относиться к одному снимку iiko.
+    Для чисто аддитивных показателей достаточно строк данных. Для остальных
+    отсутствие итога означает прочерк и предупреждение на странице и в Excel.
 
 Пределы (почему такие)
     PIVOT_MAX_LEAVES = 20 000 строк и PIVOT_MAX_CELLS = 400 000 ячеек — больше браузер
@@ -57,22 +42,23 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core import msk_time
-from core.olap_catalog import (DATE_FIELD, REPORT_TYPE_TITLES, REPORT_TYPES, Catalog, Field,
-                               get_catalog)
+from core.olap_catalog import (DATE_FIELD, LAYOUT_SHARES, REPORT_TYPE_TITLES, REPORT_TYPES,
+                               SHAREABLE_MEASURES, Catalog, Field, get_catalog)
 from core.olap_client import IikoError, fetch_olap, open_session
 
 MAX_ROW_FIELDS = 8
-MAX_COLUMN_FIELDS = 4
+MAX_COLUMN_FIELDS = 8
 MAX_MEASURES = 12
 MAX_FILTERS = 30
 MAX_FILTER_VALUES = 500
@@ -113,6 +99,7 @@ DELETION_GUARDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ('DeletedWithWriteoff', ('NOT_DELETED',)),
     ('OrderDeleted', ('NOT_DELETED',)),
 )
+DELIVERY_GUARD = ('Delivery.IsDelivery', ('DELIVERY_ORDER',))
 # Показатель для запроса «какие значения есть у поля» (списки фильтров): самый лёгкий
 # из доступных. Сам показатель в ответ не идёт.
 VALUES_MEASURES: Dict[str, Tuple[str, ...]] = {
@@ -184,7 +171,10 @@ def period_table(today: Optional[date] = None) -> List[dict]:
 
 def _parse_day(raw, name: str) -> date:
     try:
-        return datetime.strptime(str(raw).strip()[:10], '%Y-%m-%d').date()
+        text = str(raw).strip()
+        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', text):
+            raise ValueError
+        return date.fromisoformat(text)
     except (TypeError, ValueError):
         raise ConstructorError(name + ': нужна дата в формате YYYY-MM-DD, получено «' +
                                str(raw) + '».')
@@ -200,6 +190,8 @@ def _parse_period(payload: dict) -> Tuple[date, date, Optional[str]]:
                                'или period (' + ', '.join(PERIOD_PRESETS) + ').')
     start = _parse_day(payload.get('date_from'), 'date_from')
     end = _parse_day(payload.get('date_to'), 'date_to')
+    if end == date.max:
+        raise ConstructorError('Нужна конечная дата раньше 9999-12-31.')
     if end < start:
         raise ConstructorError('Конец периода раньше начала: ' + start.isoformat() + ' — ' +
                                end.isoformat() + '.')
@@ -250,18 +242,22 @@ class ReportSpec:
     date_from: date
     date_to: date
     period: Optional[str] = None
+    list_only: bool = False
+    include_non_delivery: bool = False
 
     @property
     def dims(self) -> List[str]:
         return self.rows + self.columns
 
     def guards(self) -> List[FilterSpec]:
-        """Фильтры «не удалено», которые добавятся автоматически (правило 2)."""
-        if self.include_deleted or self.report_type not in GUARDED_TYPES:
-            return []
+        """Фильтры нового отчёта. Пользовательские условия имеют приоритет."""
         own = {f.field for f in self.filters}
-        return [FilterSpec(fid, 'in', list(values)) for fid, values in DELETION_GUARDS
-                if fid not in own]
+        defaults = []
+        if not self.include_deleted and self.report_type in GUARDED_TYPES:
+            defaults.extend(DELETION_GUARDS)
+        if self.report_type == 'DELIVERIES' and not self.include_non_delivery:
+            defaults.append(DELIVERY_GUARD)
+        return [FilterSpec(fid, 'in', list(values)) for fid, values in defaults if fid not in own]
 
     def config(self) -> dict:
         """Заявка в том виде, в каком её хранят сохранённые отчёты."""
@@ -270,7 +266,9 @@ class ReportSpec:
         return {'report_type': self.report_type, 'rows': list(self.rows),
                 'columns': list(self.columns), 'measures': list(self.measures),
                 'filters': [f.to_json() for f in self.filters],
-                'include_deleted': self.include_deleted, 'period': period}
+                'include_deleted': self.include_deleted, 'period': period,
+                **({'list_only': True} if self.list_only else {}),
+                **({'include_non_delivery': True} if self.include_non_delivery else {})}
 
 
 def parse_report_type(payload: dict) -> str:
@@ -281,7 +279,7 @@ def parse_report_type(payload: dict) -> str:
 
 
 def _str_list(payload: dict, key: str, limit: int) -> List[str]:
-    raw = payload.get(key) or []
+    raw = payload.get(key, [])
     if not isinstance(raw, list) or not all(isinstance(item, str) and item.strip() for item in raw):
         raise ConstructorError(key + ': нужен список id полей (строк).')
     items = [item.strip() for item in raw]
@@ -309,7 +307,7 @@ def _enum_code(item: Field, value) -> Any:
     if value is None or not item.enum:
         return value
     text = str(value)
-    for code, label in item.enum:
+    for code, _label in item.enum:
         if text == code:
             return code
     folded = text.casefold()
@@ -324,14 +322,15 @@ def _number(raw, where: str) -> float:
         raise ConstructorError(where + ': нужно число.')
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ConstructorError(where + ': нужно число, получено «' + str(raw) + '».')
     if not math.isfinite(value):
         raise ConstructorError(where + ': нужно конечное число.')
     return int(value) if value.is_integer() else value
 
 
-_DATETIME_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?')
+_DATETIME_RE = re.compile(
+    r'(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?')
 
 
 def _datetime_value(raw, where: str, whole_unit: bool = False) -> str:
@@ -341,7 +340,7 @@ def _datetime_value(raw, where: str, whole_unit: bool = False) -> str:
     (до 23:59:59.999), без секунд — всю минуту (до ЧЧ:ММ:59.999). Иначе «до 22-го»
     включало бы только полночь 22-го, а «до 23:59» теряло бы последнюю минуту.
     """
-    match = _DATETIME_RE.match(str(raw or '').strip())
+    match = _DATETIME_RE.fullmatch(str(raw or '').strip())
     if not match:
         raise ConstructorError(where + ': нужна дата YYYY-MM-DD или дата и время '
                                'YYYY-MM-DDTHH:MM, получено «' + str(raw) + '».')
@@ -354,11 +353,13 @@ def _datetime_value(raw, where: str, whole_unit: bool = False) -> str:
         return day + 'T23:59:59.999'
     if whole_unit and match.group(4) is None:
         return day + 'T' + hours + ':' + minutes + ':59.999'
-    return day + 'T' + hours + ':' + minutes + ':' + seconds + '.000'
+    millis = (match.group(5) or '').ljust(3, '0')
+    return day + 'T' + hours + ':' + minutes + ':' + seconds + '.' + millis
 
 
-def _parse_filters(payload: dict, catalog: Catalog) -> List[FilterSpec]:
-    raw = payload.get('filters') or []
+def parse_filters(payload: dict, report_type: str, catalog: Optional[Catalog] = None) -> List[FilterSpec]:
+    """Одинаковая проверка формы при сохранении и расчёте. Каталог нужен только для расчёта."""
+    raw = payload.get('filters', [])
     if not isinstance(raw, list):
         raise ConstructorError('filters: нужен список фильтров.')
     if len(raw) > MAX_FILTERS:
@@ -369,21 +370,28 @@ def _parse_filters(payload: dict, catalog: Catalog) -> List[FilterSpec]:
         where = 'filters[' + str(index) + ']'
         if not isinstance(item, dict):
             raise ConstructorError(where + ': нужен объект {field, op, …}.')
-        fid = str(item.get('field') or '').strip()
-        spec_field = _field_or_error(catalog, fid, where)
+        if not isinstance(item.get('field'), str) or not item['field'].strip():
+            raise ConstructorError(where + ': нужен id поля фильтра.')
+        fid = item['field'].strip()
+        if fid == DATE_FIELD[report_type]:
+            raise ConstructorError(where + ': это поле периода, выберите даты отчёта.')
         if fid in seen:
-            raise ConstructorError(where + ': второй фильтр по полю «' + spec_field.name +
+            raise ConstructorError(where + ': второй фильтр по полю «' + fid +
                                    '» — объедините значения в один.')
         seen.add(fid)
-        if not spec_field.filter_op:
-            raise ConstructorError(where + ': по полю «' + spec_field.name + '» фильтр нельзя. ' +
-                                   (spec_field.filter_note or ''))
-        op = str(item.get('op') or '').strip()
-        allowed = {'values': ('in', 'not_in'), 'range': ('range',),
-                   'date_range': ('date_range',)}[spec_field.filter_op]
-        if op not in allowed:
-            raise ConstructorError(where + ': у поля «' + spec_field.name + '» фильтр ' +
-                                   ' или '.join(allowed) + ', а не «' + op + '».')
+        op = item.get('op')
+        if op not in FILTER_OPS:
+            raise ConstructorError(where + ': op — один из ' + ', '.join(FILTER_OPS) + '.')
+        spec_field = _field_or_error(catalog, fid, where) if catalog else None
+        if spec_field:
+            if not spec_field.filter_op:
+                raise ConstructorError(where + ': по полю «' + spec_field.name + '» фильтр нельзя. ' +
+                                       (spec_field.filter_note or ''))
+            allowed = {'values': ('in', 'not_in'), 'range': ('range',),
+                       'date_range': ('date_range',)}[spec_field.filter_op]
+            if op not in allowed:
+                raise ConstructorError(where + ': у поля «' + spec_field.name + '» фильтр ' +
+                                       ' или '.join(allowed) + ', а не «' + str(op) + '».')
         if op in ('in', 'not_in'):
             values = item.get('values')
             if not isinstance(values, list) or not values:
@@ -395,9 +403,9 @@ def _parse_filters(payload: dict, catalog: Catalog) -> List[FilterSpec]:
             for value in values:
                 if value is not None and not isinstance(value, (str, int, float)):
                     raise ConstructorError(where + ': значения — строки, числа или null (пусто).')
-                if isinstance(value, bool):
-                    raise ConstructorError(where + ': значения — строки, числа или null (пусто).')
-                code = _enum_code(spec_field, value)
+                if isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
+                    raise ConstructorError(where + ': значения — строки, конечные числа или null (пусто).')
+                code = _enum_code(spec_field, value) if spec_field else value
                 clean.append(code if code is None else str(code) if not isinstance(code, str) else code)
             out.append(FilterSpec(fid, op, clean))
             continue
@@ -413,44 +421,62 @@ def _parse_filters(payload: dict, catalog: Catalog) -> List[FilterSpec]:
             high = _datetime_value(item.get('to'), where + '.to', whole_unit=include_high)
         if high < low:
             raise ConstructorError(where + ': «до» меньше «от».')
+        if high == low and not (include_low and include_high):
+            raise ConstructorError(where + ': границы задают пустой диапазон.')
         out.append(FilterSpec(fid, op, [], low, high, include_low, include_high))
     return out
 
 
-def parse_spec(payload: dict, catalog: Catalog) -> ReportSpec:
-    """Проверить заявку по каталогу. Ошибка — ConstructorError с понятным текстом."""
+def parse_layout(payload: dict, catalog: Optional[Catalog] = None) -> Tuple[List[str], List[str], List[str]]:
+    """Проверить структуру раскладки без сетевых обращений."""
     rows = _str_list(payload, 'rows', MAX_ROW_FIELDS)
     columns = _str_list(payload, 'columns', MAX_COLUMN_FIELDS)
     measures = _str_list(payload, 'measures', MAX_MEASURES)
     if not rows and not columns:
-        raise ConstructorError('Добавьте хотя бы одно поле в строки или столбцы.', code='no_dims')
-    if not measures:
-        raise ConstructorError('Добавьте хотя бы один показатель.', code='no_measures')
+        raise ConstructorError('Пока пустой отчёт. Добавьте поле в строки или столбцы.', code='no_dims')
+    for key in ('list_only', 'include_deleted', 'include_non_delivery'):
+        if not isinstance(payload.get(key, False), bool):
+            raise ConstructorError(key + ' — true или false.')
+    if payload.get('list_only'):
+        if measures:
+            raise ConstructorError('В списке сочетаний показателей быть не должно.')
+    elif not measures:
+        raise ConstructorError('В отчёте нет показателей. Добавьте показатель или выберите список.',
+                               code='no_measures')
     both = set(rows) & set(columns)
     if both:
         raise ConstructorError('Поле «' + sorted(both)[0] + '» и в строках, и в столбцах.')
-    for fid in rows + columns:
-        item = _field_or_error(catalog, fid, 'rows' if fid in rows else 'columns')
-        if not item.group:
-            raise ConstructorError('Поле «' + item.name + '» — показатель, в строки и столбцы '
-                                   'его поставить нельзя.', code='not_groupable',
-                                   extra={'field': fid})
-    for fid in measures:
-        item = _field_or_error(catalog, fid, 'measures')
-        if not item.agg:
-            raise ConstructorError('Поле «' + item.name + '» не считается как показатель — '
-                                   'поставьте его в строки или столбцы.', code='not_aggregatable',
-                                   extra={'field': fid})
+    if catalog:
+        for fid in rows + columns:
+            item = _field_or_error(catalog, fid, 'rows' if fid in rows else 'columns')
+            if not item.group:
+                raise ConstructorError('Поле «' + item.name + '» — показатель, в строки и столбцы '
+                                       'его поставить нельзя.', code='not_groupable',
+                                       extra={'field': fid})
+        for fid in measures:
+            item = _field_or_error(catalog, fid, 'measures')
+            if not item.agg:
+                raise ConstructorError('Поле «' + item.name + '» не считается как показатель — '
+                                       'поставьте его в строки или столбцы.', code='not_aggregatable',
+                                       extra={'field': fid})
+    for index, fid in enumerate(measures):
         if fid in rows or fid in columns:
-            raise ConstructorError('Поле «' + item.name + '» уже стоит в строках или столбцах: '
-                                   'в одном отчёте iiko не отдаёт его и разрезом, и показателем.',
+            raise ConstructorError('Поле «' + fid + '» уже стоит в строках или столбцах.',
                                    code='dim_and_measure', extra={'field': fid})
-    include_deleted = payload.get('include_deleted', False)
-    if not isinstance(include_deleted, bool):
-        raise ConstructorError('include_deleted — true или false.')
+        if fid in LAYOUT_SHARES and not any(m not in LAYOUT_SHARES for m in measures[:index]):
+            raise ConstructorError('Перед «' + fid + '» нужен исходный показатель.',
+                                   code='share_base', extra={'field': fid})
+    return rows, columns, measures
+
+
+def parse_spec(payload: dict, catalog: Catalog) -> ReportSpec:
+    """Проверить заявку по каталогу. Ошибка — ConstructorError с понятным текстом."""
+    rows, columns, measures = parse_layout(payload, catalog)
     start, end, preset = _parse_period(payload)
     return ReportSpec(catalog.report_type, rows, columns, measures,
-                      _parse_filters(payload, catalog), include_deleted, start, end, preset)
+                      parse_filters(payload, catalog.report_type, catalog),
+                      payload.get('include_deleted', False), start, end, preset,
+                      payload.get('list_only', False), payload.get('include_non_delivery', False))
 
 
 # ---------------------------------------------------------------- тело запроса и план
@@ -469,8 +495,8 @@ def olap_body(spec: ReportSpec, group_fields: Sequence[str], summary: bool) -> d
     return {
         'reportType': spec.report_type,
         'buildSummary': 'true' if summary else 'false',
-        'groupByRowFields': list(group_fields),
-        'groupByColFields': [],
+        'groupByRowFields': list(spec.rows) if list(group_fields) == spec.dims else list(group_fields),
+        'groupByColFields': list(spec.columns) if list(group_fields) == spec.dims else [],
         'aggregateFields': list(spec.measures),
         'filters': filters,
     }
@@ -483,21 +509,12 @@ def _kinds(spec: ReportSpec, catalog: Catalog) -> List[str]:
 def plan(spec: ReportSpec, catalog: Catalog, fmt: str) -> List[Tuple[str, List[str], bool]]:
     """[(имя, поля группировки, summary)] — см. «Итоги» в докстринге модуля."""
     server = any(kind != 'sum' for kind in _kinds(spec, catalog))
-    if fmt == 'flat':
-        return [('main', spec.dims, server)]
-    if not server:
-        return [('main', spec.dims, False)]
-    if not spec.columns:
-        return [('main', list(spec.rows), True)]
-    if not spec.rows:
-        return [('main', list(spec.columns), True)]
-    return [('cells', spec.columns + spec.rows, True), ('rows', list(spec.rows), True)]
+    return [('main', spec.dims, server)]
 
 
 PURPOSE = {
-    'main': 'данные отчёта',
-    'cells': 'ячейки, итоги столбцов и групп внутри столбцов',
-    'rows': 'колонка «Итого» по строкам и общий итог',
+    'main': 'данные отчёта и итоги по обеим осям',
+    'original': 'исходный отчёт iikoOffice по ID, без изменения полей и фильтров',
 }
 
 
@@ -600,26 +617,55 @@ def display_value(value, item: Optional[Field]) -> str:
 
 # ---------------------------------------------------------------- summary
 
-def summary_index(summary, order: Sequence[str]) -> Dict[Tuple[int, tuple], dict]:
-    """Блоки summary -> {(длина префикса, значения префикса): итоги}.
+def _axis_key(data: dict, fields: Sequence[Field]) -> tuple:
+    # По одному и тому же полю DATE встречается и YYYY-MM-DD, и полночь.
+    # DATETIME при этом может отличаться на миллисекунды.
+    key = []
+    for item in fields:
+        value = norm_key(data.get(item.id))
+        if item.type == 'DATE' and isinstance(value, str):
+            value = value[:10]
+        key.append(value)
+    return tuple(key)
 
-    Берутся только блоки, чьи ключи — ровно префикс order (так их описывает
-    документация iiko); полный набор полей — это те же строки data, он не нужен.
-    """
-    index: Dict[Tuple[int, tuple], dict] = {}
+
+def _summary_index(summary, rows: List[Field], columns: List[Field]) -> dict:
+    """Итоги по двум префиксам. Отсутствие ключа отличается от его значения null."""
+    index = {}
     if not isinstance(summary, list):
         return index
+    row_ids = [item.id for item in rows]
+    col_ids = [item.id for item in columns]
+    prefixes = {frozenset(row_ids[:r] + col_ids[:c]): (rows[:r], columns[:c])
+                for r in range(len(rows) + 1) for c in range(len(columns) + 1)
+                if r + c < len(rows) + len(columns)}
     for block in summary:
         if not isinstance(block, (list, tuple)) or len(block) != 2:
             continue
         keys, values = block
         if not isinstance(keys, dict) or not isinstance(values, dict):
             continue
-        length = len(keys)
-        if length >= len(order) or set(keys) != set(order[:length]):
-            continue
-        index[(length, tuple(norm_key(keys.get(fid)) for fid in order[:length]))] = values
+        fields = prefixes.get(frozenset(keys))
+        if fields is not None:
+            index[_axis_key(keys, fields[0]), _axis_key(keys, fields[1])] = values
     return index
+
+
+def _ordered_paths(keys, fields: List[Field]) -> List[tuple]:
+    # У «Бар 01» и «бар 1» одинаковая естественная сортировка. Сначала
+    # различаем исходные значения родителя и только потом сравниваем детей.
+    return sorted(keys, key=lambda path: tuple((sort_key(v, fields[i]), str(v))
+                                               for i, v in enumerate(path)))
+
+
+def _with_subtotals(paths: List[tuple]):
+    """Выдать ключ каждой группы один раз, после её последнего потомка."""
+    for index, key in enumerate(paths):
+        following = paths[index + 1] if index + 1 < len(paths) else ()
+        for size in range(len(key), 0, -1):
+            if key[:size] == following[:size]:
+                break
+            yield key[:size]
 
 
 # ---------------------------------------------------------------- сводная таблица
@@ -628,6 +674,8 @@ def _field_json(item: Field) -> dict:
     out = {'id': item.id, 'name': item.name, 'type': item.type}
     if item.kind:
         out['kind'] = item.kind
+    if item.id in SHAREABLE_MEASURES:
+        out['shareable'] = True
     if item.enum:
         out['enum'] = [list(pair) for pair in item.enum]
     if item.hint:
@@ -637,26 +685,37 @@ def _field_json(item: Field) -> dict:
 
 def build_pivot(spec: ReportSpec, catalog: Catalog, results: Dict[str, dict],
                 max_leaves: int = PIVOT_MAX_LEAVES, max_cells: int = PIVOT_MAX_CELLS) -> dict:
-    """Ответы iiko -> дерево строк с ячейками по столбцам и итогами (см. «Итоги»)."""
+    """Ответ iiko -> дерево строк с подытогами для обеих осей."""
     rows_f, cols_f, meas = spec.rows, spec.columns, spec.measures
     kinds = _kinds(spec, catalog)
     count = len(meas)
-    main = results.get('cells') or results['main']
+    main = results['main']
     warnings: List[str] = []
-
+    if len(spec.dims) > RECOMMENDED_FIELDS:
+        warnings.append('Полей в строках и столбцах больше ' + str(RECOMMENDED_FIELDS) +
+                        '. Построение в iiko может занять больше времени.')
+    col_items = [catalog.get(fid) for fid in cols_f]
+    row_items = [catalog.get(fid) for fid in rows_f]
+    fields = {'rows': [_field_json(item) for item in row_items],
+              'columns': [_field_json(item) for item in col_items],
+              'measures': [_field_json(catalog.get(fid)) for fid in meas]}
     leaves: Dict[tuple, Dict[tuple, list]] = {}
     col_set = set()
     duplicate = False
     for row in main.get('data') or []:
-        rk = tuple(norm_key(row.get(fid)) for fid in rows_f)
-        ck = tuple(norm_key(row.get(fid)) for fid in cols_f)
+        if spec.list_only:
+            leaves.setdefault(_axis_key(row, row_items + col_items), {})
+            continue
+        rk = _axis_key(row, row_items)
+        ck = _axis_key(row, col_items)
         values = [measure_value(row.get(fid), kinds[i]) for i, fid in enumerate(meas)]
         col_set.add(ck)
         cell = leaves.setdefault(rk, {})
         if ck in cell:
             duplicate = True
             previous = cell[ck]
-            cell[ck] = [_add(previous[i], values[i]) if kinds[i] == 'sum' else previous[i]
+            # Не показывать произвольный первый результат повторной ячейки.
+            cell[ck] = [_add(previous[i], values[i]) if kinds[i] == 'sum' else None
                         for i in range(count)]
         else:
             cell[ck] = values
@@ -666,95 +725,76 @@ def build_pivot(spec: ReportSpec, catalog: Catalog, results: Dict[str, dict],
             'можно показать (' + '{:,}'.format(max_leaves).replace(',', ' ') + '). Сузьте период, '
             'уберите поле из строк или выгрузите отчёт в Excel.', code='too_many_rows',
             extra={'rows': len(leaves), 'limit': max_leaves})
-    col_items = [catalog.get(fid) for fid in cols_f]
-    row_items = [catalog.get(fid) for fid in rows_f]
-    col_keys = sorted(col_set, key=lambda ck: tuple(sort_key(v, col_items[i])
-                                                    for i, v in enumerate(ck))) if cols_f else []
-    if cols_f and len(col_keys) * max(1, len(leaves)) > max_cells:
+    if spec.list_only:
+        if len(leaves) * len(spec.dims) > max_cells:
+            raise ConstructorError('В списке слишком много ячеек. Сузьте период.',
+                                   code='too_many_cells')
+        return {'format': 'pivot', 'fields': fields, 'list_only': True, 'columns': [],
+                'list_rows': [list(key) for key in _ordered_paths(leaves, row_items + col_items)],
+                'leaf_count': len(leaves), 'warnings': warnings}
+
+    ordered_cols = _ordered_paths(col_set, col_items) if cols_f else []
+    ordered = _ordered_paths(leaves, row_items)
+    # Сначала проверяем размер. Промежуточный список из всех префиксов
+    # на широком отчёте может быть во много раз больше исходной выборки.
+    node_count = 1 + sum(1 for _ in _with_subtotals(ordered))
+    col_count = sum(1 for _ in _with_subtotals(ordered_cols))
+    width = max(1, len(rows_f)) + (col_count + 1) * count
+    if node_count * width > max_cells:
         raise ConstructorError(
-            'Таблица выйдет ' + str(len(leaves)) + ' строк × ' + str(len(col_keys)) + ' столбцов — '
-            'слишком много ячеек. Перенесите поле из столбцов в строки, сузьте период или '
-            'выгрузите отчёт в Excel.', code='too_many_cells',
-            extra={'rows': len(leaves), 'columns': len(col_keys)})
-
-    if 'cells' in results:
-        cells_idx = summary_index(results['cells'].get('summary'), cols_f + rows_f)
-        rows_idx = summary_index(results['rows'].get('summary'), rows_f)
-        rows_data = {}
-        for row in results['rows'].get('data') or []:
-            rows_data[tuple(norm_key(row.get(fid)) for fid in rows_f)] = \
-                [measure_value(row.get(fid), kinds[i]) for i, fid in enumerate(meas)]
-    elif not rows_f:
-        cells_idx = summary_index(main.get('summary'), cols_f)
-        rows_idx = cells_idx
-        rows_data = {}
-    else:
-        cells_idx = {}
-        rows_idx = summary_index(main.get('summary'), rows_f)
-        rows_data = {}
+            'С учётом групп и итогов получится ' + str(node_count) + ' строк × ' + str(width) +
+            ' столбцов. Перенесите поле из столбцов в строки, сузьте период или выгрузите в Excel.',
+            code='too_many_cells', extra={'rows': node_count, 'columns': width})
+    col_keys = list(_with_subtotals(ordered_cols))
+    positions = {ck: i for i, ck in enumerate(col_keys)}
+    parents = [positions.get(ck[:-1], -1) for ck in col_keys]
+    summary = _summary_index(main.get('summary'), row_items, col_items)
     missing = set()
+    mismatch = set()
 
-    def server_values(block: Optional[dict], target: list) -> None:
-        for i in range(count):
+    def subtotal(path: tuple, ck: tuple, children: list) -> Optional[list]:
+        if not children:
+            return None  # Пустая комбинация, блок итога от iiko не нужен.
+        block = summary.get((path, ck))
+        values = []
+        for i, fid in enumerate(meas):
             if kinds[i] == 'sum':
-                continue
-            value = measure_value(block.get(meas[i]), kinds[i]) if block else None
-            if value is None and block is None:
-                missing.add(i)
-            target[i] = value
+                value = None
+                for child in children:
+                    value = _add(value, child[i])
+                server = to_number(block.get(fid)) if block else None
+                if server is not None:
+                    if value is not None and abs(server - value) > max(0.01, abs(server) * 1e-9):
+                        mismatch.add(i)
+                    value = server
+            else:
+                value = measure_value(block.get(fid), kinds[i]) if block else None
+                if block is None or fid not in block:
+                    missing.add(i)
+            values.append(value)
+        return values
 
     def leaf_values(node: dict, rk: tuple) -> None:
         cells = leaves.get(rk, {})
-        if cols_f:
-            node['c'] = [cells.get(ck) for ck in col_keys]
-        total = [None] * count
-        for i in range(count):
-            if kinds[i] == 'sum':
-                for values in cells.values():
-                    total[i] = _add(total[i], values[i])
-            elif cols_f and rows_f:
-                row_total = rows_data.get(rk)
-                if row_total is None:
-                    missing.add(i)
-                else:
-                    total[i] = row_total[i]
-            elif cols_f:
-                pass
-            else:
-                values = cells.get(())
-                total[i] = values[i] if values else None
-        if cols_f and not rows_f and cells:
-            server_values(rows_idx.get((0, ())), total)
-        node['t'] = total
+        if not cols_f:
+            node['t'] = cells.get((), [None] * count)
+            return
+        groups: Dict[tuple, list] = {}
+        for ck, values in cells.items():
+            for length in range(1, len(ck)):
+                groups.setdefault(ck[:length], []).append(values)
+        node['c'] = [cells.get(ck) if len(ck) == len(cols_f)
+                     else subtotal(rk, ck, groups.get(ck, [])) for ck in col_keys]
+        # Подытоги уже содержат дочерние значения. Суммировать можно только исходные ячейки.
+        node['t'] = subtotal(rk, (), list(cells.values())) or [None] * count
 
-    def group_values(node: dict, depth: int, path: tuple) -> None:
+    def group_values(node: dict, path: tuple) -> None:
         children = node['ch']
         if cols_f:
-            cells = []
-            for col, ck in enumerate(col_keys):
-                child_cells = [child['c'][col] for child in children
-                               if child['c'][col] is not None]
-                if not child_cells:
-                    # В этом столбце у группы нет ни одной строки — «нет данных», а не
-                    # «iiko не вернул итог»: блока summary для пустой пары и не бывает.
-                    cells.append(None)
-                    continue
-                values = [None] * count
-                for i in range(count):
-                    if kinds[i] == 'sum':
-                        for child_cell in child_cells:
-                            values[i] = _add(values[i], child_cell[i])
-                server_values(cells_idx.get((len(cols_f) + depth, ck + path)), values)
-                cells.append(values)
-            node['c'] = cells
-        total = [None] * count
-        for i in range(count):
-            if kinds[i] == 'sum':
-                for child in children:
-                    total[i] = _add(total[i], child['t'][i])
-        if children:
-            server_values(rows_idx.get((depth, path)), total)
-        node['t'] = total
+            node['c'] = [subtotal(path, ck, [child['c'][col] for child in children
+                                              if child['c'][col] is not None])
+                         for col, ck in enumerate(col_keys)]
+        node['t'] = subtotal(path, (), [child['t'] for child in children]) or [None] * count
 
     root: dict = {}
     if not rows_f:
@@ -762,8 +802,6 @@ def build_pivot(spec: ReportSpec, catalog: Catalog, results: Dict[str, dict],
     else:
         root['ch'] = []
         nodes = {(): root}
-        ordered = sorted(leaves, key=lambda rk: tuple(sort_key(v, row_items[i])
-                                                      for i, v in enumerate(rk)))
         for rk in ordered:
             for depth in range(1, len(rows_f) + 1):
                 path = rk[:depth]
@@ -780,35 +818,22 @@ def build_pivot(spec: ReportSpec, catalog: Catalog, results: Dict[str, dict],
         group_paths = sorted((path for path in nodes if len(path) < len(rows_f)),
                              key=len, reverse=True)
         for path in group_paths:
-            group_values(nodes[path], len(path), path)
+            group_values(nodes[path], path)
 
     if duplicate:
-        warnings.append('iiko вернул повторяющиеся строки: суммы сложены, итоги iiko взяты '
-                        'из первой строки.')
+        warnings.append('iiko вернул повторяющиеся строки. Аддитивные суммы сложены, '
+                        'неоднозначные значения заменены прочерком.')
     for i in sorted(missing):
-        warnings.append('Итоги по «' + catalog.get(meas[i]).name + '» iiko не вернул — в строках '
-                        'итогов прочерк (сумма строк для этого показателя была бы неверной).')
-    grand_block = rows_idx.get((0, ())) if rows_f or not cols_f else cells_idx.get((0, ()))
-    if grand_block:
-        for i in range(count):
-            if kinds[i] != 'sum':
-                continue
-            iiko_total = to_number(grand_block.get(meas[i]))
-            local = root['t'][i]
-            if iiko_total is not None and local is not None and \
-                    abs(iiko_total - local) > max(0.01, abs(iiko_total) * 1e-9):
-                warnings.append('Итог iiko по «' + catalog.get(meas[i]).name + '» (' +
-                                str(_round(iiko_total)) + ') не совпал с суммой строк (' +
-                                str(_round(local)) + ').')
+        warnings.append('Итоги по «' + catalog.get(meas[i]).name + '» iiko не вернул. '
+                        'Вместо недоступных итогов показан прочерк.')
+    for i in sorted(mismatch):
+        warnings.append('Итог по «' + catalog.get(meas[i]).name +
+                        '» отличается от суммы строк. Показан итог iiko.')
     _round_tree(root)
-    if len(spec.dims) > RECOMMENDED_FIELDS:
-        warnings.append('Полей в строках и столбцах больше ' + str(RECOMMENDED_FIELDS) +
-                        ' — iiko советует не больше, отчёт может строиться дольше.')
     return {
         'format': 'pivot',
-        'fields': {'rows': [_field_json(item) for item in row_items],
-                   'columns': [_field_json(item) for item in col_items],
-                   'measures': [_field_json(catalog.get(fid)) for fid in meas]},
+        'fields': fields,
+        'column_parents': parents,
         'columns': [list(ck) for ck in col_keys],
         'tree': root,
         'leaf_count': len(leaves) if rows_f else 0,
@@ -886,18 +911,29 @@ def build_flat(spec: ReportSpec, catalog: Catalog, result: dict, options: FlatOp
     dims, meas = spec.dims, spec.measures
     kinds = _kinds(spec, catalog)
     dim_items = [catalog.get(fid) for fid in dims]
-    rows = []
+    rows, seen = [], set()
     for row in result.get('data') or []:
-        rows.append([norm_key(row.get(fid)) for fid in dims] +
+        dimensions = _axis_key(row, dim_items)
+        if spec.list_only:
+            if dimensions in seen:
+                continue
+            seen.add(dimensions)
+        rows.append(list(dimensions) +
                     [measure_value(row.get(fid), kinds[i]) for i, fid in enumerate(meas)])
-    grand = summary_index(result.get('summary'), dims).get((0, ()))
-    totals = {}
+    grand = next((block[1] for block in result.get('summary') or []
+                  if isinstance(block, (list, tuple)) and len(block) == 2
+                  and block[0] == {} and isinstance(block[1], dict)), None)
+    warnings, totals = [], {}
     for i, fid in enumerate(meas):
         if kinds[i] == 'sum':
             total = None
             for row in rows:
                 total = _add(total, row[len(dims) + i])
-            totals[fid] = _round(total)
+            server = to_number(grand.get(fid)) if grand else None
+            if server is not None and total is not None and abs(server - total) > max(0.01, abs(server) * 1e-9):
+                warnings.append('Итог по «' + catalog.get(fid).name +
+                                '» отличается от суммы строк. Показан итог iiko.')
+            totals[fid] = _round(server if server is not None else total)
         else:
             totals[fid] = _round(measure_value(grand.get(fid), kinds[i])) if grand else None
     matched = rows
@@ -936,7 +972,7 @@ def build_flat(spec: ReportSpec, catalog: Catalog, result: dict, options: FlatOp
         out_rows.append(values)
     missing = [catalog.get(fid).name for i, fid in enumerate(meas)
                if kinds[i] != 'sum' and totals[fid] is None and rows]
-    warnings = ['Итог по «' + name + '» iiko не вернул.' for name in missing]
+    warnings.extend('Итог по «' + name + '» iiko не вернул.' for name in missing)
     return {
         'format': 'flat',
         'columns': ([dict(_field_json(item), role='dim') for item in dim_items] +
@@ -971,14 +1007,25 @@ def describe_filter(item: FilterSpec, catalog: Catalog, automatic: bool = False)
 
 def execute(payload: dict, fmt: str) -> Tuple[ReportSpec, Catalog, List[tuple], List[dict], Dict[str, dict]]:
     """Заявка -> (заявка, каталог, план, тела запросов, ответы iiko по именам плана)."""
+    if fmt == 'pivot':
+        flat_only = sorted(set(payload).intersection(('sort', 'order', 'limit', 'having')))
+        if flat_only:
+            raise ConstructorError('Только для плоского списка доступны ' + ', '.join(flat_only) +
+                                   '. Уберите их для сводной или Excel.', code='flat_options')
+    if not isinstance(payload.get('refresh', False), bool):
+        raise ConstructorError('refresh — true или false.')
     report_type = parse_report_type(payload)
+    if 'source_preset' in payload:
+        return _execute_native(payload, fmt, report_type)
     catalog = get_catalog(report_type)
     spec = parse_spec(payload, catalog)
+    if fmt == 'flat':
+        parse_flat_options(payload, spec)
     steps = plan(spec, catalog, fmt)
     bodies = [olap_body(spec, group_fields, summary) for _name, group_fields, summary in steps]
-    answers = fetch_olap(bodies)
+    answers = fetch_olap(bodies, refresh=True) if payload.get('refresh') else fetch_olap(bodies)
     return spec, catalog, steps, bodies, {name: answer for (name, _g, _s), answer
-                                          in zip(steps, answers)}
+                                          in zip(steps, answers, strict=True)}
 
 
 def report_meta(spec: ReportSpec, catalog: Catalog, steps, bodies, answers) -> dict:
@@ -1004,17 +1051,28 @@ def report_meta(spec: ReportSpec, catalog: Catalog, steps, bodies, answers) -> d
         'totals': {'sum': [fid for i, fid in enumerate(spec.measures) if kinds[i] == 'sum'],
                    'server': [fid for i, fid in enumerate(spec.measures) if kinds[i] != 'sum']},
         'requests': [{'name': name, 'purpose': PURPOSE[name], 'body': body}
-                     for (name, _g, _s), body in zip(steps, bodies)],
+                     for (name, _g, _s), body in zip(steps, bodies, strict=True)],
         'fetched_at': fetched[0] if fetched else None,
         'cached': any(answer.get('cached') for answer in answers.values()),
         'catalog_source': catalog.source,
         'config': spec.config(),
         'generated_at': msk_time.now().strftime('%Y-%m-%d %H:%M'),
     }
+    if steps[0][0] == 'original':
+        meta['requests'][0]['method'] = 'GET'
+        meta['config']['source_preset'] = bodies[0]['presetId']
     if catalog.source != 'live':
         meta['catalog_note'] = ('Каталог полей из запасной копии (' + catalog.source + ', ' +
                                 catalog.fetched_at + '): iiko не отдал живой список полей.')
     return meta
+
+
+def pivot_snapshot(spec: ReportSpec, pivot: dict) -> str:
+    """Сверяем значения и границы, не привязываясь к воркеру или времени запроса."""
+    content = [spec.report_type, spec.date_from.isoformat(), spec.date_to.isoformat(),
+               [item.to_json() for item in spec.filters + spec.guards()], pivot]
+    packed = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(packed.encode('utf-8')).hexdigest()
 
 
 def run_report(payload: dict) -> dict:
@@ -1022,16 +1080,24 @@ def run_report(payload: dict) -> dict:
     fmt = str(payload.get('format') or 'flat')
     if fmt not in FORMATS:
         raise ConstructorError('format: flat или pivot.')
-    if fmt == 'flat':
-        # Опции списка проверяются до похода в iiko: ошибка в sort не должна стоить запроса.
-        report_type = parse_report_type(payload)
-        parse_flat_options(payload, parse_spec(payload, get_catalog(report_type)))
     spec, catalog, steps, bodies, answers = execute(payload, fmt)
     if fmt == 'pivot':
         out = build_pivot(spec, catalog, answers)
     else:
         out = build_flat(spec, catalog, answers['main'], parse_flat_options(payload, spec))
-    out['meta'] = report_meta(spec, catalog, steps, bodies, answers)
+    meta = report_meta(spec, catalog, steps, bodies, answers)
+    if fmt == 'pivot':
+        meta['snapshot_id'] = pivot_snapshot(spec, out)
+    if fmt == 'pivot' and spec.list_only:
+        # Передаём числовые ранги для сортировки в браузере. Сравнение строк
+        # через localeCompare иначе размещает латиницу и кириллицу, чем Excel.
+        out['list_ranks'] = []
+        for pos, fid in enumerate(spec.dims):
+            item = catalog.get(fid)
+            keys = [sort_key(row[pos], item) for row in out['list_rows']]
+            ranks = {k: i for i, k in enumerate(sorted(set(keys)))}
+            out['list_ranks'].append([ranks[k] for k in keys])
+    out['meta'] = meta
     return out
 
 
@@ -1056,8 +1122,16 @@ def field_values(report_type: str, field_id: str, payload: dict, q: str = '',
                    None)
     if measure is None:
         raise ConstructorError('Не нашлось показателя для списка значений.', status=502)
+    dims = [field_id]
+    if field_id == 'SessionID' and report_type in GUARDED_TYPES:
+        # Номер смены повторяется на разных кассах. В фильтр идёт только ID,
+        # в подпись — касса, склад и учётный день.
+        for fid in ('SessionNum', 'OpenDate.Typed', 'Store.Name', 'CashRegisterName'):
+            field_info = catalog.get(fid)
+            if field_info and field_info.group and not field_info.blocked:
+                dims.append(fid)
     body = {
-        'reportType': report_type, 'buildSummary': 'false', 'groupByRowFields': [field_id],
+        'reportType': report_type, 'buildSummary': 'false', 'groupByRowFields': dims,
         'groupByColFields': [], 'aggregateFields': [measure],
         'filters': {DATE_FIELD[report_type]: {
             'filterType': 'DateRange', 'periodType': 'CUSTOM', 'from': start.isoformat(),
@@ -1066,19 +1140,32 @@ def field_values(report_type: str, field_id: str, payload: dict, q: str = '',
     answer = fetch_olap([body])[0]
     found = set()
     has_empty = False
+    session_labels = {}
     for row in answer.get('data') or []:
         value = norm_key(row.get(field_id))
         if value is None:
             has_empty = True        # null — отдельная галочка «(пусто)» на странице
         else:
             found.add(value)        # пустая строка — обычное значение «(пустая строка)»
+            if field_id == 'SessionID' and len(dims) > 1:
+                parts = [display_value(row.get(fid), catalog.get(fid))
+                         for fid in ('OpenDate.Typed', 'Store.Name', 'CashRegisterName')
+                         if not is_empty(row.get(fid))]
+                if not is_empty(row.get('SessionNum')):
+                    parts.append('смена № ' + str(row['SessionNum']))
+                if parts:
+                    session_labels.setdefault(value, set()).add(' · '.join(parts))
     if item.enum:
         found |= {code for code, _label in item.enum}
     values = sorted(found, key=lambda v: sort_key(v, item))
+    if session_labels:
+        values.sort(key=lambda code: sorted(session_labels.get(code, ())))
     query = (q or '').strip().casefold()
     out = []
     for value in values:
         label = BLANK_LABEL if value == '' else item.enum_label(value) or str(value)
+        if value in session_labels:
+            label = ' / '.join(sorted(session_labels[value]))
         if query and query not in label.casefold() and query not in str(value).casefold():
             continue
         out.append({'value': value, 'label': label})
@@ -1100,18 +1187,26 @@ def _preset_period(flt: dict) -> Tuple[Optional[dict], Optional[str]]:
     period_type = str(flt.get('periodType') or 'CUSTOM').upper()
     if period_type in IIKO_PERIOD_TYPES:
         return {'preset': IIKO_PERIOD_TYPES[period_type]}, None
-    if period_type == 'CUSTOM':
-        try:
-            start = _parse_day(flt.get('from'), 'from')
-            end = _parse_day(flt.get('to'), 'to')
-        except ConstructorError:
-            return None, 'период отчёта не распознан — выберите его сами'
+    if period_type != 'CUSTOM':
+        return None, 'Период «' + period_type + '» не переносится. Выберите его сами.'
+    try:
+        # В старых шаблонах встречаются как даты, так и полночь с миллисекундами.
+        low = _datetime_value(flt.get('from'), 'from')
+        high = _datetime_value(flt.get('to'), 'to')
+        if not low.endswith('T00:00:00.000') or not high.endswith('T00:00:00.000'):
+            return None, 'Период задан с точностью до времени. Уточните границы вручную.'
+        if not all(isinstance(flt.get(key, False), bool) for key in ('includeLow', 'includeHigh')):
+            return None, 'Не удалось определить, входят ли границы в период.'
+        start, end = date.fromisoformat(low[:10]), date.fromisoformat(high[:10])
+        if not flt.get('includeLow', True):
+            start += timedelta(days=1)
         if not flt.get('includeHigh', False):
-            end = end - timedelta(days=1)
-        if end < start:
-            end = start
-        return {'from': start.isoformat(), 'to': end.isoformat()}, None
-    return None, 'период «' + period_type + '» не переносится — выберите его сами'
+            end -= timedelta(days=1)
+        if end < start or end == date.max:
+            return None, 'Пустой или недопустимый период. Выберите даты отчёта.'
+    except (ConstructorError, OverflowError):
+        return None, 'Период отчёта не распознан. Выберите его сами.'
+    return {'from': start.isoformat(), 'to': end.isoformat()}, None
 
 
 def convert_preset(preset: dict) -> dict:
@@ -1119,48 +1214,179 @@ def convert_preset(preset: dict) -> dict:
     report_type = str(preset.get('reportType') or '').upper()
     date_field = DATE_FIELD.get(report_type)
     filters, notes, period = [], [], None
-    for fid, flt in (preset.get('filters') or {}).items():
+    source = preset.get('filters', {})
+    if source is None:
+        source = {}
+    if not isinstance(source, dict):
+        notes.append('Неверный формат фильтров.')
+        source = {}
+    if report_type in GUARDED_TYPES and date_field not in source:
+        date_field = 'SessionID.OperDay'
+    for fid, flt in source.items():
         if not isinstance(flt, dict):
+            notes.append('Фильтр по «' + str(fid) + '» не распознан.')
             continue
         kind = flt.get('filterType')
         if kind in ('IncludeValues', 'ExcludeValues'):
             filters.append({'field': fid, 'op': 'in' if kind == 'IncludeValues' else 'not_in',
-                            'values': list(flt.get('values') or [])})
+                            'values': flt.get('values')})
         elif kind == 'Range':
             filters.append({'field': fid, 'op': 'range', 'from': flt.get('from'),
-                            'to': flt.get('to'), 'include_low': bool(flt.get('includeLow', True)),
-                            'include_high': bool(flt.get('includeHigh', False))})
+                            'to': flt.get('to'), 'include_low': flt.get('includeLow', True),
+                            'include_high': flt.get('includeHigh', False)})
         elif kind == 'DateRange' and fid == date_field:
             period, note = _preset_period(flt)
             if note:
                 notes.append(note)
+        elif kind == 'DateRange' and str(flt.get('periodType') or 'CUSTOM').upper() != 'CUSTOM':
+            notes.append('Неизвестный относительный период фильтра «' + fid + '».')
         elif kind == 'DateRange':
             filters.append({'field': fid, 'op': 'date_range', 'from': flt.get('from'),
-                            'to': flt.get('to'), 'include_low': bool(flt.get('includeLow', True)),
-                            'include_high': bool(flt.get('includeHigh', False))})
+                            'to': flt.get('to'), 'include_low': flt.get('includeLow', True),
+                            'include_high': flt.get('includeHigh', False)})
         else:
             notes.append('фильтр по «' + str(fid) + '» (' + str(kind) + ') не перенесён')
-    supported = report_type in REPORT_TYPES
-    if not supported:
-        notes.append('тип отчёта «' + report_type + '» конструктор не строит')
-    return {
-        'id': str(preset.get('id') or ''),
-        'name': str(preset.get('name') or 'Без названия'),
-        'report_type': report_type,
-        'supported': supported,
-        'config': {
-            'report_type': report_type,
-            'rows': [str(x) for x in preset.get('groupByRowFields') or []],
-            'columns': [str(x) for x in preset.get('groupByColFields') or []],
-            'measures': [str(x) for x in preset.get('aggregateFields') or []],
-            'filters': filters,
-            # Фильтры отчёта iikoOffice переносятся ровно как есть: если в нём нет
-            # фильтра удалённых, iikoOffice их показывает — и конструктор тоже.
-            'include_deleted': True,
-            'period': period,
-        },
-        'notes': notes,
-    }
+    config = {'report_type': report_type, 'filters': filters, 'period': period,
+              'include_deleted': True}
+    if report_type == 'DELIVERIES':
+        # Не менять выборку iikoOffice, даже если исходник включает обычные заказы.
+        config['include_non_delivery'] = True
+    for target, key in (('rows', 'groupByRowFields'), ('columns', 'groupByColFields'),
+                        ('measures', 'aggregateFields')):
+        fields = preset.get(key, [])
+        if fields is None:
+            fields = []
+        if not isinstance(fields, list) or not all(isinstance(x, str) for x in fields):
+            notes.append('Неверный список полей «' + key + '».')
+            fields = []
+        config[target] = fields
+    if not config['measures']:
+        config['list_only'] = True
+    if report_type not in REPORT_TYPES:
+        notes.append('Тип отчёта «' + report_type + '» не поддерживается.')
+    return {'id': str(preset.get('id') or ''), 'name': str(preset.get('name') or 'Без названия'),
+            'report_type': report_type, 'supported': not notes, 'config': config, 'notes': notes}
+
+
+def _check_preset(preset: dict, catalog: Optional[Catalog]) -> None:
+    """Сохранить полную схему. Неполный вариант автоматически не выполняется."""
+    config, notes = preset['config'], preset['notes']
+    status = 'full'
+    can_check_original = not notes and catalog is not None
+    if catalog is None:
+        if preset['report_type'] in REPORT_TYPES:
+            notes.append('Не удалось проверить каталог этого типа.')
+        status = 'unavailable'
+    else:
+        try:
+            rows, columns, measures = parse_layout(config)
+        except ConstructorError as error:
+            notes.append(error.message)
+            status = 'unavailable'
+        else:
+            for fid in rows + columns + measures:
+                field = catalog.get(fid)
+                if field is None:
+                    notes.append('В каталоге iiko нет поля «' + fid + '».')
+                elif field.blocked:
+                    notes.append('«' + field.name + '» (' + fid + '). ' + field.blocked)
+                elif not (field.agg if fid in measures else field.group):
+                    notes.append('Поле «' + fid + '» недоступно в этой части отчёта.')
+            try:
+                parse_filters(config, catalog.report_type, catalog)
+            except ConstructorError as error:
+                notes.append(error.message)
+            if any(fid.startswith(('StartBalance.', 'FinalBalance.')) for fid in measures):
+                status = 'unavailable'
+                # Для шаблонов движения денег можно явно запросить только обороты.
+                # Не предлагаем копию, если потерялось хотя бы одно другое условие.
+                if (can_check_original and catalog.report_type == 'TRANSACTIONS'
+                        and set(measures) == {'StartBalance.Money', 'Sum.Incoming',
+                                              'Sum.Outgoing', 'FinalBalance.Money'}):
+                    copy = dict(config, measures=[fid for fid in measures
+                                                 if fid in ('Sum.Incoming', 'Sum.Outgoing')],
+                                view={'bar_field': 'network'})
+                    try:
+                        parse_layout(copy, catalog)
+                        parse_filters(copy, catalog.report_type, catalog)
+                    except ConstructorError:
+                        pass
+                    else:
+                        preset['turnover_config'] = copy
+                        notes[:] = ['Расчёт начального и конечного остатков может замедлить работу '
+                                    'касс. Можно отдельно открыть поступления и расходы.']
+            elif notes:
+                status = 'partial'
+    preset.update(status=status, supported=status == 'full')
+    if status == 'partial' and can_check_original and _native_catalog(config, catalog):
+        preset['native_available'] = True
+
+
+# Служебные поля старых шаблонов. В /columns их нет, но по ID iikoOffice выполняет
+# исходные отчёты. В обычный POST эти поля отправлять нельзя.
+_ORIGINAL_FIELDS = (
+    Field('Delivery.HasMark', 'Наличие оценки', 'ENUM', False, False, True, filter_op='values'),
+    Field('MarketingSource', 'Источник рекламы', 'STRING', True, False, False),
+)
+_PRESET_ID = re.compile(r'[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}')
+
+
+def _native_catalog(config: dict, catalog: Catalog) -> Optional[Catalog]:
+    """Допустим только исходный шаблон доставки без своего ограничения по датам."""
+    if config['report_type'] != 'DELIVERIES' or config.get('period') or not config['measures']:
+        return None
+    ids = set(config['rows'] + config['columns'] + [f['field'] for f in config['filters']])
+    extra = [field for field in _ORIGINAL_FIELDS if field.id in ids and not catalog.get(field.id)]
+    if not extra or any(f['op'] == 'date_range' for f in config['filters']):
+        return None
+    extended = Catalog(catalog.report_type, catalog.fields + extra, catalog.source, catalog.fetched_at)
+    try:
+        parse_layout(config, extended)
+        parse_filters(config, catalog.report_type, extended)
+    except ConstructorError:
+        return None
+    return extended
+
+
+def _execute_native(payload: dict, fmt: str, report_type: str):
+    """GET по ID только после сверки всей заявки с актуальным шаблоном, в той же сессии."""
+    preset_id = payload['source_preset']
+    if (report_type != 'DELIVERIES' or not isinstance(preset_id, str)
+            or not _PRESET_ID.fullmatch(preset_id)):
+        raise ConstructorError('Неверный тип или идентификатор исходного отчёта iikoOffice.')
+    _parse_period(payload)
+    with open_session() as session:
+        presets = session.get_json('/v2/reports/olap/presets')
+        if not isinstance(presets, list):
+            raise IikoError('Вместо списка шаблонов iiko вернул неизвестный формат.', 502)
+        raw = next((p for p in presets if isinstance(p, dict) and p.get('id') == preset_id), None)
+        if not raw:
+            raise ConstructorError('Исходный отчёт iikoOffice не найден.', status=404)
+        preset = convert_preset(raw)
+        config = preset['config']
+        if (preset['notes'] or config['report_type'] != report_type or payload.get('list_only')
+                or any(payload.get(k) != config.get(k) for k in (
+                    'rows', 'columns', 'measures', 'filters', 'include_deleted', 'include_non_delivery'))):
+            raise ConstructorError('Схема, фильтры или выбор бара отличаются от оригинала. '
+                                   'Откройте шаблон заново или настройте копию.', status=409)
+        catalog = _native_catalog(config, get_catalog(report_type, session=session))
+        if not catalog:
+            raise ConstructorError('Для этого отчёта режим оригинала недоступен.')
+        spec = parse_spec(payload, catalog)
+        if fmt == 'flat':
+            parse_flat_options(payload, spec)
+        query = {'dateFrom': spec.date_from.isoformat() + 'T00:00:00',
+                 'dateTo': (spec.date_to + timedelta(days=1)).isoformat() + 'T00:00:00',
+                 'summary': 'true'}
+        answer = session.get_json('/v2/reports/olap/byPresetId/' + preset_id, query)
+    if not isinstance(answer, dict) or not isinstance(answer.get('data'), list):
+        raise IikoError('В ответе iiko отсутствуют строки отчёта.', 502)
+    if any(not isinstance(row, dict) or not set(spec.dims + spec.measures).issubset(row)
+           for row in answer['data']):
+        raise IikoError('Поля ответа iiko отличаются от схемы. Обновите список шаблонов.', 502)
+    main = dict(answer, cached=False, fetched_at=msk_time.now().strftime('%H:%M'))
+    return (spec, catalog, [('original', spec.dims, True)], [dict(query, presetId=preset_id)],
+            {'main': main})
 
 
 def iiko_presets(refresh: bool = False) -> dict:
@@ -1171,9 +1397,18 @@ def iiko_presets(refresh: bool = False) -> dict:
             return _presets_cache['data']
     with open_session() as session:
         raw = session.get_json('/v2/reports/olap/presets')
-    if not isinstance(raw, list):
-        raise IikoError('iiko вернул список сохранённых отчётов не в том формате.', 502)
-    presets = [convert_preset(item) for item in raw if isinstance(item, dict)]
+        if not isinstance(raw, list):
+            raise IikoError('iiko вернул список сохранённых отчётов не в том формате.', 502)
+        presets = [convert_preset(item) for item in raw if isinstance(item, dict)]
+        catalogs = {}
+        for preset in presets:
+            report_type = preset['report_type']
+            if report_type in REPORT_TYPES and report_type not in catalogs:
+                try:
+                    catalogs[report_type] = get_catalog(report_type, refresh=refresh, session=session)
+                except IikoError:
+                    catalogs[report_type] = None
+            _check_preset(preset, catalogs.get(report_type))
     presets.sort(key=lambda p: (not p['supported'], p['report_type'], p['name'].casefold()))
     data = {'presets': presets, 'fetched_at': msk_time.now().strftime('%Y-%m-%d %H:%M')}
     with _presets_lock:

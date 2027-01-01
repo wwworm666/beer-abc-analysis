@@ -47,6 +47,21 @@ self.addEventListener('install', (event) => {
 });
 
 // Активация Service Worker
+function isExplorerRequest(url) {
+    return url.origin === self.location.origin &&
+        (url.pathname === '/explorer' || url.pathname === '/explorer/' ||
+         url.pathname.startsWith('/api/explorer/'));
+}
+
+// В прежних версиях Cache Storage мог сохранить список с фильтрами и ID отчётов.
+// Удаляем такие записи отдельно, чтобы сохранить офлайн-ресурсы виджета.
+async function removeExplorerCopies(cacheName) {
+    const cache = await caches.open(cacheName);
+    const requests = await cache.keys();
+    await Promise.all(requests.filter(request => isExplorerRequest(new URL(request.url)))
+        .map(request => cache.delete(request, { ignoreVary: true })));
+}
+
 self.addEventListener('activate', (event) => {
     console.log('[SW] Activate');
     event.waitUntil(
@@ -58,6 +73,7 @@ self.addEventListener('activate', (event) => {
                             console.log('[SW] Deleting old cache:', cacheName);
                             return caches.delete(cacheName);
                         }
+                        return removeExplorerCopies(cacheName);
                     })
                 );
             })
@@ -83,6 +99,9 @@ self.addEventListener('fetch', (event) => {
     if (url.origin !== self.location.origin) {
         return;
     }
+
+    // Списки личных отчётов и данные страницы всегда зависят от текущей сессии.
+    if (isExplorerRequest(url)) return;
 
     // API запросы - Network-first с fallback на кэш
     if (url.pathname.startsWith('/api/')) {

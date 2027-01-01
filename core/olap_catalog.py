@@ -9,8 +9,7 @@
     отдаёт, но без чего конструктор посчитал бы неверно или положил бы сервер:
 
     - kind показателя — как считать итоги (раздел «Итоги» ниже);
-    - blocked — поле видно, но недоступно, с причиной (тяжёлые остатки, доли от
-      раскладки таблицы, составные значения);
+    - blocked — недоступные поля и причины (тяжёлые остатки, составные значения);
     - filter_op — какой фильтр у поля (список значений, диапазон, диапазон дат) или
       почему фильтра нет;
     - enum — русские названия кодов перечислений (/columns их не отдаёт; таблицы — из
@@ -34,13 +33,11 @@
     не должна ждать таймаут на каждом открытии, пока сервер лежит.
 
 Итоги (kind показателя)
-    'sum'    — обычная сумма по строкам (выручка, количество, себестоимость, приход и
-               расход). Итог группы = сложение её строк; это точно и не требует от iiko
-               ничего сверх данных.
-    'server' — всё остальное: уникальные чеки и заказы, средние, проценты, длительности,
-               время. Сложение строк для них ДАЁТ НЕВЕРНОЕ число (чек с пивом и едой попал
-               бы в итог дважды), поэтому итоги таких показателей берутся из iiko —
-               buildSummary, как их считает сам iikoOffice (core/olap_constructor.py).
+    'sum'    — аддитивные показатели, например выручка и приход. Если нужен только
+               этот вид показателей, можно обойтись одним запросом без summary.
+    'server' — итоги приходят из iiko. Два разреза могут содержать одну и ту же
+               позицию. В P&L знак вклада зависит от группы счёта. В обоих случаях
+               сложение видимых сумм, количеств и затрат даёт неверный результат.
     Список 'sum' — явный (SUM_MEASURES): неизвестный новый показатель по умолчанию
     'server', то есть в худшем случае итог придёт из iiko, но никогда не будет
     неверной суммой.
@@ -67,7 +64,7 @@ REPORT_TYPE_TITLES: Dict[str, str] = {
 REPORT_TYPE_HINTS: Dict[str, str] = {
     'SALES': 'OLAP-отчёт по продажам: чеки, блюда, оплаты, скидки, сотрудники',
     'TRANSACTIONS': 'OLAP-отчёт по проводкам: склад и деньги — приход, расход, списания',
-    'DELIVERIES': 'OLAP-отчёт по доставкам (у сети доставки нет)',
+    'DELIVERIES': 'OLAP-отчёт по доставкам. Для нового отчёта включён фильтр «Только доставка»',
     'STOCK': 'Контроль хранения: просрочка на момент продажи',
 }
 # Поле периода: по нему конструктор всегда ставит фильтр дат (с iiko 5.5 фильтр по дате
@@ -82,10 +79,8 @@ DATE_FIELD: Dict[str, str] = {
 }
 # Поле бара: по нему конструктор (/explorer) ставит фильтр бара, выбранного в полосе «Бар и
 # период» (план единого виджета, этап 3; значение — имя бара в iiko, core/venues_config).
-# Продажи и доставки — Store.Name («Со склада»: так бар во всех отчётах сервиса); проводки —
-# Account.Name (склад бара; так же фильтрует проводки кегов core/olap_reports.py — проводки по
-# денежным счетам при выбранном баре в отчёт не попадут). У контроля хранения поля бара нет:
-# отчёт строится по всей сети, страница пишет это под полосой.
+# По умолчанию проводки фильтруются по счёту склада. Для финансовых отчётов
+# с разрезом «Склад» страница выбирает Store. В контроле хранения сеть по умолчанию.
 BAR_FIELD: Dict[str, Optional[str]] = {
     'SALES': 'Store.Name',
     'DELIVERIES': 'Store.Name',
@@ -225,31 +220,36 @@ SUM_MEASURES = frozenset((
     # продажи и доставки
     'DishDiscountSumInt', 'DishDiscountSumInt.withoutVAT', 'DishSumInt', 'DiscountSum',
     'discountWithoutVAT', 'fullSum', 'sumAfterDiscountWithoutVAT', 'IncreaseSum', 'VAT.Sum',
-    'DishReturnSum', 'DishReturnSum.withoutVAT', 'DishAmountInt', 'PayableAmountInt',
-    'ProductCostBase.ProductCost', 'ProductCostBase.Profit',
-    'ItemSaleEventDiscountType.DiscountAmount', 'ItemSaleEventDiscountType.ComboAmount',
-    'IncentiveSumBase.Sum',
+    'DishReturnSum', 'DishReturnSum.withoutVAT', 'ItemSaleEventDiscountType.ComboAmount',
     # проводки
     'Amount', 'Amount.In', 'Amount.Out', 'Amount.StoreInOutTyped', 'Contr-Amount',
-    'Sum.ResignedSum', 'Sum.Incoming', 'Sum.Outgoing',
+    'Sum.Incoming', 'Sum.Outgoing',
 ))
+
+# Для просмотра долей пригодны и некоторые показатели с серверными итогами.
+SHAREABLE_MEASURES = SUM_MEASURES | frozenset((
+    'DishAmountInt', 'PayableAmountInt', 'ItemSaleEventDiscountType.DiscountAmount',
+    'ProductCostBase.ProductCost', 'ProductCostBase.Profit', 'IncentiveSumBase.Sum',
+    'Sum.ResignedSum',
+))
+LAYOUT_SHARES = ('PercentOfSummary.ByCol', 'PercentOfSummary.ByRow')
 
 HEAVY_REASON = ('Тяжёлый запрос: iiko суммирует проводки за всё время работы и советует '
                 'запускать его ночью. Текущие остатки — на странице «Остатки».')
-LAYOUT_REASON = ('Доля от итога зависит от раскладки таблицы iikoOffice; в конструкторе её '
-                 'показывает переключатель «Доли» над таблицей.')
 OBJECT_REASON = 'Составное значение (объект): iiko отдаёт его не числом и не строкой.'
 BLOCKED: Dict[str, str] = {
     'StartBalance.Amount': HEAVY_REASON, 'StartBalance.Money': HEAVY_REASON,
     'FinalBalance.Amount': HEAVY_REASON, 'FinalBalance.Money': HEAVY_REASON,
-    'PercentOfSummary.ByCol': LAYOUT_REASON, 'PercentOfSummary.ByRow': LAYOUT_REASON,
-    'Sum.PartOfSummaryByCol': LAYOUT_REASON, 'Sum.PartOfSummaryByRow': LAYOUT_REASON,
 }
 
 # ---------------------------------------------------------------- подсказки и группы
 
 # Короткая подпись после имени поля: как оно связано с остальным сервисом.
 FIELD_HINTS: Dict[str, str] = {
+    'PercentOfSummary.ByCol': 'доля предыдущего показателя в подытоге столбца',
+    'PercentOfSummary.ByRow': 'доля предыдущего показателя в подытоге строки',
+    'Sum.PartOfSummaryByCol': 'доля суммы в подытоге столбца',
+    'Sum.PartOfSummaryByRow': 'доля суммы в подытоге строки',
     'Store.Name': 'бар — так во всех отчётах сервиса',
     'OpenDate.Typed': 'учётный день',
     'DateTime.DateTyped': 'учётный день',
@@ -352,6 +352,8 @@ class Field:
                'agg': self.agg, 'filter_op': self.filter_op}
         if self.kind:
             out['kind'] = self.kind
+        if self.id in SHAREABLE_MEASURES:
+            out['shareable'] = True
         if self.blocked:
             out['blocked'] = self.blocked
         if self.hint:
@@ -514,6 +516,8 @@ def normalize(raw: dict, report_type: str) -> List[Field]:
         agg = bool(info.get('aggregationAllowed'))
         filt = bool(info.get('filteringAllowed'))
         blocked = BLOCKED.get(fid)
+        if str(fid).startswith(('StartBalance.', 'FinalBalance.')):
+            blocked = HEAVY_REASON
         if ftype == 'OBJECT':
             blocked = OBJECT_REASON
         op, note = _filter_op(ftype, group, filt, fid == date_field)
@@ -592,7 +596,7 @@ def _fallback(report_type: str, live_error: str) -> Catalog:
                     'ответил (' + live_error + '), а запасной копии нет.', 502)
 
 
-def get_catalog(report_type: str, refresh: bool = False) -> Catalog:
+def get_catalog(report_type: str, refresh: bool = False, *, session=None) -> Catalog:
     """Каталог полей типа отчёта (см. докстринг модуля, «Откуда берётся каталог»)."""
     if report_type not in REPORT_TYPES:
         raise ValueError('Тип отчёта: ' + ', '.join(REPORT_TYPES) + '.')
@@ -607,8 +611,12 @@ def get_catalog(report_type: str, refresh: bool = False) -> Catalog:
             return cached
         return _fallback(report_type, 'iiko недавно не ответил')
     try:
-        with open_session() as session:
-            raw = session.get_json('/v2/reports/olap/columns', {'reportType': report_type})
+        params = {'reportType': report_type}
+        if session is None:
+            with open_session() as connection:
+                raw = connection.get_json('/v2/reports/olap/columns', params)
+        else:
+            raw = session.get_json('/v2/reports/olap/columns', params)
         catalog = Catalog(report_type, normalize(raw, report_type), 'live',
                           msk_time.now().strftime('%Y-%m-%d %H:%M'))
     except IikoError as error:

@@ -162,6 +162,16 @@ body.explorer-page[data-theme="dark"] {
 .ex-chev path { stroke: var(--ex-ink6); }
 .ex-grow { flex: 1; }
 .ex-actions { display: flex; align-items: center; gap: 6px; padding: 9px 12px 9px 10px; }
+.ex-scope { display: flex; flex-direction: column; justify-content: center; gap: 4px; padding: 9px 16px; }
+.ex-scope select { max-width: 220px; background: var(--ex-card); color: var(--ex-ink); border: 0; font: 600 13px var(--ex-sans); }
+.ex-actions .ex-link { margin: 0 8px; }
+.ex-actions .ex-link[aria-pressed=true], .ex-list-item[data-status=partial] b { color: var(--ex-accent-h); }
+.ex-list-item[data-status=unavailable] { cursor: default; opacity: .8; }
+.ex-list-item .ex-list-s { white-space: normal; overflow-wrap: anywhere; }
+.ex-zone .ex-chip.is-unavailable { outline: 1px solid var(--ex-accent); outline-offset: -1px; }
+.ex-zone-h .ex-link { margin-left: 8px; font-size: 11px; }
+.ex-zone-h:has(.ex-link) { flex-wrap: wrap; }
+.ex-modal .ex-row input { min-width: 0; }
 .ex-btn {
     display: inline-flex;
     align-items: center;
@@ -629,7 +639,7 @@ body.explorer-page[data-theme="dark"] {
 .ex-grid th, .ex-grid td { padding: 7px 12px; border-bottom: 1px solid var(--ex-hair); white-space: nowrap; background: var(--ex-card); }
 .ex-grid thead th {
     position: sticky;
-    top: 0;
+    top: var(--ex-head-top, 0);
     z-index: 2;
     font: 600 11px/1.3 var(--ex-sans);
     color: var(--ex-ink3);
@@ -638,7 +648,8 @@ body.explorer-page[data-theme="dark"] {
     cursor: pointer;
     user-select: none;
 }
-.ex-grid thead tr:nth-child(2) th { top: var(--ex-head1, 30px); }
+.ex-grid .ex-subtotal, .ex-grid tr.is-group td.ex-subtotal { background: var(--ex-soft); font-weight: 600; }
+.ex-grid.ex-list-grid thead th { text-align: left; }
 .ex-grid thead th.ex-colkey { text-align: center; color: var(--ex-ink); border-left: 1px solid var(--ex-line); cursor: default; }
 .ex-grid thead th.is-sorted { color: var(--ex-accent-h); }
 .ex-grid thead th .ex-sort { font: 500 10px/1 var(--ex-mono); margin-left: 4px; }
@@ -731,7 +742,7 @@ body.explorer-page[data-theme="dark"] {
 
 .ex-pop {
     position: fixed;
-    z-index: 60;
+    z-index: 166;
     width: 260px;
     background: var(--ex-card);
     border: 1px solid var(--ex-line);
@@ -746,10 +757,11 @@ body.explorer-page[data-theme="dark"] {
 .ex-pop-id { margin-top: 3px; font: 400 10.5px/1.3 var(--ex-mono); color: var(--ex-ink5); word-break: break-all; }
 .ex-pop-note { padding: 4px 12px 8px; font: 400 11.5px/1.45 var(--ex-sans); color: var(--ex-ink4); }
 
-.ex-modal-back { position: fixed; inset: 0; z-index: 70; background: var(--ex-backdrop); }
+/* Полоса периода закреплена с z-index до 150, включая мобильную версию. */
+.ex-modal-back { position: fixed; inset: 0; z-index: 170; background: var(--ex-backdrop); }
 .ex-modal {
     position: fixed;
-    z-index: 71;
+    z-index: 171;
     top: 50%;
     left: 50%;
     transform: translate(-50%, -50%);
@@ -803,9 +815,35 @@ body.explorer-page[data-theme="dark"] {
 .ex-saved-row { display: flex; align-items: center; gap: 6px; }
 .ex-saved-row .ex-list-item { flex: 1; width: auto; min-width: 0; }
 
+.ex-preset .ex-btn { margin: 0 0 12px 12px; }
+.ex-zones.is-locked .ex-chip button, .ex-zones.is-locked .ex-zone-add { display: none; }
+.ex-zones.is-locked .ex-chip { cursor: default; outline: none; }
+.ex-drill-note { margin: 0 14px 8px; color: var(--ex-ink3); font: 400 12px var(--ex-sans); }
+.ex-grid [data-drill] { cursor: pointer; }
+.ex-grid [data-drill]:is(:focus-visible,:hover) { color: var(--ex-accent-h); text-decoration: underline; }
+.ex-checks { max-height: 53vh; overflow-y: auto; margin: 8px 0; }
+.ex-check-row, .ex-chart-row {
+    display: grid; align-items: center; grid-template-columns: minmax(0,1fr) auto auto;
+    gap: 12px; font: 500 12px var(--ex-sans); color: var(--ex-ink); padding: 9px 5px;
+}
+.ex-check-row { width: 100%; text-align: left; background: transparent; border: 0; border-bottom: 1px solid var(--ex-hair); }
+.ex-check-row:first-child { font-weight: 600; background: var(--ex-soft); }
+button.ex-check-row { cursor: pointer; }
+button.ex-check-row:hover { background: var(--ex-hover); }
+.ex-check-row span { overflow-wrap: anywhere; }
+.ex-check-row b { min-width: 90px; text-align: right; }
+.ex-chart-row { grid-template-columns: minmax(0,30%) minmax(0,1fr) auto; }
+.ex-chart-row span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ex-chart-row b { min-width: 86px; text-align: right; font: 500 12px var(--ex-mono); }
+.ex-track { position: relative; background: var(--ex-chip); height: 12px; border-radius: 3px; }
+.ex-track i { position: absolute; background: var(--ex-accent); border-radius: 3px; height: 100%; }
+.ex-track i.is-negative { background: var(--ex-ink3); }
+.ex-chart select { max-width: 100%; padding: 5px; background: var(--ex-card); border: 1px solid var(--ex-line); color: var(--ex-ink); }
+
 .ex-toast {
+    pointer-events: none;
     position: fixed;
-    z-index: 80;
+    z-index: 180;
     left: 50%;
     bottom: calc(24px + env(safe-area-inset-bottom, 0px));
     transform: translateX(-50%);
@@ -829,7 +867,7 @@ body.explorer-page[data-theme="dark"] {
     .ex-zone-add { display: inline-flex; margin-left: 6px; height: 26px; padding: 0 10px; font-size: 11.5px; }
     .ex-fields {
         position: fixed;
-        z-index: 65;
+        z-index: 165;
         left: 0;
         right: 0;
         bottom: 0;
@@ -838,13 +876,19 @@ body.explorer-page[data-theme="dark"] {
         border-radius: 22px 22px 0 0;
         padding: 14px 14px calc(14px + env(safe-area-inset-bottom, 0px));
         transform: translateY(105%);
-        transition: transform .2s ease;
+        visibility: hidden;
+        transition: transform .2s ease, visibility .2s;
     }
-    .ex-fields.is-open { transform: translateY(0); }
+    .ex-fields.is-open { transform: translateY(0); visibility: visible; }
     .ex-fields-close { display: inline-flex; }
     .ex-bar { flex-direction: column; }
     .ex-actions { padding: 6px 12px; flex-wrap: wrap; }
     .ex-run { width: 100%; justify-content: center; }
+    @media (max-width: 470px) {
+        .ex-actions { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); padding: 5px 10px 10px; }
+        .ex-actions > button { grid-column: span 2; justify-content: center; height: 38px; padding: 0 6px; }
+        .ex-actions > button:nth-child(-n+2) { grid-column: span 3; }
+    }
     .ex-menu { position: fixed; left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 75vh;
                border-radius: 22px 22px 0 0; padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px)); }
     .ex-grid-wrap { max-height: 70vh; }

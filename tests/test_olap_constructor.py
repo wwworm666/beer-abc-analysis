@@ -87,8 +87,9 @@ def test_catalog_kinds_blocked_filters_and_enums():
     assert cat.get('OpenDate.Typed').filter_op is None
     assert 'периода' in cat.get('OpenDate.Typed').filter_note
     assert cat.get('DishDiscountSumInt').filter_op is None
-    # Запреты: доли от раскладки iikoOffice и составные значения.
-    assert 'Доли' in cat.get('PercentOfSummary.ByCol').blocked
+    # При раздельных осях iiko сам считает доли. Составные значения недоступны.
+    assert not cat.get('PercentOfSummary.ByCol').blocked
+    assert cat.get('DishAmountInt').kind == 'server'
     assert cat.get('Currencies.SumInCurrency').blocked
     # Коды перечислений — русские названия.
     assert cat.get('DeletedWithWriteoff').enum_label('DELETED_WITH_WRITEOFF') == 'Удалено со списанием'
@@ -96,7 +97,8 @@ def test_catalog_kinds_blocked_filters_and_enums():
     trans = olap_catalog.get_catalog('TRANSACTIONS')
     assert trans.get('TransactionType').enum_label('SESSION_WRITEOFF') == 'Реализация товаров'
     assert trans.get('StartBalance.Amount').blocked                  # тяжёлые остатки
-    assert trans.get('Sum.PartOfSummaryByCol').blocked
+    assert not trans.get('Sum.PartOfSummaryByCol').blocked
+    assert trans.get('Sum.ResignedSum').kind == 'server'
     assert trans.get('Amount.Out').kind == 'sum' and trans.get('Product.AvgSum').kind == 'server'
 
 
@@ -212,7 +214,7 @@ def test_parse_spec_rejects_bad_requests():
         (dict(rows=['DishDiscountSumInt']), 'not_groupable'),
         (dict(measures=['Store.Name']), 'not_aggregatable'),
         (dict(rows=['DishAmountInt'], measures=['DishAmountInt']), 'dim_and_measure'),
-        (dict(measures=['PercentOfSummary.ByCol']), 'blocked_field'),
+        (dict(measures=['PercentOfSummary.ByCol']), 'share_base'),
     ]
     for payload, code in cases:
         try:
@@ -305,8 +307,7 @@ def test_plan_variants():
                     measures=['DishDiscountSumInt', 'UniqOrderId'])
     cat = olap_catalog.get_catalog('SALES')
     assert olap_constructor.plan(both, cat, 'pivot') == [
-        ('cells', ['Store.Name', 'DishGroup.TopParent'], True),
-        ('rows', ['DishGroup.TopParent'], True)]
+        ('main', ['DishGroup.TopParent', 'Store.Name'], True)]
     assert olap_constructor.plan(both, cat, 'flat') == [
         ('main', ['DishGroup.TopParent', 'Store.Name'], True)]
     only_sum = cat_spec(rows=['DishGroup.TopParent'], columns=['Store.Name'])
@@ -340,11 +341,13 @@ def test_pivot_totals_do_not_double_count_checks():
     assert _node(tree, 'Напитки Розлив')['c'] == [None, [1250, 3]]
     assert [child['k'] for child in tree['ch']][-1] is None   # пусто — в конце
     assert out['leaf_count'] == 4 and not out['warnings']
-    assert [r['name'] for r in out['meta']['requests']] == ['cells', 'rows']
+    assert [r['name'] for r in out['meta']['requests']] == ['main']
+    assert _posts()[0]['groupByRowFields'] == ['DishGroup.TopParent']
+    assert _posts()[0]['groupByColFields'] == ['Store.Name']
     assert out['meta']['totals'] == {'sum': ['DishDiscountSumInt'], 'server': ['UniqOrderId']}
     assert any('автоматически' in f for f in out['meta']['filters'])
     assert out['meta']['date_to_exclusive'] == '2026-09-24'
-    assert len(_posts()) == 2
+    assert len(_posts()) == 1
 
 
 def test_pivot_nested_groups_and_sum_only_single_request():
@@ -428,9 +431,7 @@ def test_run_report_uses_cache_for_same_request():
 
 
 def test_cache_never_mixes_answers_of_different_trips_to_iiko():
-    """Запрос 'rows' отчёта со столбцами совпадает с отчётом «только строки». Раньше он
-    брался из кэша того отчёта (10 минут назад), а ячейки — свежие: итог «ЕДА» по всем
-    барам выходил меньше суммы по барам. Кэш — по серии целиком."""
+    """Итоги отчётов с разными осями не смешиваются. Итоги и ячейки из одного ответа."""
     facts = [dict(fact) for fact in FACTS]
     _fresh(facts=facts)
     first = _report(rows=['DishGroup.TopParent'], measures=['UniqOrderId'], format='pivot')
@@ -442,9 +443,9 @@ def test_cache_never_mixes_answers_of_different_trips_to_iiko():
     second = _report(**payload)
     food = _node(second['tree'], 'ЕДА')
     assert food['c'] == [[2], [1]] and food['t'] == [3], food
-    assert second['meta']['cached'] is False and len(_posts()) == 3  # серия — целиком заново
+    assert second['meta']['cached'] is False and len(_posts()) == 2
     third = _report(**payload)
-    assert third['meta']['cached'] is True and len(_posts()) == 3
+    assert third['meta']['cached'] is True and len(_posts()) == 2
     assert olap_client.cache_stats()['waiting'] == 0                 # замки single-flight убраны
 
 
@@ -548,6 +549,7 @@ def test_iiko_presets_conversion():
             'include_high': True} in first['config']['filters']
     assert any('Weird' in note for note in first['notes'])
     assert first['config']['include_deleted'] is True
+    assert first['status'] == 'partial' and not first['supported']
     assert presets['p-2']['config']['period'] == {'from': '2025-03-01', 'to': '2025-03-31'}
     assert presets['p-3']['supported'] is True
     assert presets['p-4']['supported'] is False

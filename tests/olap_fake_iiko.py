@@ -7,9 +7,8 @@
   groupByRowFields с фильтрами IncludeValues / ExcludeValues / Range / DateRange
   (to исключающий, как у iiko) и агрегатами: суммы — сложением, UniqOrderId —
   числом уникальных чеков, DishDiscountSumInt.average — выручка / чеки. При
-  buildSummary='true' возвращает summary блоками [ключи префикса, итоги] для каждого
-  префикса полей группировки, от пустого (общий итог) до полного — как в документации
-  iiko (olap-otchety-v2.md, «Что в ответе»).
+  buildSummary='true' возвращает summary для всех пар префиксов строк и столбцов,
+  включая пустые префиксы (общие итоги) и полные (детализация).
 
 Итоги считаются по фактам, а не сложением строк, поэтому тесты ловят ошибку «чеки
 сложены по категориям»: у одного чека пиво и еда, в итоге он должен посчитаться один раз.
@@ -83,6 +82,8 @@ SNAPSHOTS = {'SALES': 'olap_all_fields.json', 'TRANSACTIONS': 'olap_transactions
 
 
 def load_snapshot(report_type):
+    if report_type == 'DELIVERIES':
+        report_type = 'SALES'
     with open(os.path.join(REPO, 'resources', SNAPSHOTS[report_type]), encoding='utf-8') as handle:
         return json.load(handle)
 
@@ -134,17 +135,21 @@ def olap(body, facts=None):
         groups.setdefault(tuple(fact.get(f) for f in fields), []).append(fact)
     data = []
     for key, items in groups.items():
-        row = dict(zip(fields, key))
+        row = dict(zip(fields, key, strict=True))
         row.update(_aggregate(items, measures))
         data.append(row)
     summary = []
     if str(body.get('buildSummary')).lower() == 'true':
-        for length in range(0, len(fields) + 1):
-            prefixes = {}
-            for fact in selected:
-                prefixes.setdefault(tuple(fact.get(f) for f in fields[:length]), []).append(fact)
-            for key, items in prefixes.items():
-                summary.append([dict(zip(fields[:length], key)), _aggregate(items, measures)])
+        rows = body['groupByRowFields']
+        columns = body.get('groupByColFields') or []
+        for r in range(len(rows) + 1):
+            for c in range(len(columns) + 1):
+                prefix = rows[:r] + columns[:c]
+                prefixes = {}
+                for fact in selected:
+                    prefixes.setdefault(tuple(fact.get(f) for f in prefix), []).append(fact)
+                for key, items in prefixes.items():
+                    summary.append([dict(zip(prefix, key, strict=True)), _aggregate(items, measures)])
     return {'data': data, 'summary': summary}
 
 

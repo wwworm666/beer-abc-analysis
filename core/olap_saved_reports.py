@@ -13,7 +13,10 @@
 
 Формат файла
     {"version": 1, "reports": [{"id", "name", "config", "created_at", "created_by",
-    "updated_at", "updated_by"}, ...]}
+    "updated_at", "updated_by", "owner_id", "visibility"}, ...]}
+
+    Личные отчёты доступны только владельцу. Общие отчёты видят все, изменяет их
+    автор. Старые записи без owner_id остаются общими с прежними правами.
 
 Проверка при сохранении — структурная (типы, списки, пресет периода, операции
 фильтров), без обращения к iiko: сохранение не должно зависеть от доступности сервера.
@@ -34,8 +37,8 @@ import portalocker
 from core import msk_time
 from core.json_store import atomic_write_json, file_lock
 from core.olap_catalog import REPORT_TYPES
-from core.olap_constructor import (FILTER_OPS, MAX_COLUMN_FIELDS, MAX_FILTERS, MAX_MEASURES,
-                                   MAX_ROW_FIELDS, PERIOD_PRESETS, ConstructorError)
+from core.olap_constructor import PERIOD_PRESETS, ConstructorError, parse_filters, parse_layout
+from core.olap_view import validate_view
 
 FILE_NAME = 'explorer_reports.json'
 MAX_REPORTS = 300
@@ -72,17 +75,49 @@ def _read(path: str) -> Dict[str, Any]:
     return data
 
 
-def list_reports() -> List[dict]:
-    """Все сохранённые отчёты, свежие первыми."""
+def _visible(record: dict, user_id) -> bool:
+    return record.get('visibility', 'shared') == 'shared' or (
+        user_id is not None and record.get('owner_id') == user_id)
+
+
+def _editable(record: dict, user_id) -> bool:
+    return record.get('owner_id') is None or record.get('owner_id') == user_id
+
+
+def _public(record: dict, user_id) -> dict:
+    public = dict(record, can_edit=_editable(record, user_id))
+    public.setdefault('visibility', 'shared')
+    public.pop('owner_id', None)
+    # Старые сохранённые доставки охватывали все заказы. Для новых схем режим
+    # записан явно, включая false. Чтение старого файла ничего в нём не меняет.
+    config = record.get('config') or {}
+    if config.get('report_type') == 'DELIVERIES' and 'include_non_delivery' not in config:
+        public['config'] = dict(config, include_non_delivery=True)
+    return public
+
+
+def _for_write(reports, report_id, user_id):
+    # Проверка внутри того же замка, что и запись. Чужой личный ID не подтверждаем.
+    record = next((r for r in reports if r.get('id') == report_id and _visible(r, user_id)), None)
+    if record is None:
+        raise ConstructorError('Отчёт не найден.', status=404, code='not_found')
+    if not _editable(record, user_id):
+        raise ConstructorError('Этот общий отчёт изменяет автор. Можно сохранить собственную копию.',
+                               status=403, code='read_only')
+    return record
+
+
+def list_reports(*, user_id=None) -> List[dict]:
+    """Доступные сохранённые отчёты, свежие первыми."""
     with _lock:
         data = _read(_path())
-    reports = [r for r in data['reports'] if isinstance(r, dict)]
+    reports = [_public(r, user_id) for r in data['reports'] if isinstance(r, dict) and _visible(r, user_id)]
     reports.sort(key=lambda r: r.get('updated_at') or '', reverse=True)
     return reports
 
 
-def get_report(report_id: str) -> Optional[dict]:
-    for report in list_reports():
+def get_report(report_id: str, *, user_id=None) -> Optional[dict]:
+    for report in list_reports(user_id=user_id):
         if report.get('id') == report_id:
             return report
     return None
@@ -98,15 +133,6 @@ def _day(raw: Any) -> Optional[str]:
         return None
 
 
-def _check_list(config: dict, key: str, limit: int) -> List[str]:
-    value = config.get(key) or []
-    if not isinstance(value, list) or not all(isinstance(x, str) and x for x in value):
-        raise ConstructorError('config.' + key + ': список id полей.')
-    if len(value) > limit:
-        raise ConstructorError('config.' + key + ': не больше ' + str(limit) + '.')
-    return list(value)
-
-
 def validate_config(config: Any) -> dict:
     """Проверить и нормализовать конфигурацию отчёта (без iiko)."""
     if not isinstance(config, dict):
@@ -114,27 +140,11 @@ def validate_config(config: Any) -> dict:
     report_type = str(config.get('report_type') or '').upper()
     if report_type not in REPORT_TYPES:
         raise ConstructorError('config.report_type: один из ' + ', '.join(REPORT_TYPES) + '.')
-    rows = _check_list(config, 'rows', MAX_ROW_FIELDS)
-    columns = _check_list(config, 'columns', MAX_COLUMN_FIELDS)
-    measures = _check_list(config, 'measures', MAX_MEASURES)
-    if not rows and not columns:
-        raise ConstructorError('config: пустой отчёт — нет полей в строках и столбцах.')
-    if not measures:
-        raise ConstructorError('config: нет показателей.')
-    filters = config.get('filters') or []
-    if not isinstance(filters, list) or len(filters) > MAX_FILTERS:
-        raise ConstructorError('config.filters: список до ' + str(MAX_FILTERS) + ' фильтров.')
-    for index, item in enumerate(filters):
-        if not isinstance(item, dict) or not isinstance(item.get('field'), str) or \
-                item.get('op') not in FILTER_OPS:
-            raise ConstructorError('config.filters[' + str(index) + ']: нужен {field, op} с op '
-                                   'из ' + ', '.join(FILTER_OPS) + '.')
-    # Умолчание — как у построения отчёта (olap_constructor.parse_spec): без флага
-    # «не удалено» ставится автоматически. Страница всегда сохраняет true и фильтры
-    # «не удалено» фишками; конфиг агента без флага страница откроет с этими фишками.
+    if 'source_preset' in config:
+        raise ConstructorError('Для сохранения настройте редактируемую копию отчёта.')
+    rows, columns, measures = parse_layout(config)
+    filters = [item.to_json() for item in parse_filters(config, report_type)]
     include_deleted = config.get('include_deleted', False)
-    if not isinstance(include_deleted, bool):
-        raise ConstructorError('config.include_deleted: true или false.')
     period = config.get('period')
     if period is not None:
         if not isinstance(period, dict):
@@ -146,11 +156,16 @@ def validate_config(config: Any) -> dict:
             period = {'preset': period['preset']}
         else:
             start, end = _day(period.get('from')), _day(period.get('to'))
-            if start is None or end is None or end < start:
+            if start is None or end is None or end < start or end == '9999-12-31':
                 raise ConstructorError('config.period: from и to — даты YYYY-MM-DD, to не раньше from.')
             period = {'from': start, 'to': end}
+    view = validate_view(config.get('view'), rows, columns, measures)
     return {'report_type': report_type, 'rows': rows, 'columns': columns, 'measures': measures,
-            'filters': filters, 'include_deleted': include_deleted, 'period': period}
+            **({'view': view} if view else {}),
+            'filters': filters, 'include_deleted': include_deleted, 'period': period,
+            **({'list_only': True} if config.get('list_only') else {}),
+            **({'include_non_delivery': config.get('include_non_delivery', False)}
+               if report_type == 'DELIVERIES' else {})}
 
 
 @contextmanager
@@ -171,7 +186,8 @@ def _check_id(report_id: Any) -> str:
     return report_id
 
 
-def save_report(name: Any, config: Any, author: str, report_id: Optional[str] = None) -> dict:
+def save_report(name: Any, config: Any, author: str, report_id: Optional[str] = None, *,
+                user_id=None, visibility: Optional[str] = None) -> dict:
     """Создать отчёт (report_id не задан) или заменить существующий. Возвращает запись."""
     name = ' '.join(str(name or '').split())
     if not name:
@@ -180,6 +196,10 @@ def save_report(name: Any, config: Any, author: str, report_id: Optional[str] = 
         raise ConstructorError('name: не длиннее ' + str(NAME_MAX) + ' символов.')
     if report_id is not None:
         _check_id(report_id)
+    if visibility not in (None, 'private', 'shared'):
+        raise ConstructorError('visibility — private или shared.')
+    if visibility == 'private' and user_id is None:
+        raise ConstructorError('Для личного отчёта нужен вход в сервис.', status=401)
     clean = validate_config(config)
     now = msk_time.now().strftime('%Y-%m-%d %H:%M')
     path = _path()
@@ -187,10 +207,7 @@ def save_report(name: Any, config: Any, author: str, report_id: Optional[str] = 
         data = _read(path)
         reports = [r for r in data['reports'] if isinstance(r, dict)]
         if report_id:
-            record = next((r for r in reports if r.get('id') == report_id), None)
-            if record is None:
-                raise ConstructorError('Отчёт ' + report_id + ' не найден.', status=404,
-                                       code='not_found')
+            record = _for_write(reports, report_id, user_id)
             record.update(name=name, config=clean, updated_at=now, updated_by=author)
         else:
             if len(reports) >= MAX_REPORTS:
@@ -200,23 +217,25 @@ def save_report(name: Any, config: Any, author: str, report_id: Optional[str] = 
                       'created_at': now, 'created_by': author, 'updated_at': now,
                       'updated_by': author}
             reports.append(record)
+        if not report_id or visibility == 'private':
+            record['owner_id'] = user_id
+        if visibility is not None:
+            record['visibility'] = visibility
+        record.setdefault('visibility', 'shared')
         data['reports'] = reports
         data['version'] = 1
         atomic_write_json(path, data)
-    return record
+    return _public(record, user_id)
 
 
-def delete_report(report_id: str) -> dict:
+def delete_report(report_id: str, *, user_id=None) -> dict:
     """Удалить отчёт; нет такого — ConstructorError 404."""
     _check_id(report_id)
     path = _path()
     with _locked(path):
         data = _read(path)
         reports = [r for r in data['reports'] if isinstance(r, dict)]
-        record = next((r for r in reports if r.get('id') == report_id), None)
-        if record is None:
-            raise ConstructorError('Отчёт ' + str(report_id) + ' не найден.', status=404,
-                                   code='not_found')
+        record = _for_write(reports, report_id, user_id)
         data['reports'] = [r for r in reports if r.get('id') != report_id]
         atomic_write_json(path, data)
-    return record
+    return _public(record, user_id)

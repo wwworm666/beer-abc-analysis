@@ -301,12 +301,13 @@ def _cache_get(key: str) -> Optional[Tuple[List[dict], str]]:
 def _cache_put(key: str, answers: List[dict], clock: str) -> None:
     global _cache_cells
     cells = _cells(answers)
-    if cells > CACHE_ENTRY_MAX_CELLS:
-        return
     with _cache_lock:
         old = _cache.pop(key, None)
         if old is not None:
             _cache_cells -= old[3]
+        if cells > CACHE_ENTRY_MAX_CELLS:
+            # При обновлении большой отчёт всё равно вытесняет прежнюю копию.
+            return
         _cache[key] = (time.time(), answers, clock, cells)
         _cache_cells += cells
         if _cache_cells > CACHE_MAX_CELLS or len(_cache) > CACHE_MAX_ENTRIES:
@@ -371,7 +372,7 @@ def _run_series(bodies: List[dict]) -> List[dict]:
             for key in keys]
 
 
-def fetch_olap(bodies: List[dict], use_cache: bool = True) -> List[dict]:
+def fetch_olap(bodies: List[dict], use_cache: bool = True, *, refresh: bool = False) -> List[dict]:
     """Выполнить серию тел OLAP-запросов; ответы — в том же порядке.
 
     Каждый элемент результата: {'data': [...], 'summary': [...], 'cached': bool,
@@ -381,12 +382,12 @@ def fetch_olap(bodies: List[dict], use_cache: bool = True) -> List[dict]:
     друга (single-flight).
     """
     key = series_key(bodies)
-    if use_cache:
+    if use_cache and not refresh:
         hit = _cache_get(key)
         if hit is not None:
             return [dict(answer, cached=True, fetched_at=hit[1]) for answer in hit[0]]
     with _single_flight(key):
-        if use_cache:
+        if use_cache and not refresh:
             hit = _cache_get(key)
             if hit is not None:
                 return [dict(answer, cached=True, fetched_at=hit[1]) for answer in hit[0]]

@@ -18,7 +18,8 @@ explorer_bp = Blueprint('explorer', __name__)
 
 # Поля заявки отчёта (тело POST /api/explorer/report и /api/explorer/export).
 REPORT_KEYS = ('report_type', 'rows', 'columns', 'measures', 'filters', 'include_deleted',
-               'date_from', 'date_to', 'period', 'format', 'sort', 'order', 'limit', 'having')
+               'date_from', 'date_to', 'period', 'format', 'sort', 'order', 'limit', 'having',
+               'list_only', 'include_non_delivery', 'refresh', 'source_preset')
 XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
 # Отчёт, который страница показывает при первом открытии (строится сразу). Периода в нём нет:
@@ -32,6 +33,14 @@ DEFAULT_CONFIG = {
                 for fid, values in olap_constructor.DELETION_GUARDS],
     'include_deleted': True,
 }
+
+
+@explorer_bp.after_request
+def _private_response(response):
+    # В ответах могут быть личные схемы и выбранные значения фильтров.
+    response.headers['Cache-Control'] = 'private, no-store'
+    response.vary.add('Cookie')
+    return response
 
 
 def _error(error):
@@ -49,17 +58,23 @@ def _payload():
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         raise ConstructorError('Нужно тело JSON с заявкой отчёта.')
-    unknown = sorted(set(body) - set(REPORT_KEYS))
+    allowed = REPORT_KEYS + (('view', 'snapshot_id') if request.endpoint == 'explorer.explorer_export' else ())
+    unknown = sorted(set(body) - set(allowed))
     if unknown:
         raise ConstructorError('Неизвестные поля заявки: ' + ', '.join(unknown) +
-                               '. Допустимы: ' + ', '.join(REPORT_KEYS) + '.')
-    return {key: body.get(key) for key in REPORT_KEYS if key in body}
+                               '. Допустимы: ' + ', '.join(allowed) + '.')
+    return body
 
 
 def _author() -> str:
     user = current_user() or {}
     name = user.get('display_name') or user.get('login') or 'неизвестно'
     return name + (' (агент)' if user.get('via_mcp') else '')
+
+
+def _user_id():
+    return (current_user() or {}).get('id')
+
 
 
 def _flag(name: str) -> bool:
@@ -77,6 +92,7 @@ def explorer_page():
     (olap_catalog.BAR_FIELD): по нему ставится фильтр бара из полосы.
     """
     bootstrap = {
+        'user_id': _user_id(),
         'report_types': [{'id': rt, 'title': olap_catalog.REPORT_TYPE_TITLES[rt],
                           'hint': olap_catalog.REPORT_TYPE_HINTS[rt]}
                          for rt in olap_catalog.REPORT_TYPES],
@@ -85,10 +101,13 @@ def explorer_page():
         'default': DEFAULT_CONFIG,
         'guarded_types': list(olap_constructor.GUARDED_TYPES),
         'guard_filters': DEFAULT_CONFIG['filters'],
+        'delivery_filter': {'field': olap_constructor.DELIVERY_GUARD[0], 'op': 'in',
+                            'values': list(olap_constructor.DELIVERY_GUARD[1])},
         'limits': {'rows': olap_constructor.MAX_ROW_FIELDS,
                    'columns': olap_constructor.MAX_COLUMN_FIELDS,
                    'measures': olap_constructor.MAX_MEASURES,
                    'filters': olap_constructor.MAX_FILTERS,
+                   'values': olap_constructor.MAX_FILTER_VALUES,
                    'leaves': olap_constructor.PIVOT_MAX_LEAVES,
                    'recommended_fields': olap_constructor.RECOMMENDED_FIELDS},
     }
@@ -168,7 +187,7 @@ def explorer_presets():
 def explorer_saved_list():
     """Отчёты, сохранённые в сервисе."""
     try:
-        return jsonify({'reports': olap_saved_reports.list_reports()})
+        return jsonify({'reports': olap_saved_reports.list_reports(user_id=_user_id())})
     except (ConstructorError, ValueError) as error:
         return _error(error)
 
@@ -182,7 +201,8 @@ def explorer_saved_save():
     report_id = body.get('id')
     try:
         record = olap_saved_reports.save_report(body.get('name'), body.get('config'), _author(),
-                                                report_id=None if report_id in (None, '') else report_id)
+                                                report_id=None if report_id in (None, '') else report_id,
+                                                user_id=_user_id(), visibility=body.get('visibility'))
         return jsonify({'report': record})
     except (ConstructorError, ValueError) as error:
         return _error(error)
@@ -192,6 +212,6 @@ def explorer_saved_save():
 def explorer_saved_delete(report_id):
     """Удалить сохранённый отчёт."""
     try:
-        return jsonify({'deleted': olap_saved_reports.delete_report(report_id)})
+        return jsonify({'deleted': olap_saved_reports.delete_report(report_id, user_id=_user_id())})
     except (ConstructorError, ValueError) as error:
         return _error(error)

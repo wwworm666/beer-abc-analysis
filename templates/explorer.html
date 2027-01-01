@@ -53,16 +53,23 @@
           <div class="ex-menu" id="exTypeMenu" role="listbox" hidden></div>
         </div>
 
+        <label id="exScopeBox" class="ex-scope" hidden>
+          <span class="ex-pick-cap">ФИЛЬТР БАРА</span>
+          <select id="exBarField" aria-label="Поле фильтра бара"></select>
+        </label>
         <span class="ex-grow"></span>
 
         <div class="ex-actions">
+          <button type="button" class="ex-link" id="exPause" aria-pressed="false" title="Приостановить автоматический расчёт">Пауза</button>
+          <button type="button" class="ex-btn" id="exRefresh" title="Запросить свежие данные iiko (Ctrl+Enter)">Обновить</button>
           <button type="button" class="ex-btn" id="exOpenBtn">Открыть</button>
           <button type="button" class="ex-btn" id="exSaveBtn">Сохранить</button>
-          <button type="button" class="ex-btn" id="exExcelBtn">Excel</button>
+          <button type="button" class="ex-btn" id="exExcelBtn" title="Текущий вид отчёта и все исходные строки">Excel</button>
         </div>
       </div>
 
       <div class="ex-context" id="exContext"></div>
+      <button type="button" class="ex-btn" id="exCopyNative" hidden>Настроить копию</button>
 
       <div class="ex-layout">
         <aside class="ex-fields ex-card" id="exFields" aria-label="Поля отчёта">
@@ -77,7 +84,7 @@
         </aside>
 
         <section class="ex-main">
-          <div class="ex-zones">
+          <div class="ex-zones" id="exZones">
             <div class="ex-zone ex-card" data-zone="rows">
               <div class="ex-zone-h"><span class="ex-cap">СТРОКИ</span>
                 <button type="button" class="ex-btn ex-zone-add" data-add="rows">+ поле</button>
@@ -93,12 +100,14 @@
             <div class="ex-zone ex-card" data-zone="measures">
               <div class="ex-zone-h"><span class="ex-cap">ПОКАЗАТЕЛИ</span>
                 <button type="button" class="ex-btn ex-zone-add" data-add="measures">+ поле</button>
+                <button type="button" class="ex-link" id="exListOnly" aria-pressed="false" hidden>Список без показателей</button>
                 <span class="ex-zone-n" data-count="measures"></span></div>
               <div class="ex-zone-body" data-body="measures"></div>
             </div>
             <div class="ex-zone ex-card" data-zone="filters">
               <div class="ex-zone-h"><span class="ex-cap">ФИЛЬТРЫ</span>
                 <button type="button" class="ex-btn ex-zone-add" data-add="filters">+ поле</button>
+                <button type="button" class="ex-link" id="exSessions" hidden>Смены…</button>
                 <span class="ex-zone-n" data-count="filters"></span></div>
               <div class="ex-zone-body" data-body="filters"></div>
             </div>
@@ -120,15 +129,23 @@
               <span class="ex-grow"></span>
               <span class="ex-seg" id="exShares" role="group" aria-label="Что показывать в ячейках">
                 <button type="button" data-share="none" class="is-on">Значения</button>
-                <button type="button" data-share="col">Доля в столбце</button>
-                <button type="button" data-share="row">Доля в строке</button>
+                <button type="button" data-share="col" title="От ближайшего подытога столбца">Доля в столбце</button>
+                <button type="button" data-share="row" title="От ближайшего подытога строки">Доля в строке</button>
               </span>
               <button type="button" class="ex-link" id="exExpand">Развернуть всё</button>
               <button type="button" class="ex-link" id="exCollapse">Свернуть</button>
             </div>
+            <div class="ex-drill-note" id="exDrillNote" hidden>Нажмите на число, чтобы открыть чеки по этой ячейке.</div>
             <div class="ex-grid-wrap" id="exGridWrap"></div>
             <div class="ex-more" id="exMore" hidden></div>
             <div class="ex-warnings" id="exWarnings"></div>
+            <details class="ex-how ex-chart" id="exChart" hidden>
+              <summary>Диаграмма по группам</summary>
+              <div class="ex-how-in">
+                <label>Показатель <select id="exChartMeasure"></select></label>
+                <div id="exChartRows"></div>
+              </div>
+            </details>
             <details class="ex-how" id="exHowBox"><summary>Как считается</summary>
               <div class="ex-how-in" id="exHow"></div></details>
           </div>
@@ -144,6 +161,7 @@
 
     <script type="application/json" id="exBoot">{{ bootstrap | tojson }}</script>
     <script src="/static/js/explorer/grid.js?v={{ app_version }}"></script>
+    <script src="/static/js/explorer/checks.js?v={{ app_version }}"></script>
     <script src="/static/js/explorer/cube.js?v={{ app_version }}"></script>
     <script src="/static/js/explorer/page.js?v={{ app_version }}"></script>
 </body>

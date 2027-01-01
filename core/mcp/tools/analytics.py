@@ -113,7 +113,7 @@ EXPLORER_FORMATS: Tuple[str, ...] = ('flat', 'pivot')
 # Пределы заявки: строк, столбцов, показателей, фильтров, значений в фильтре, строк flat,
 # значений в списке фильтра (MAX_* / FLAT_MAX_LIMIT / VALUES_MAX в olap_constructor).
 EXPLORER_MAX_ROWS = 8
-EXPLORER_MAX_COLUMNS = 4
+EXPLORER_MAX_COLUMNS = 8
 EXPLORER_MAX_MEASURES = 12
 EXPLORER_MAX_FILTERS = 30
 EXPLORER_MAX_FILTER_VALUES = 500
@@ -336,15 +336,23 @@ _EXPLORER_REPORT_PROPS = {
                              'DateTime.DateTyped), сотрудник — AuthUser, блюдо — DishName.')},
     'columns': {'type': 'array', 'items': _EXPLORER_FIELD_ID, 'maxItems': EXPLORER_MAX_COLUMNS,
                 'uniqueItems': True,
-                'description': ('id полей столбцов (group=true), до 4. В flat столбцы — просто '
+                'description': ('id полей столбцов (group=true), до 8. В flat столбцы — просто '
                                 'дополнительные разрезы строки.')},
-    'measures': {'type': 'array', 'items': _EXPLORER_FIELD_ID, 'minItems': 1,
+    'measures': {'type': 'array', 'items': _EXPLORER_FIELD_ID,
                  'maxItems': EXPLORER_MAX_MEASURES, 'uniqueItems': True,
                  'description': ('id показателей (agg=true), до 12: DishDiscountSumInt — выручка со '
                                  'скидкой (как на дашборде), UniqOrderId — чеки, DishAmountInt — '
                                  'порции, DiscountSum — скидки, ProductCostBase.ProductCost — '
                                  'себестоимость; проводки — Amount.In / Amount.Out (у кег — литры), '
-                                 'Sum.Incoming / Sum.Outgoing (₽).')},
+                                 'Sum.Incoming / Sum.Outgoing (₽). Пустой список только с list_only=true.')},
+    'list_only': {'type': 'boolean', 'description': 'Уникальные сочетания разрезов без показателей.'},
+    'include_non_delivery': {'type': 'boolean',
+                             'description': 'DELIVERIES без фильтра доставки включает и обычные заказы, '
+                                            'если это явно разрешено значением true.'},
+    'refresh': {'type': 'boolean', 'description': 'Запросить свежие данные и обновить кэш.'},
+    'source_preset': {'type': 'string', 'pattern': '^[0-9a-fA-F-]{36}$',
+                      'description': 'Только для native_available. ID исходного шаблона iikoOffice. '
+                                     'Схему передать без изменений, выборка по всей сети.'},
     'filters': {'type': 'array', 'items': _EXPLORER_FILTER, 'maxItems': EXPLORER_MAX_FILTERS,
                 'description': ('Фильтры, по одному на поле, до 30. Поле периода (OpenDate.Typed, '
                                 'DateTime.DateTyped) здесь не фильтруется — для него даты.')},
@@ -387,6 +395,36 @@ _EXPLORER_FLAT_PROPS = {
                         'после построения: iiko такие условия не фильтрует.'),
     },
 }
+_EXPLORER_PATH = {
+    'type': 'array', 'minItems': 1, 'maxItems': EXPLORER_MAX_COLUMNS,
+    'items': {'type': ['string', 'number', 'boolean', 'null']},
+    'description': 'Исходные значения полей от первого уровня до выбранной группы.',
+}
+_EXPLORER_VIEW = {
+    'type': 'object', 'additionalProperties': False,
+    'description': 'Вид сводной на листе «Отчёт». Включает доли, сортировку и раскрытие групп.',
+    'properties': {
+        'bar_field': {'type': 'string', 'enum': ['auto', 'network', 'Store', 'Account.Name', 'StoreFrom'],
+                      'description': 'Поле для панели сайта. Для выгрузки укажите сам бар в filters.'},
+        'shares': {'type': 'string', 'enum': ['none', 'row', 'col'],
+                   'description': 'Доля от ближайшего подытога строки или столбца для shareable.'},
+        'default_open': {'type': 'boolean'},
+        'expanded': {'type': 'array', 'maxItems': 20000,
+                     'items': {'type': 'object', 'additionalProperties': False, 'required': ['path', 'open'],
+                               'properties': {'path': _EXPLORER_PATH, 'open': {'type': 'boolean'}}}},
+        'sort': {
+            'type': ['object', 'null'], 'additionalProperties': False,
+            'required': ['type', 'dir'],
+            'properties': {
+                'type': {'type': 'string', 'enum': ['label', 'measure', 'list']},
+                'dir': {'type': 'integer', 'enum': [1, -1]},
+                'measure': _EXPLORER_FIELD_ID, 'field': _EXPLORER_FIELD_ID,
+                'column': dict(_EXPLORER_PATH, type=['array', 'null']),
+            },
+            'description': 'Для measure задайте measure и путь column (null для итога), для list задайте field.',
+        },
+    },
+}
 _EXPLORER_CONFIG = {
     'type': 'object',
     'properties': {
@@ -394,6 +432,9 @@ _EXPLORER_CONFIG = {
         'rows': _EXPLORER_REPORT_PROPS['rows'],
         'columns': _EXPLORER_REPORT_PROPS['columns'],
         'measures': _EXPLORER_REPORT_PROPS['measures'],
+        'list_only': _EXPLORER_REPORT_PROPS['list_only'],
+        'include_non_delivery': _EXPLORER_REPORT_PROPS['include_non_delivery'],
+        'view': _EXPLORER_VIEW,
         'filters': _EXPLORER_REPORT_PROPS['filters'],
         'include_deleted': _EXPLORER_REPORT_PROPS['include_deleted'],
         'period': {
@@ -1289,7 +1330,7 @@ _T_ANALYSIS = [
         name='analytics_explorer_report',
         title='Конструктор OLAP: построить отчёт',
         description=(
-            'Любой OLAP-отчёт iiko, как в конструкторе iikoOffice: поля в rows и columns, показатели '
+            'OLAP-отчёт по каталогу iiko. Используйте поля в rows и columns, показатели '
             'measures, фильтры, период. Для того, чего нет в готовых отчётах сервиса: списания по '
             'причинам и документам (TRANSACTIONS: TransactionType=WRITEOFF, Contr-Account.Name, '
             'Document, Comment), удаления и причины (SALES: DeletedWithWriteoff, RemovalType, '
@@ -1299,7 +1340,9 @@ _T_ANALYSIS = [
             'строкам отчёта (sum — сложением, server — итог iiko), row_count, matched, returned; '
             'meta — даты, фильтры словами, правило итогов и тела запросов к iiko. Удалённые позиции '
             'исключаются автоматически, пока не передан include_deleted=true. Итоги не '
-            'пересчитывайте сами: уникальные чеки не складываются. Формулы — explorer.md.'),
+            'пересчитывайте сами. P&L, количество, затраты, бонус и чеки берутся из итогов iiko. '
+            'Для доли после показателя добавьте PercentOfSummary.ByCol или PercentOfSummary.ByRow. '
+            'В DELIVERIES по умолчанию только доставка. Формулы — explorer.md.'),
         method='POST', path='/api/explorer/report', body='json',
         input_schema=_obj(dict(_EXPLORER_REPORT_PROPS, **_EXPLORER_FLAT_PROPS),
                           required=('measures',)),
@@ -1315,7 +1358,10 @@ _T_ANALYSIS = [
             'тела запросов к iiko. Большой файл мост отдаёт ссылкой — владелец откроет её в '
             'браузере под своим входом.'),
         method='POST', path='/api/explorer/export', body='json',
-        input_schema=_obj(dict(_EXPLORER_REPORT_PROPS), required=('measures',)),
+        input_schema=_obj(dict(_EXPLORER_REPORT_PROPS, view=_EXPLORER_VIEW, snapshot_id={
+            'type': 'string', 'pattern': '^[0-9a-f]{64}$',
+            'description': 'meta.snapshot_id сводной. При изменении значений выгрузка вернёт 409.',
+        }), required=('measures',)),
         read_only=True, idempotent=True, heavy=True,
     ),
     _tool(
@@ -1324,9 +1370,11 @@ _T_ANALYSIS = [
         description=(
             'Отчёты, сохранённые в iikoOffice (GET /v2/reports/olap/presets), в виде конфигураций '
             'конструктора: id, name, report_type, supported, config {report_type, rows, columns, '
-            'measures, filters, include_deleted, period} и notes — что не перенеслось. Построить: '
+            'measures, filters, include_deleted, period}, status и notes. При supported=false '
+            'выясните ограничения в notes до запуска, не удаляйте условия. При supported=true '
             'передать поля config в analytics_explorer_report (period — пресет или даты из '
-            'config.period, иначе свои даты). Живой iiko, кэш 10 мин.'),
+            'config.period, иначе свои даты). turnover_config доступна только для отдельного '
+            'запроса оборотов без остатков с согласия владельца. Живой iiko, кэш 10 мин.'),
         method='GET', path='/api/explorer/presets', body='none',
         query_params=('refresh',),
         input_schema=_obj({
@@ -1340,8 +1388,10 @@ _T_ANALYSIS = [
         title='Конструктор OLAP: сохранённые отчёты',
         description=(
             'Отчёты, сохранённые в конструкторе сервиса (кнопка «Сохранить» на /explorer): id, '
-            'name, config {report_type, rows, columns, measures, filters, include_deleted, period — '
-            'пресет или даты}, created_at / created_by, updated_at / updated_by; свежие первыми. '
+            'name, config {report_type, rows, columns, measures, filters, include_deleted, '
+            'include_non_delivery, list_only, view, period — '
+            'пресет или даты}, visibility (личный или общий), can_edit, created_at / created_by, '
+            'updated_at / updated_by. Только доступные пользователю отчёты, свежие первыми. '
             'Данных нет — отчёт строится заново через analytics_explorer_report. Читает файл '
             'сервиса, в iiko не ходит.'),
         method='GET', path='/api/explorer/saved', body='none',
@@ -1356,13 +1406,16 @@ _T_ANALYSIS = [
             'ЗАПИСЬ: сохранить конфигурацию отчёта конструктора — только по прямой просьбе '
             'владельца. Без id — новый отчёт, с id — заменить существующий целиком (имя и '
             'config). Проверяется структура (типы, пресет периода, операции фильтров); поля '
-            'против каталога iiko проверяются при построении. Видно всем на /explorer.'),
+            'против каталога iiko проверяются при построении. Чужой общий отчёт можно скопировать.'),
         method='POST', path='/api/explorer/saved', body='json',
         input_schema=_obj({
             'id': {'type': 'string', 'pattern': EXPLORER_REPORT_ID_PATTERN,
                    'description': 'id сохранённого отчёта (из analytics_explorer_saved_list) — заменить его.'},
             'name': {'type': 'string', 'minLength': 1, 'maxLength': 120,
                      'description': 'Название отчёта, до 120 символов.'},
+            'visibility': {'type': 'string', 'enum': ['private', 'shared'],
+                           'description': 'private — только автор, shared — общий. По умолчанию для нового '
+                                          'отчёта shared, при изменении сохраняется прежний доступ.'},
             'config': _EXPLORER_CONFIG,
         }, required=('name', 'config')),
         read_only=False, destructive=False, idempotent=False,
