@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 
 from core.olap_catalog import SHAREABLE_MEASURES
-from core.olap_constructor import ConstructorError, PIVOT_MAX_LEAVES, is_empty, sort_key
+from core.olap_constructor import PIVOT_MAX_LEAVES, ConstructorError, is_empty, sort_key
 
 
 def _path(value, max_length):
@@ -26,7 +26,9 @@ def validate_view(view, rows, columns, measures):
     """Проверка без iiko. Пустой view оставляет исторический вид выгрузки."""
     if view is None:
         return {}
-    if not isinstance(view, dict) or set(view) - {'shares', 'sort', 'default_open', 'expanded', 'bar_field'}:
+    allowed = {'shares', 'sort', 'default_open', 'expanded', 'bar_field', 'row_depth',
+               'column_depth', 'column_expanded', 'visible_measures'}
+    if not isinstance(view, dict) or set(view) - allowed:
         raise ConstructorError('Неверный формат view.')
     shares = view.get('shares', 'none')
     if shares not in ('none', 'row', 'col') or (not measures and shares != 'none'):
@@ -35,13 +37,24 @@ def validate_view(view, rows, columns, measures):
         raise ConstructorError('view.default_open должен быть логическим значением.')
     if view.get('bar_field', 'auto') not in ('auto', 'network', 'Store', 'Account.Name', 'StoreFrom'):
         raise ConstructorError('Неизвестный способ отбора по бару.')
-    expanded = view.get('expanded', [])
-    if not isinstance(expanded, list) or len(expanded) > PIVOT_MAX_LEAVES:
-        raise ConstructorError('Неверный список раскрытых групп.')
-    for entry in expanded:
-        if not isinstance(entry, dict) or set(entry) != {'path', 'open'} or not isinstance(entry['open'], bool):
-            raise ConstructorError('Неверная настройка раскрытия группы.')
-        _path(entry['path'], len(rows) - 1 if measures else 0)
+    # Настройки видимости не меняют запрос в iiko или источник итогов.
+    if 'visible_measures' in view:
+        visible = view['visible_measures']
+        if (not isinstance(visible, list) or not 1 <= len(visible) <= len(measures)
+                or any(not isinstance(fid, str) or fid not in measures for fid in visible)
+                or len(set(visible)) != len(visible)):
+            raise ConstructorError('Выберите один или несколько разных показателей отчёта.')
+    for key, fields in (('row_depth', rows), ('column_depth', columns)):
+        if key in view and (not measures or type(view[key]) is not int or not 1 <= view[key] <= len(fields)):
+            raise ConstructorError('Уровень раскрытия должен соответствовать полям сводной.')
+    for key, fields in (('expanded', rows), ('column_expanded', columns)):
+        opened = view.get(key, [])
+        if not isinstance(opened, list) or len(opened) > PIVOT_MAX_LEAVES:
+            raise ConstructorError('Неверный список раскрытых групп.')
+        for entry in opened:
+            if not isinstance(entry, dict) or set(entry) != {'path', 'open'} or not isinstance(entry['open'], bool):
+                raise ConstructorError('Неверная настройка раскрытия группы.')
+            _path(entry['path'], len(fields) - 1 if measures else 0)
     sort = view.get('sort')
     if sort is not None:
         if not isinstance(sort, dict) or type(sort.get('dir')) is not int or sort['dir'] not in (-1, 1):
@@ -58,6 +71,26 @@ def validate_view(view, rows, columns, measures):
         elif kind != 'label' or not measures or set(sort) - {'type', 'dir'}:
             raise ConstructorError('Неверный вид сортировки.')
     return view
+
+
+def visible_indices(pivot, view):
+    """Индексы в исходном кубе. Свёрнутая ветка представлена своим подытогом iiko."""
+    selected = view.get('visible_measures')
+    measures = [i for i, field in enumerate(pivot['fields']['measures'])
+                if selected is None or field['id'] in selected]
+    depth = view.get('column_depth', len(pivot['fields']['columns']))
+    opened = {tuple(entry['path']): entry['open'] for entry in view.get('column_expanded', [])}
+    # Нельзя спрятать ветку, если в ответе нет её промежуточного столбца.
+    paths = {tuple(ck) for ck in pivot['columns']}
+
+    def shown(ck):
+        for size in range(1, len(ck)):
+            prefix = tuple(ck[:size])
+            if prefix in paths and not opened.get(prefix, size < depth):
+                return False
+        return True
+
+    return [i for i, ck in enumerate(pivot['columns']) if shown(ck)], measures
 
 
 def displayed(node, parent, pivot, col, measure, shares):
@@ -104,7 +137,8 @@ def apply_view(pivot, view, catalog):
     def walk(node, path):
         if not node.get('ch'):
             return
-        if path and not expanded.get(path, default):
+        open_level = len(path) < view['row_depth'] if 'row_depth' in view else default
+        if path and not expanded.get(path, open_level):
             node['ch'] = []
             return
         if sort:

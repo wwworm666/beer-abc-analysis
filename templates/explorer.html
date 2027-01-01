@@ -19,6 +19,7 @@
     <link rel="stylesheet" href="/static/logo.css?v={{ app_version }}">
     <link rel="stylesheet" href="/static/draft/draft.css?v={{ app_version }}">
     <link rel="stylesheet" href="/static/explorer/explorer.css?v={{ app_version }}">
+    <link rel="stylesheet" href="/static/explorer/workspace.css?v={{ app_version }}">
 </head>
 <body class="explorer-page">
     {#- Заголовок короче пункта меню («Конструктор отчётов»): длинный не помещался в карточку
@@ -40,6 +41,20 @@
       <div class="ex-catch" id="exCatch" hidden></div>
 
       <div class="ex-bar">
+        <div class="ex-config">
+        <button type="button" class="ex-btn ex-edit" id="exEditorToggle" aria-controls="exEditor" aria-expanded="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" aria-hidden="true">
+            <rect x="1.5" y="2" width="13" height="12" rx="2"/><path d="M6 2v12M3 5h1.5M3 8h1.5"/>
+          </svg> Поля
+        </button>
+        <div class="ex-history">
+          <button type="button" id="exUndo" disabled title="Отменить правку полей или фильтров (Ctrl+Z)" aria-label="Отменить правку">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" aria-hidden="true"><path d="M6 3 2 7l4 4M2 7h7a5 5 0 0 1 5 5"/></svg>
+          </button>
+          <button type="button" id="exRedo" disabled title="Вернуть правку полей или фильтров (Ctrl+Shift+Z)" aria-label="Вернуть правку">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" aria-hidden="true"><path d="m10 3 4 4-4 4M14 7H7a5 5 0 0 0-5 5"/></svg>
+          </button>
+        </div>
         <div class="ex-pick">
           <button type="button" class="ex-pick-btn" id="exTypeBtn" aria-haspopup="listbox">
             <span class="ex-pick-cap">ОТЧЁТ</span>
@@ -57,33 +72,20 @@
           <span class="ex-pick-cap">ФИЛЬТР БАРА</span>
           <select id="exBarField" aria-label="Поле фильтра бара"></select>
         </label>
-        <span class="ex-grow"></span>
-
+          <button type="button" class="ex-btn" id="exCopyNative" hidden>Настроить копию</button>
+        </div>
         <div class="ex-actions">
           <button type="button" class="ex-link" id="exPause" aria-pressed="false" title="Приостановить автоматический расчёт">Пауза</button>
           <button type="button" class="ex-btn" id="exRefresh" title="Запросить свежие данные iiko (Ctrl+Enter)">Обновить</button>
-          <button type="button" class="ex-btn" id="exOpenBtn">Открыть</button>
+          <button type="button" class="ex-btn" id="exOpenBtn">Отчёты</button>
           <button type="button" class="ex-btn" id="exSaveBtn">Сохранить</button>
           <button type="button" class="ex-btn" id="exExcelBtn" title="Текущий вид отчёта и все исходные строки">Excel</button>
         </div>
       </div>
-
       <div class="ex-context" id="exContext"></div>
-      <button type="button" class="ex-btn" id="exCopyNative" hidden>Настроить копию</button>
 
       <div class="ex-layout">
-        <aside class="ex-fields ex-card" id="exFields" aria-label="Поля отчёта">
-          <div class="ex-fields-head">
-            <span class="ex-cap">ПОЛЯ</span>
-            <span class="ex-fields-src" id="exFieldsSrc"></span>
-            <button type="button" class="ex-x ex-fields-close" id="exFieldsClose" aria-label="Закрыть">×</button>
-          </div>
-          <input type="search" class="ex-search" id="exFieldSearch" placeholder="найти поле…"
-                 autocomplete="off" aria-label="Поиск поля">
-          <div class="ex-fields-list" id="exFieldList"></div>
-        </aside>
-
-        <section class="ex-main">
+        <aside id="exEditor" class="ex-editor ex-card" aria-label="Настройки отчёта">
           <div class="ex-zones" id="exZones">
             <div class="ex-zone ex-card" data-zone="rows">
               <div class="ex-zone-h"><span class="ex-cap">СТРОКИ</span>
@@ -113,6 +115,19 @@
             </div>
           </div>
 
+          <div class="ex-fields" id="exFields" aria-label="Поля отчёта">
+            <div class="ex-fields-head">
+              <span class="ex-cap" id="exFieldTitle">КАТАЛОГ</span>
+              <span class="ex-fields-src" id="exFieldsSrc"></span>
+              <button type="button" class="ex-x ex-fields-close" id="exFieldsClose" aria-label="Закрыть">×</button>
+            </div>
+            <input type="search" class="ex-search" id="exFieldSearch" placeholder="Найти поле…"
+                   autocomplete="off" aria-label="Поиск поля">
+            <div class="ex-fields-list" id="exFieldList"></div>
+          </div>
+        </aside>
+
+        <section class="ex-main" aria-label="Результат отчёта">
           <!-- Загрузка, ошибка и пустой ответ — одно место: страница не остаётся молча пустой.
                Пока отчёт не построен или строится — куб OLAP со схемой раскладки (cube.js).
                Отчёт строится сам: сразу при открытии и после паузы в изменениях (кнопки
@@ -124,21 +139,54 @@
           </div>
 
           <div class="ex-result ex-card" id="exResult" hidden>
+            <div class="ex-state" id="exStale" role="status" hidden>
+              <span id="exStaleText"></span>
+              <button type="button" class="ex-btn" id="exApply">Применить</button>
+            </div>
+            <div class="ex-tools">
+              <div id="exMetricBar" class="ex-metrics" hidden>
+                <div id="exMetricTabs" role="group" aria-label="Показатели на экране"></div>
+                <button type="button" id="exMetricEdit" aria-haspopup="menu" title="Выбрать несколько показателей" aria-label="Выбрать несколько показателей">•••</button>
+              </div>
+              <span class="ex-grow"></span>
+              <button type="button" id="exActiveFilter" class="ex-btn" hidden></button>
+              <button type="button" id="exFilters" class="ex-btn" hidden></button>
+              <div class="ex-find" id="exFindBox" role="search">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="m10.5 10.5 3.5 3.5"/></svg>
+                <input type="search" id="exFind" aria-label="Найти в строках" placeholder="Найти в строках" autocomplete="off">
+                <span id="exFindCount" aria-live="polite"></span>
+                <button type="button" id="exFindPrev" title="Предыдущее (Shift+Enter)" aria-label="Предыдущее совпадение" hidden>↑</button>
+                <button type="button" id="exFindNext" title="Следующее (Enter)" aria-label="Следующее совпадение" hidden>↓</button>
+              </div>
+            </div>
             <div class="ex-result-bar">
-              <span class="ex-result-t" id="exResultT"></span>
+              <div class="ex-level" id="exRowsBox" hidden>
+                <label>Строки <select id="exRowsLevel" aria-label="Глубина строк"></select></label>
+                <button type="button" id="exExpand" aria-label="Развернуть всё" title="Развернуть все строки">+</button>
+                <button type="button" id="exCollapse" aria-label="Свернуть" title="Свернуть все строки">−</button>
+              </div>
+              <div class="ex-level" id="exColsBox" hidden>
+                <label>Столбцы <select id="exColsLevel" aria-label="Глубина столбцов"></select></label>
+              </div>
+              <button type="button" id="exDensity" class="ex-link" aria-pressed="false" title="Уменьшить высоту строк">Плотнее</button>
               <span class="ex-grow"></span>
               <span class="ex-seg" id="exShares" role="group" aria-label="Что показывать в ячейках">
                 <button type="button" data-share="none" class="is-on">Значения</button>
                 <button type="button" data-share="col" title="От ближайшего подытога столбца">Доля в столбце</button>
                 <button type="button" data-share="row" title="От ближайшего подытога строки">Доля в строке</button>
               </span>
-              <button type="button" class="ex-link" id="exExpand">Развернуть всё</button>
-              <button type="button" class="ex-link" id="exCollapse">Свернуть</button>
+              <label id="exJumpBox" class="ex-jump" hidden>Перейти <select id="exJump" aria-label="Перейти к столбцу"></select></label>
             </div>
-            <div class="ex-drill-note" id="exDrillNote" hidden>Нажмите на число, чтобы открыть чеки по этой ячейке.</div>
-            <div class="ex-grid-wrap" id="exGridWrap"></div>
+            <div class="ex-grid-wrap" tabindex="0" role="region" aria-label="Таблица отчёта" id="exGridWrap"></div>
+            <div class="ex-status">
+              <button type="button" class="ex-link" id="exHiddenSort" hidden></button>
+              <span id="exCellPath" hidden></span>
+              <span class="ex-drill-note" id="exDrillNote" hidden>Нажмите на число, чтобы открыть чеки</span>
+              <span class="ex-result-t" id="exResultT"></span>
+            </div>
             <div class="ex-more" id="exMore" hidden></div>
             <div class="ex-warnings" id="exWarnings"></div>
+            <div class="ex-notes">
             <details class="ex-how ex-chart" id="exChart" hidden>
               <summary>Диаграмма по группам</summary>
               <div class="ex-how-in">
@@ -148,6 +196,7 @@
             </details>
             <details class="ex-how" id="exHowBox"><summary>Как считается</summary>
               <div class="ex-how-in" id="exHow"></div></details>
+            </div>
           </div>
         </section>
       </div>
@@ -160,9 +209,13 @@
     <div class="ex-toast" id="exToast" role="status" hidden></div>
 
     <script type="application/json" id="exBoot">{{ bootstrap | tojson }}</script>
+    <script src="/static/js/explorer/viewport.js?v={{ app_version }}"></script>
     <script src="/static/js/explorer/grid.js?v={{ app_version }}"></script>
     <script src="/static/js/explorer/checks.js?v={{ app_version }}"></script>
     <script src="/static/js/explorer/cube.js?v={{ app_version }}"></script>
+    <script src="/static/js/explorer/view.js?v={{ app_version }}"></script>
+    <script src="/static/js/explorer/library.js?v={{ app_version }}"></script>
+    <script src="/static/js/explorer/workspace.js?v={{ app_version }}"></script>
     <script src="/static/js/explorer/page.js?v={{ app_version }}"></script>
 </body>
 </html>

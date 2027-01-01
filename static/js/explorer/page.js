@@ -29,6 +29,8 @@
 
     var boot = JSON.parse(document.getElementById('exBoot').textContent || '{}');
     var Grid = window.ExplorerGrid;
+    var View = window.ExplorerView;
+    var workspace, journal;
     var Cube = window.ExplorerCube;   // куб OLAP — схема раскладки (static/js/explorer/cube.js)
     var LS_KEY = 'explorer.draft.v1' + (boot.user_id == null ? '' : '.' + boot.user_id);
     var ZONES = ['rows', 'columns', 'measures'];
@@ -38,8 +40,6 @@
         ENUM: 'список', STRING: 'текст', ID: 'id', ID_STRING: 'id', DURATION_IN_SECONDS: 'длит.',
         OBJECT: 'объект'
     };
-    // Раскрывать все группы, пока листьев не больше этого: иначе — только верхний уровень.
-    var OPEN_ALL_MAX_LEAVES = 1500;
     // Строк таблицы за раз: DOM на десятках тысяч строк заметно тормозит.
     var ROWS_STEP = 2000;
     // Пауза перед построением (ответ владельца Р5 — «считать сразу, без кнопок»): серия правок
@@ -70,12 +70,14 @@
         unfold: false,           // свежий ответ: строки таблицы «ложатся» из куба
         shares: 'none',
         sort: null,
-        expanded: {},
+        expanded: {}, rowDepth: null,
+        columnExpanded: {}, columnDepth: null, visibleMeasures: null,
+        frozen: null, exporting: false,
         defaultOpen: true,
         maxRows: ROWS_STEP,
         search: '',
         openGroups: {},
-        pendingZone: null,       // телефон: зона, для которой открыт лист полей
+        pendingZone: null,       // целевая зона для добавления из каталога
         drag: null
     };
     var el = {};
@@ -271,42 +273,11 @@
         return { state: 'applied', label: label, field: field, fieldName: fieldName, value: info.iiko_name || label };
     }
 
-    function viewConfig() {
-        var sort = state.sort;
-        if (sort && sort.type === 'measure') {
-            sort = { type: 'measure', dir: sort.dir, measure: state.measures[sort.m],
-                     column: sort.col < 0 || !state.result ? null : state.result.columns[sort.col] };
-        }
-        var view = { shares: state.listOnly ? 'none' : state.shares, sort: sort,
-            bar_field: state.barField, default_open: state.defaultOpen,
-            expanded: Object.keys(state.expanded).map(function (path) {
-                return { path: JSON.parse(path), open: state.expanded[path] };
-            }) };
-        return state.loadedView || view;
-    }
+    function viewConfig() { return View.config(state); }
 
     function restoreView(data, view) {
-        state.defaultOpen = view && typeof view.default_open === 'boolean'
-            ? view.default_open : (data.leaf_count || 0) <= OPEN_ALL_MAX_LEAVES;
-        state.expanded = Object.create(null);
-        ((view && view.expanded) || []).forEach(function (item) {
-            state.expanded[JSON.stringify(item.path)] = item.open;
-        });
-        state.sort = (view && view.sort) || null;
-        if (state.sort && state.sort.type === 'measure') {
-            var sort = state.sort;
-            var col = sort.column ? data.columns.findIndex(function (key) {
-                return JSON.stringify(key) === JSON.stringify(sort.column);
-            }) : -1;
-            var m = state.measures.indexOf(sort.measure);
-            if (m < 0 || (sort.column && col < 0)) {
-                state.sort = null;
-                data.warnings.push('Поле сортировки отсутствует в выбранном периоде.');
-            } else {
-                state.sort = { type: 'measure', dir: sort.dir, m: m, col: col };
-            }
-        }
-        state.loadedView = null;
+        View.restore(state, data, view);
+        journal.sync();
     }
 
     // В черновике сохраняется раскладка без общего периода полосы.
@@ -359,6 +330,7 @@
     function configKey() { return JSON.stringify(requestPayload('pivot')); }
 
     function persist() {
+        journal.sync();
         if (state.nativeId) return;
         try {
             if (state.saved && state.saved.visibility === 'private') {
@@ -450,11 +422,11 @@
             state.reviewing = meta.reviewing || null;
             state.nativeId = meta.nativeId || null;
             state.search = '';
-            state.loadedView = config.view || null;
-            state.barField = (config.view && config.view.bar_field) || 'auto';
-            state.shares = (config.view && config.view.shares) || 'none';
-            state.sort = null;
-            state.expanded = {};
+            View.reset(state, config.view);
+            journal.clear();
+            state.pendingZone = null;
+            el.fields.classList.remove('is-open');
+            if (workspace) workspace.open();
             state.retry = null;
             el.fieldSearch.value = '';
             if (meta.updateUrl) setUrlReport(state.saved ? state.saved.id : null);
@@ -500,10 +472,18 @@
         el.fieldsSrc.title = cat.source !== 'live'
             ? 'iiko не отдал живой список полей (' + (cat.live_error || '') + '). Показана копия от ' + cat.fetched_at + '.'
             : 'Живой список полей iiko на ' + cat.fetched_at;
+        var zone = state.pendingZone;
+        function allowed(f) { return !zone || !checkAdd(zone, f); }
+        $('exFieldTitle').textContent = zone ? 'В ' + ZONE_TITLES[zone].toUpperCase() : 'КАТАЛОГ';
+        el.fieldsClose.hidden = !zone && !isNarrow();
+        el.zones.querySelectorAll('.ex-zone').forEach(function (z) {
+            z.classList.toggle('is-picking', z.dataset.zone === zone);
+        });
         var query = state.search.trim().toLowerCase();
         var html = '';
         if (query) {
             var found = cat.fields.filter(function (f) {
+                if (!allowed(f)) return false;
                 return f.name.toLowerCase().indexOf(query) >= 0 || f.id.toLowerCase().indexOf(query) >= 0 ||
                     (f.tags || []).some(function (t) { return t.toLowerCase().indexOf(query) >= 0; });
             });
@@ -512,14 +492,16 @@
                 : '<div class="ex-empty-list">Ничего не найдено. Ищется по названию, id поля и категории.</div>';
         } else {
             (cat.groups || []).forEach(function (group, index) {
+                var ids = group.ids.filter(function (id) { return allowed(cat.byId[id]); });
+                if (!ids.length) return;
                 var open = Object.prototype.hasOwnProperty.call(state.openGroups, group.title)
                     ? state.openGroups[group.title] : index === 0;
                 html += '<details class="ex-group" data-group="' + esc(group.title) + '"' + (open ? ' open' : '') + '>' +
-                    '<summary>' + esc(group.title) + '<span class="ex-group-n">' + group.ids.length + '</span></summary>' +
-                    group.ids.map(function (id) { return fieldButton(cat.byId[id], used); }).join('') + '</details>';
+                    '<summary>' + esc(group.title) + '<span class="ex-group-n">' + ids.length + '</span></summary>' +
+                    ids.map(function (id) { return fieldButton(cat.byId[id], used); }).join('') + '</details>';
             });
         }
-        el.fieldList.innerHTML = html;
+        el.fieldList.innerHTML = html || '<div class="ex-empty-list">Нет доступных полей для добавления.</div>';
     }
 
     // ==================== зоны ====================
@@ -551,11 +533,15 @@
         if (zone === 'measures' && f) {
             title += f.kind === 'sum' ? ' — итоги сложением строк' : ' — итоги считает iiko (не складываются)';
         }
+        var filter = zone !== 'measures' && f && f.filter_op && !f.blocked && !state.nativeId;
+        if (filter) title += ' · нажмите для отбора значений';
+        var label = filter ? '<button type="button" class="ex-chip-t" data-act="filter" aria-label="Фильтр по полю ' +
+            esc(name) + '">' + esc(name) + '<span class="ex-chip-arrow" aria-hidden="true"></span></button>' : '<span class="ex-chip-t">' + esc(name) + '</span>';
         return '<span class="ex-chip' + (!f || f.blocked ? ' is-unavailable' : '') +
             '" draggable="true" data-zone="' + zone + '" data-index="' + index + '" data-id="' +
-            esc(id) + '" title="' + esc(title) + '"><span class="ex-chip-t">' + esc(name) + '</span>' +
-            (index > 0 ? '<button type="button" data-act="left" aria-label="Левее">‹</button>' : '') +
-            (index < count - 1 ? '<button type="button" data-act="right" aria-label="Правее">›</button>' : '') +
+            esc(id) + '" title="' + esc(title) + '">' + label +
+            (index > 0 ? '<button type="button" data-act="left" title="Переместить к началу" aria-label="Переместить к началу">‹</button>' : '') +
+            (index < count - 1 ? '<button type="button" data-act="right" title="Переместить к концу" aria-label="Переместить к концу">›</button>' : '') +
             '<button type="button" data-act="remove" aria-label="Убрать">×</button></span>';
     }
 
@@ -582,8 +568,9 @@
                 var bad = !fieldOf(flt.field) || !fieldOf(flt.field).filter_op;
                 return '<span class="ex-chip ex-chip-filter' + (bad ? ' is-unavailable' : '') +
                     '" data-zone="filters" data-index="' + i + '" data-id="' +
-                    esc(flt.field) + '" title="Нажмите, чтобы изменить"><span class="ex-chip-t">' + esc(fieldName(flt.field)) +
-                    ': <small>' + esc(filterSummary(flt)) + '</small></span>' +
+                    esc(flt.field) + '" title="' + esc(fieldName(flt.field) + ' · ' + filterSummary(flt)) +
+                    '"><button type="button" class="ex-chip-t" data-act="edit">' + esc(fieldName(flt.field)) +
+                    ': <small>' + esc(filterSummary(flt)) + '</small></button>' +
                     '<button type="button" data-act="remove" aria-label="Убрать фильтр">×</button></span>';
             }).join('')
             : '<span class="ex-zone-hint">Без фильтров — все данные за период</span>';
@@ -643,9 +630,9 @@
         })) parts.push('<span class="ex-tag is-warn">Включены обычные заказы без доставки</span>');
         if (state.reviewing) parts.push('<span class="ex-tag is-warn">' + esc(state.reviewing) + '</span>');
         if (state.paused) parts.push('<span class="ex-tag is-warn">Автообновление на паузе</span>');
-        var stale = state.result && state.resultKey !== configKey();
-        if (stale) parts.push('<span class="ex-tag is-warn">Параметры изменились' +
-            (state.paused ? '. Нажмите «Обновить»' : ' — перестраиваю') + '</span>');
+        var stale = !!state.frozen || !!(state.result && state.resultKey !== configKey());
+        el.excel.disabled = state.exporting || stale;
+        if (workspace) workspace.status(stale);
         if (state.result && state.result.meta) {
             var meta = state.result.meta;
             parts.push('<span class="ex-tag">Данные iiko на ' + esc(meta.fetched_at || '—') +
@@ -664,20 +651,17 @@
         if (!state.result) showIdle();
     }
 
-    function changed() {
+    function changed(fromHistory) {
         state.openId++;
         state.retry = null;
-        state.sort = null;
-        state.expanded = {};
-        state.loadedView = null;
         if (state.measures.length) state.listOnly = false;
+        if (!fromHistory) journal.edit();
         renderBar();
         renderZones();
         renderFields();
         renderContext();
         renderCube();
         persist();
-        if (!state.result) showIdle();
         scheduleBuild(EDIT_PAUSE_MS);
     }
 
@@ -836,6 +820,10 @@
         if (notes.length) html += '<div class="ex-pop-note">' + notes.map(esc).join('<br>') + '</div>';
         el.pop.innerHTML = html;
         el.pop.dataset.id = id;
+        placePop(anchor);
+    }
+
+    function placePop(anchor) {
         el.pop.hidden = false;
         var rect = anchor.getBoundingClientRect();
         var width = el.pop.offsetWidth;
@@ -978,9 +966,11 @@
                 var label = item.label;
                 if (q && label.toLowerCase().indexOf(q) < 0 && String(item.value).toLowerCase().indexOf(q) < 0) return;
                 var key = JSON.stringify(item.value);
-                html += '<label class="ex-check"><input type="checkbox" data-key="' + esc(key) + '"' +
+                html += '<div class="ex-value"><label class="ex-check"><input type="checkbox" data-key="' + esc(key) + '"' +
                     (Object.prototype.hasOwnProperty.call(selected, key) ? ' checked' : '') + '><span>' + esc(label) +
-                    '</span>' + (item.code ? '<small>' + esc(item.code) + '</small>' : '') + '</label>';
+                    '</span>' + (item.code ? '<small>' + esc(item.code) + '</small>' : '') + '</label>' +
+                    '<button type="button" class="ex-only" data-pick-only="' + esc(key) +
+                    '" aria-label="Только ' + esc(label) + '">Только</button></div>';
             });
             list.innerHTML = html || '<div class="ex-note">Нет значений' + (q ? ' по запросу' : ' за период') + '.</div>';
             count();
@@ -1047,6 +1037,11 @@
 
         modal.addEventListener('click', function (event) {
             var target = event.target;
+            var only = target.closest('[data-pick-only]');
+            if (only) {
+                saveFilter({ field: f.id, op: 'in', values: [JSON.parse(only.dataset.pickOnly)] }, index);
+                return;
+            }
             if (target.closest('[data-op]')) {
                 mode = target.closest('[data-op]').dataset.op;
                 modal.querySelectorAll('[data-op]').forEach(function (b) { b.classList.toggle('is-on', b.dataset.op === mode); });
@@ -1219,13 +1214,30 @@
             showIdle();
             return;
         }
-        if (state.result && state.resultKey === configKey()) {
+        var key = configKey();
+        if (state.frozen && state.frozen.key === key) {
+            state.result = state.frozen.data;
+            state.resultKey = key;
+            state.frozen = null;
+        }
+        if (state.result && state.resultKey === key) {
             el.msg.hidden = true;
+            if (state.loadedView) {
+                restoreView(state.result, state.loadedView);
+                renderResult();
+            }
+            renderContext();
             return;
         }
         if (state.paused) {
-            resetResult();
-            showIdle();
+            if (state.result) {
+                state.loadedView = viewConfig();
+                state.frozen = { key: state.resultKey, data: state.result };
+                state.result = null;
+                state.resultKey = null;
+            }
+            if (state.frozen) el.msg.hidden = true;
+            else showIdle();
             renderContext();
             return;
         }
@@ -1249,14 +1261,16 @@
         function current() { return id === state.buildId && key === configKey() && ready(); }
         setBuilding(true);
         renderContext();
-        setMsg('cube', '<span class="ex-msg-t">Строю отчёт за ' + esc((periodDates() || {}).title || 'период') +
+        if (!state.result && !state.frozen) setMsg('cube', '<span class="ex-msg-t">Строю отчёт за ' + esc((periodDates() || {}).title || 'период') +
             '…</span>Сервер запрашивает данные у iiko. Большие отчёты за год строятся до минуты.');
         if (el.cube) el.cube.setMode('building');
         api('POST', '/api/explorer/report', payload, state.request && state.request.signal).then(function (data) {
             if (!current()) return;
+            state.frozen = null;
             state.result = Grid.prepare(data);
             state.resultKey = key;
-            restoreView(state.result, view);
+            restoreView(state.result, state.loadedView || view);
+            persist();
             state.maxRows = ROWS_STEP;
             state.unfold = true;
             el.msg.hidden = true;
@@ -1272,6 +1286,7 @@
             if (id !== state.buildId) return;
             state.request = null;
             setBuilding(false);
+            renderContext();
         });
     }
 
@@ -1296,13 +1311,17 @@
             if (state.measures.indexOf(previous) >= 0) el.chartMeasure.value = previous;
         }
         if (empty) {
+            if (window.ExplorerViewport) window.ExplorerViewport.dispose(el.gridWrap);
             el.gridWrap.innerHTML = '<div class="ex-msg"><span class="ex-msg-t">Нет данных</span>За ' +
                 esc(ruDate(result.meta.date_from)) + ' — ' + esc(ruDate(result.meta.date_to)) + ' в iiko нет строк с ' +
                 'такими фильтрами. Проверьте период и фильтры (в том числе «не удалено»).</div>';
         } else {
+            var projection = !result.list_only && Grid.project ? Grid.project(result, state) : null;
             shown = Grid.render(el.gridWrap, result, {
-                shares: state.shares, sort: state.sort, expanded: state.expanded,
-                defaultOpen: state.defaultOpen, maxRows: state.maxRows, drill: drill
+                shares: state.shares, sort: state.sort, expanded: state.expanded, rowDepth: state.rowDepth,
+                defaultOpen: state.defaultOpen, maxRows: state.maxRows, drill: drill,
+                filterable: workspace && workspace.filterable, projection: projection,
+                selectedOnly: workspace && workspace.selectedOnly, onWindow: workspace && workspace.onWindow
             });
             // Только свежий ответ: сортировка, раскрытие групп и «Показать ещё» — без анимации.
             if (state.unfold && Cube) Cube.unfold(el.gridWrap);
@@ -1311,11 +1330,19 @@
         var leaves = result.leaf_count || 0;
         var parts = [];
         if (fields.rows.length || result.list_only) parts.push(leaves + ' ' + plural(leaves, 'строка', 'строки', 'строк'));
-        if (result.columns.length) parts.push(result.columns.length + ' ' + plural(result.columns.length, 'столбец', 'столбца', 'столбцов'));
+        if (projection) {
+            var numeric = (projection.columns.length + 1) * projection.measures.length;
+            var full = (result.columns.length + 1) * fields.measures.length;
+            parts.push(numeric === full ? numeric + ' ' + plural(numeric, 'столбец', 'столбца', 'столбцов') :
+                numeric + ' из ' + full + ' столбцов');
+        }
         var meta = result.meta;
-        parts.push(ruDate(meta.date_from) + ' — ' + ruDate(meta.date_to));
+        el.resultT.title = 'Учётный период ' + ruDate(meta.date_from) + ' — ' + ruDate(meta.date_to);
         el.resultT.textContent = parts.join(' · ');
-        el.shares.querySelectorAll('[data-share]').forEach(function (b) { b.classList.toggle('is-on', b.dataset.share === state.shares); });
+        el.shares.querySelectorAll('[data-share]').forEach(function (b) {
+            b.classList.toggle('is-on', b.dataset.share === state.shares);
+            b.setAttribute('aria-pressed', String(b.dataset.share === state.shares));
+        });
         el.shares.hidden = empty || result.list_only || !fields.measures.some(function (m) { return m.shareable || m.kind === 'sum'; });
         var hasGroups = !empty && !result.list_only && fields.rows.length > 1;
         el.expand.hidden = !hasGroups;
@@ -1332,6 +1359,7 @@
             return '<div class="ex-warn">' + esc(w) + '</div>';
         }).join('');
         el.how.innerHTML = howHtml(result);
+        if (workspace) workspace.draw(projection, empty);
         renderChart();
         renderContext();
     }
@@ -1383,6 +1411,7 @@
     // ==================== Excel ====================
 
     function exportExcel() {
+        if (state.exporting || state.frozen || (state.result && state.resultKey !== configKey())) return;
         if (!state.rows.length && !state.columns.length) { toast('Добавьте поле в строки или столбцы.'); return; }
         if (!ready() || state.reviewing || layoutProblem()) {
             toast(layoutProblem() || 'Сначала проверьте схему отчёта.'); return;
@@ -1390,6 +1419,7 @@
         var payload = requestPayload(null);
         var meta = state.result && state.result.meta;
         if (meta && meta.snapshot_id && state.resultKey === configKey()) payload.snapshot_id = meta.snapshot_id;
+        state.exporting = true;
         el.excel.disabled = true;
         toast('Готовлю Excel — строю отчёт в iiko…', 60000);
         fetch('/api/explorer/export', {
@@ -1417,7 +1447,7 @@
             });
         }).catch(function (err) {
             toast('Excel не выгружен: ' + err.message, 7000);
-        }).then(function () { el.excel.disabled = false; });
+        }).then(function () { state.exporting = false; renderContext(); });
     }
 
     // ==================== сохранение и открытие ====================
@@ -1514,9 +1544,14 @@
         var body = '<div class="ex-row"><span class="ex-seg" data-tabs>' +
             '<button type="button" data-tab="saved" class="is-on">Сохранённые в сервисе</button>' +
             '<button type="button" data-tab="iiko">Из iikoOffice</button></span></div>' +
+            '<input class="ex-search" type="search" data-find-report autocomplete="off" placeholder="Найти отчёт…" aria-label="Найти отчёт">' +
+            '<div class="ex-library-controls"><button type="button" data-list-mode="all" aria-pressed="true">Все</button>' +
+            '<button type="button" data-list-mode="pinned">Закреплённые</button>' +
+            '<button type="button" data-list-mode="recent">Недавние</button><span data-found-reports role="status"></span></div>' +
             '<div data-pane><div class="ex-note">Загружаю…</div></div>';
         var modal = openModal('Открыть отчёт', '', body, '');
         var pane = modal.querySelector('[data-pane]');
+        var library = window.ExplorerLibrary.create(modal, boot.user_id);
         var tab = 'saved';
         var cache = {};
 
@@ -1562,6 +1597,8 @@
             // Вкладка запоминается на момент запроса: медленный ответ /presets, пришедший
             // после переключения на «Сохранённые», не ляжет в чужую вкладку.
             var requested = tab;
+            pane.innerHTML = '';
+            library.load(tab, []);
             pane.innerHTML = '<div class="ex-note">Загружаю' + (requested === 'iiko' ? ' список из iiko' : '') + '…</div>';
             var url = requested === 'saved' ? '/api/explorer/saved' : '/api/explorer/presets';
             api('GET', url).then(function (data) {
@@ -1569,6 +1606,7 @@
                 if (tab !== requested) return;
                 if (requested === 'saved') drawSaved(data.reports || []);
                 else drawIiko(data);
+                library.load(tab, (tab === 'saved' ? data.reports : data.presets) || []);
             }).catch(function (err) {
                 if (tab !== requested) return;
                 pane.innerHTML = '<div class="ex-note is-error">' + esc(err.message) +
@@ -1592,7 +1630,7 @@
                 var report = (cache.saved.reports || []).filter(function (r) { return r.id === openBtn.dataset.open; })[0];
                 if (!report) return;
                 closeModal();
-                openConfig(report.config, { saved: savedMeta(report), updateUrl: true });
+                library.opened('saved', report, openConfig(report.config, { saved: savedMeta(report), updateUrl: true }));
                 return;
             }
             var delBtn = t.closest('[data-del]');
@@ -1611,16 +1649,16 @@
             if (turnover) {
                 var cash = cache.iiko.presets[Number(turnover.dataset.turnover)];
                 closeModal();
-                openConfig(cash.turnover_config, { updateUrl: true,
-                    origin: 'Только обороты без остатков · «' + cash.name + '»' });
+                library.opened('iiko', cash, openConfig(cash.turnover_config, { updateUrl: true,
+                    origin: 'Только обороты без остатков · «' + cash.name + '»' }));
                 return;
             }
             var original = t.closest('[data-original]');
             if (original) {
                 var source = cache.iiko.presets[Number(original.dataset.original)];
                 closeModal();
-                openConfig(source.config, { updateUrl: true, nativeId: source.id,
-                    origin: 'Из iikoOffice: «' + source.name + '»' });
+                library.opened('iiko', source, openConfig(source.config, { updateUrl: true, nativeId: source.id,
+                    origin: 'Из iikoOffice: «' + source.name + '»' }));
                 return;
             }
             var presetBtn = t.closest('[data-preset]');
@@ -1628,15 +1666,17 @@
                 var preset = cache.iiko.presets[Number(presetBtn.dataset.preset)];
                 closeModal();
                 var partial = !preset.supported || (preset.notes || []).length;
-                openConfig(preset.config, { updateUrl: true,
+                library.opened('iiko', preset, openConfig(preset.config, { updateUrl: true,
                     origin: (partial ? 'Копия для настройки' : 'Из iikoOffice') + ': «' + preset.name + '»',
                     reviewing: partial ? (preset.notes || []).join(' ') || 'Проверьте условия шаблона.' : null
-                });
+                }));
             }
         });
     }
 
     function resetResult() {
+        if (window.ExplorerViewport) window.ExplorerViewport.dispose(el.gridWrap);
+        state.frozen = null;
         state.result = null;
         state.resultKey = null;
         el.result.hidden = true;
@@ -1731,6 +1771,12 @@
 
     // ==================== события ====================
 
+    function closePicker() {
+        state.pendingZone = null;
+        el.fields.classList.remove('is-open');
+        renderFields();
+    }
+
     function bind() {
         el.catcher.addEventListener('click', closeMenus);
         el.typeBtn.addEventListener('click', function () {
@@ -1747,7 +1793,7 @@
             state.paused = !state.paused;
             el.pause.setAttribute('aria-pressed', String(state.paused));
             el.pause.textContent = state.paused ? 'Возобновить' : 'Пауза';
-            if (state.paused && state.building) { cancelBuild(); resetResult(); }
+            if (state.paused && state.building) cancelBuild();
             renderContext();
             scheduleBuild(0);
         });
@@ -1789,8 +1835,7 @@
             if (state.pendingZone) {
                 var zone = state.pendingZone;
                 if (addField(zone, btn.dataset.id)) {
-                    state.pendingZone = null;
-                    el.fields.classList.remove('is-open');
+                    closePicker();
                 }
                 return;
             }
@@ -1811,6 +1856,7 @@
                 var zone = chipEl.dataset.zone;
                 var index = Number(chipEl.dataset.index);
                 var act = event.target.closest('button') && event.target.closest('button').dataset.act;
+                if (act === 'filter') { addField('filters', chipEl.dataset.id); return; }
                 if (act === 'remove') { removeFromZone(zone, index); return; }
                 if (act === 'left') { moveInZone(zone, index, -1); return; }
                 if (act === 'right') { moveInZone(zone, index, 1); return; }
@@ -1820,21 +1866,22 @@
         document.querySelectorAll('[data-add]').forEach(function (btn) {
             if (!btn.classList.contains('ex-zone-add')) return;
             btn.addEventListener('click', function () {
+                if (state.pendingZone === btn.dataset.add) { closePicker(); return; }
                 state.pendingZone = btn.dataset.add;
+                state.search = el.fieldSearch.value = '';
                 el.fields.classList.add('is-open');
-                toast('Выберите поле для зоны «' + ZONE_TITLES[state.pendingZone] + '».', 2500);
+                renderFields();
+                el.fieldList.scrollTop = 0;
+                el.fieldSearch.focus({ preventScroll: true });
             });
         });
-        el.fieldsClose.addEventListener('click', function () {
-            state.pendingZone = null;
-            el.fields.classList.remove('is-open');
-        });
+        el.fieldsClose.addEventListener('click', closePicker);
 
         el.sessions.addEventListener('click', function () { addField('filters', 'SessionID'); });
         el.chart.addEventListener('toggle', renderChart);
         el.chartMeasure.addEventListener('change', renderChart);
         el.gridWrap.addEventListener('keydown', function (event) {
-            if ((event.key === 'Enter' || event.key === ' ') && event.target.closest('[data-drill]')) {
+            if ((event.key === 'Enter' || event.key === ' ') && event.target.matches('[data-drill], th[tabindex]')) {
                 event.preventDefault();
                 event.target.click();
             }
@@ -1847,18 +1894,21 @@
             renderResult();
         });
         el.expand.addEventListener('click', function () {
+            state.rowDepth = null;
             state.defaultOpen = true;
             state.expanded = {};
             persist();
             renderResult();
         });
         el.collapse.addEventListener('click', function () {
+            state.rowDepth = null;
             state.defaultOpen = false;
             state.expanded = {};
             persist();
             renderResult();
         });
         el.gridWrap.addEventListener('click', function (event) {
+            if (workspace && workspace.handleGridClick(event)) return;
             var detail = event.target.closest('[data-drill]');
             if (detail && state.result && state.resultKey === configKey()) {
                 var rowPath = JSON.parse(detail.closest('tr').dataset.keys || '[]');
@@ -1867,17 +1917,8 @@
                     { api: api, fieldOf: fieldOf, openModal: openModal, esc: esc, grid: Grid, toast: toast, limits: boot.limits });
                 return;
             }
-            var tog = event.target.closest('.ex-tog');
-            if (tog) {
-                var path = tog.dataset.path;
-                var open = tog.classList.contains('is-open');
-                state.expanded[path] = !open;
-                persist();
-                renderResult();
-                return;
-            }
             var th = event.target.closest('thead th');
-            if (!th || th.classList.contains('ex-colkey')) return;
+            if (!th || (th.classList.contains('ex-colkey') && th.dataset.m === undefined)) return;
             if (th.dataset.listField) {
                 var field = th.dataset.listField;
                 state.sort = state.sort && state.sort.field === field
@@ -1923,7 +1964,8 @@
             if (event.target.closest('[data-close]')) closeModal();
         });
         document.addEventListener('click', function (event) {
-            if (!el.pop.hidden && !el.pop.contains(event.target) && !event.target.closest('.ex-field')) closePop();
+            if (!el.pop.hidden && !el.pop.contains(event.target) &&
+                    !event.target.closest('.ex-field, [data-member], [data-column-member], #exMetricEdit, #exFilters')) closePop();
         });
         document.addEventListener('keydown', function (event) {
             if (event.key === 'Escape') {
@@ -1931,8 +1973,7 @@
                 closePop();
                 closeModal();
                 if (el.fields.classList.contains('is-open')) {
-                    state.pendingZone = null;
-                    el.fields.classList.remove('is-open');
+                    closePicker();
                 }
             } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && el.modal.hidden) {
                 build(true);   // построить сейчас, не дожидаясь паузы
@@ -1968,6 +2009,21 @@
         });
         // Без cube.js (не загрузился) страница работает как раньше — без куба.
         el.cube = Cube ? Cube.create($('exCube'), $('exCubeLegend')) : null;
+        journal = View.history(state, layoutConfig, function (undo, redo) {
+            $('exUndo').disabled = !undo;
+            $('exRedo').disabled = !redo;
+        });
+        if (window.ExplorerWorkspace) {
+            workspace = window.ExplorerWorkspace.create({
+                state: state, el: el, boot: boot, fieldOf: fieldOf, fieldName: fieldName, esc: esc,
+                configKey: configKey, barScope: barScope, saveFilter: saveFilter, addField: addField,
+                filterSummary: filterSummary,
+                closePop: closePop, placePop: placePop, toast: toast, changed: changed, renderFields: renderFields,
+                redraw: function () { persist(); renderResult(); },
+                step: function (forward) { if (journal.step(forward)) changed(true); },
+                apply: function () { build(true); }
+            });
+        }
         bind();
 
         var reportId = null;

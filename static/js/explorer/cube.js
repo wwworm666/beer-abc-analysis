@@ -202,7 +202,7 @@
 
     // Ответ пришёл: первые строки таблицы «ложатся» из глубины куба.
     function unfold(wrap) {
-        if (!wrap || !motionAllowed()) return;
+        if (!wrap || !motionAllowed() || wrap.scrollTop || wrap.querySelector('.is-windowed')) return;
         var rows = wrap.querySelectorAll('tbody tr');
         var count = Math.min(rows.length, UNFOLD_ROWS);
         for (var i = 0; i < count; i++) {

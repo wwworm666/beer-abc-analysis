@@ -169,6 +169,7 @@ function boot(opts) {
     };
     vm.createContext(sandbox);
     const strip = bootStrip(sandbox, 'week');
+    new vm.Script(read('static/js/explorer/view.js'), { filename: 'view.js' }).runInContext(sandbox);
     new vm.Script(pageJs, { filename: 'page.js' }).runInContext(sandbox);
     return { sandbox, nodes: get, calls, strip, store, api: sandbox.__explorer };
 }

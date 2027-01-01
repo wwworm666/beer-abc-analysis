@@ -42,7 +42,7 @@ from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 
 from core.olap_catalog import SHAREABLE_MEASURES, Catalog, Field
-from core.olap_view import apply_view, displayed, validate_view
+from core.olap_view import apply_view, displayed, validate_view, visible_indices
 from core.olap_constructor import (BLANK_LABEL, EMPTY_LABEL, EXPORT_MAX_ROWS,
                                    EXPORT_PIVOT_MAX_LEAVES, ConstructorError, ReportSpec,
                                    build_pivot, execute, norm_key, parse_layout, pivot_snapshot,
@@ -161,12 +161,13 @@ def _col_label(ck: list, col_items: List[Field]) -> str:
 def _write_pivot(ws, spec: ReportSpec, catalog: Catalog, pivot: dict, view: dict) -> None:
     row_items = [catalog.get(fid) for fid in spec.rows]
     col_items = [catalog.get(fid) for fid in spec.columns]
-    meas_items = [catalog.get(fid) for fid in spec.measures]
+    visible_cols, visible_measures = visible_indices(pivot, view)
+    meas_items = [catalog.get(spec.measures[i]) for i in visible_measures]
     shares = view.get('shares', 'none')
     if shares != 'none':
         meas_items = [replace(item, name=item.name + ', доля', type='PERCENT')
                       if item.id in SHAREABLE_MEASURES else item for item in meas_items]
-    col_keys = pivot['columns']
+    col_keys = [pivot['columns'][i] for i in visible_cols]
     widths = [max(14, len(item.name) + 2) for item in row_items] or [14]
     measure_widths = [max(12, len(item.name) + 2) for item in meas_items]
     if col_keys:
@@ -193,10 +194,10 @@ def _write_pivot(ws, spec: ReportSpec, catalog: Catalog, pivot: dict, view: dict
 
     def values_cells(node: dict, parent: Optional[dict], bold: bool) -> list:
         cells = []
-        for col in list(range(len(col_keys))) + [-1]:
-            for i, item in enumerate(meas_items):
+        for col in visible_cols + [-1]:
+            for i, item in zip(visible_measures, meas_items, strict=True):
                 value = displayed(node, parent, pivot, col, i, shares)
-                emphasized = bold or (col >= 0 and len(col_keys[col]) < len(col_items))
+                emphasized = bold or (col >= 0 and len(pivot['columns'][col]) < len(col_items))
                 if value is None:
                     cells.append(_text_cell(ws, '—', bold=emphasized))
                 else:
@@ -284,7 +285,13 @@ def _write_params(ws, meta: dict, catalog: Catalog, spec: ReportSpec,
         lines.append(('Отображение', label + '. Исходные значения на листе «Данные».'))
         if view.get('sort'):
             lines.append(('Сортировка', json.dumps(view['sort'], ensure_ascii=False)))
-        if view.get('expanded') or not view.get('default_open', True):
+        if view.get('visible_measures'):
+            lines.append(('Видимые показатели', names([m for m in spec.measures if m in view['visible_measures']])))
+        if view.get('row_depth'):
+            lines.append(('Строки до уровня', view['row_depth']))
+        if view.get('column_depth'):
+            lines.append(('Столбцы до уровня', view['column_depth']))
+        if view.get('expanded') or view.get('column_expanded') or not view.get('default_open', True):
             lines.append(('Группы', 'Сохранено раскрытие групп на экране.'))
     if pivot_note:
         lines.append(('Лист «Отчёт»', pivot_note))
@@ -348,7 +355,11 @@ def export_report(payload: dict) -> Tuple[bytes, str]:
                                status=409, code='snapshot_changed')
 
     if pivot is not None:
-        width = max(1, len(spec.rows)) + (len(pivot['columns']) + 1) * len(spec.measures)
+        if spec.list_only:
+            width = len(spec.dims)
+        else:
+            visible_cols, visible_measures = visible_indices(pivot, view)
+            width = max(1, len(spec.rows)) + (len(visible_cols) + 1) * len(visible_measures)
         if width > EXCEL_MAX_COLUMNS:
             pivot_note = ('В сводной ' + str(width) + ' столбцов с итогами. Предел Excel — 16 384. '
                           'Все строки сохранены на листе «Данные».')
